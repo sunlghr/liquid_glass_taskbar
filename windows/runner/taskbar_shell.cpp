@@ -1,0 +1,7167 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2ipdef.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#include <objbase.h>
+
+#include "taskbar_shell.h"
+#include "shell_panels.h"
+
+#include <dbghelp.h>
+#include <dwmapi.h>
+#include <endpointvolume.h>
+#include <exdisp.h>
+#include <flutter/standard_method_codec.h>
+#include <imm.h>
+#include <mmdeviceapi.h>
+#include <netlistmgr.h>
+#include <powrprof.h>
+#include <propsys.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <shldisp.h>
+#include <shlobj.h>
+#include <uiautomation.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwctype>
+
+#ifndef DWMWA_CLOAKED
+#define DWMWA_CLOAKED 14
+#endif
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
+#ifndef WDA_NONE
+#define WDA_NONE 0x00000000
+#endif
+
+#ifndef IMC_GETCONVERSIONMODE
+#define IMC_GETCONVERSIONMODE 0x0001
+#endif
+
+#ifndef IMC_GETOPENSTATUS
+#define IMC_GETOPENSTATUS 0x0005
+#endif
+
+#ifndef IME_CMODE_NATIVE
+#define IME_CMODE_NATIVE 0x0001
+#endif
+
+namespace {
+
+std::atomic<bool> g_native_taskbar_hidden{false};
+std::atomic<bool> g_has_saved_primary_exstyle{false};
+std::atomic<LONG_PTR> g_saved_primary_exstyle{0};
+std::atomic<bool> g_handling_crash{false};
+LPTOP_LEVEL_EXCEPTION_FILTER g_prev_exception_filter = nullptr;
+
+std::wstring GetAppDataDir() {
+  wchar_t local_app[MAX_PATH] = {};
+  DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app,
+                                      ARRAYSIZE(local_app));
+  std::wstring dir;
+  if (len > 0 && len < ARRAYSIZE(local_app)) {
+    dir = std::wstring(local_app, len) + L"\\LiquidGlassTaskbar";
+  } else {
+    wchar_t exe_path[MAX_PATH] = {};
+    DWORD exe_len = GetModuleFileNameW(nullptr, exe_path, ARRAYSIZE(exe_path));
+    std::wstring full(exe_path, exe_len);
+    size_t slash = full.find_last_of(L"\\/");
+    dir = (slash == std::wstring::npos) ? L"." : full.substr(0, slash);
+  }
+  CreateDirectoryW(dir.c_str(), nullptr);
+  return dir;
+}
+
+std::wstring GetConfigFilePath() {
+  return GetAppDataDir() + L"\\config.json";
+}
+
+std::wstring GetPinnedAppsFilePath() {
+  return GetAppDataDir() + L"\\pinned_apps.json";
+}
+
+std::string EscapeJsonString(const std::string& in) {
+  std::string out;
+  out.reserve(in.size() + 16);
+  for (unsigned char c : in) {
+    switch (c) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case '"':
+        out += "\\\"";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c >= 0x20) {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+bool ReadJsonStringAt(const std::string& json,
+                      size_t* pos,
+                      std::string* out) {
+  if (!pos || !out || *pos >= json.size() || json[*pos] != '"') {
+    return false;
+  }
+  ++(*pos);
+  std::string result;
+  while (*pos < json.size()) {
+    char c = json[(*pos)++];
+    if (c == '"') {
+      *out = std::move(result);
+      return true;
+    }
+    if (c == '\\' && *pos < json.size()) {
+      char esc = json[(*pos)++];
+      switch (esc) {
+        case '\\':
+          result.push_back('\\');
+          break;
+        case '"':
+          result.push_back('"');
+          break;
+        case 'n':
+          result.push_back('\n');
+          break;
+        case 'r':
+          result.push_back('\r');
+          break;
+        case 't':
+          result.push_back('\t');
+          break;
+        default:
+          result.push_back(esc);
+          break;
+      }
+    } else {
+      result.push_back(c);
+    }
+  }
+  return false;
+}
+
+std::wstring ResolveFriendlyAppName(const std::wstring& exe_path,
+                                    const std::wstring& fallback_title) {
+  if (!exe_path.empty()) {
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(exe_path.c_str(), 0, &sfi, sizeof(sfi),
+                       SHGFI_DISPLAYNAME) &&
+        sfi.szDisplayName[0] != L'\0') {
+      std::wstring name(sfi.szDisplayName);
+      if (name.size() > 4) {
+        std::wstring tail = name.substr(name.size() - 4);
+        for (wchar_t& ch : tail) {
+          ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+        if (tail == L".exe") {
+          name.erase(name.size() - 4);
+        }
+      }
+      if (!name.empty()) {
+        return name;
+      }
+    }
+    size_t slash = exe_path.find_last_of(L"\\/");
+    std::wstring file =
+        (slash == std::wstring::npos) ? exe_path : exe_path.substr(slash + 1);
+    size_t dot = file.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+      file.erase(dot);
+    }
+    if (!file.empty()) {
+      return file;
+    }
+  }
+  return fallback_title;
+}
+
+constexpr wchar_t kStartupRunSubkey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kStartupValueName[] = L"LiquidGlassTaskbar";
+constexpr wchar_t kScheduledTaskName[] = L"LiquidGlassTaskbar";
+
+std::wstring GetCurrentExePath() {
+  wchar_t exe_path[MAX_PATH] = {};
+  DWORD len = GetModuleFileNameW(nullptr, exe_path, ARRAYSIZE(exe_path));
+  if (len == 0 || len >= ARRAYSIZE(exe_path)) {
+    return {};
+  }
+  return std::wstring(exe_path, len);
+}
+
+bool RunHiddenProcess(const std::wstring& cmd_line, DWORD* out_exit_code) {
+  std::vector<wchar_t> cmd_buf(cmd_line.begin(), cmd_line.end());
+  cmd_buf.push_back(L'\0');
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    return false;
+  }
+  WaitForSingleObject(pi.hProcess, 5000);
+  DWORD exit_code = 1;
+  GetExitCodeProcess(pi.hProcess, &exit_code);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  if (out_exit_code) {
+    *out_exit_code = exit_code;
+  }
+  return true;
+}
+
+bool RunElevatedHidden(const std::wstring& exe,
+                       const std::wstring& params,
+                       DWORD* out_exit_code) {
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+  sei.lpVerb = L"runas";
+  sei.lpFile = exe.c_str();
+  sei.lpParameters = params.c_str();
+  sei.nShow = SW_HIDE;
+  if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+    return false;
+  }
+  WaitForSingleObject(sei.hProcess, 10000);
+  DWORD exit_code = 1;
+  GetExitCodeProcess(sei.hProcess, &exit_code);
+  CloseHandle(sei.hProcess);
+  if (out_exit_code) {
+    *out_exit_code = exit_code;
+  }
+  return true;
+}
+
+bool HasRegistryRunEntry() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupRunSubkey, 0, KEY_READ, &key) !=
+      ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD type = 0;
+  DWORD size = 0;
+  const LSTATUS st = RegQueryValueExW(key, kStartupValueName, nullptr, &type,
+                                      nullptr, &size);
+  RegCloseKey(key);
+  return st == ERROR_SUCCESS && size > 0;
+}
+
+bool SetRegistryRunEntry(bool enabled) {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupRunSubkey, 0, KEY_WRITE, &key) !=
+      ERROR_SUCCESS) {
+    return false;
+  }
+  bool ok = false;
+  if (enabled) {
+    const std::wstring exe = GetCurrentExePath();
+    if (!exe.empty()) {
+      const std::wstring val = L"\"" + exe + L"\"";
+      const DWORD bytes =
+          static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
+      ok = (RegSetValueExW(key, kStartupValueName, 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(val.c_str()),
+                           bytes) == ERROR_SUCCESS);
+    }
+  } else {
+    const LSTATUS st = RegDeleteValueW(key, kStartupValueName);
+    ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
+  }
+  RegCloseKey(key);
+  return ok;
+}
+
+bool HasScheduledTaskEntry() {
+  // Fast <0.1ms registry lookup in Windows Task Scheduler TaskCache (avoids
+  // spawning schtasks.exe which takes ~1-3s per query).
+  HKEY key = nullptr;
+  const std::wstring tree_path =
+      std::wstring(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\"
+                   L"Schedule\\TaskCache\\Tree\\") +
+      kScheduledTaskName;
+  const LSTATUS st = RegOpenKeyExW(
+      HKEY_LOCAL_MACHINE, tree_path.c_str(), 0,
+      KEY_READ | KEY_WOW64_64KEY, &key);
+  if (st == ERROR_SUCCESS) {
+    RegCloseKey(key);
+    return true;
+  }
+  if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
+    return false;
+  }
+  // Fallback only if TaskCache registry key access is restricted by policy.
+  DWORD code = 1;
+  const std::wstring cmd =
+      std::wstring(L"schtasks.exe /Query /TN \"") + kScheduledTaskName + L"\"";
+  return RunHiddenProcess(cmd, &code) && code == 0;
+}
+
+bool SetScheduledTaskEntry(bool enabled) {
+  if (enabled) {
+    const std::wstring exe = GetCurrentExePath();
+    if (exe.empty()) {
+      return false;
+    }
+    const std::wstring params =
+        std::wstring(L"/Create /F /SC ONLOGON /TN \"") + kScheduledTaskName +
+        L"\" /TR \"\\\"" + exe + L"\\\"\" /RL LIMITED";
+    DWORD code = 1;
+    if (RunHiddenProcess(L"schtasks.exe " + params, &code) && code == 0) {
+      return true;
+    }
+    // Retry elevated if system policy requires admin to create ONLOGON tasks.
+    return RunElevatedHidden(L"schtasks.exe", params, &code) && code == 0;
+  } else {
+    if (!HasScheduledTaskEntry()) {
+      return true;
+    }
+    const std::wstring params =
+        std::wstring(L"/Delete /F /TN \"") + kScheduledTaskName + L"\"";
+    DWORD code = 1;
+    if (RunHiddenProcess(L"schtasks.exe " + params, &code) && code == 0) {
+      return true;
+    }
+    return RunElevatedHidden(L"schtasks.exe", params, &code) && code == 0;
+  }
+}
+
+std::string DetectActiveNetworkType(bool network_connected) {
+  if (!network_connected) {
+    return "none";
+  }
+
+  auto classify_if_type = [](IFTYPE type) -> const char* {
+    if (type == IF_TYPE_IEEE80211) {
+      return "wifi";
+    }
+    if (type == IF_TYPE_ETHERNET_CSMACD || type == IF_TYPE_GIGABITETHERNET ||
+        type == IF_TYPE_FASTETHER || type == IF_TYPE_IEEE8023AD_LAG) {
+      return "ethernet";
+    }
+    return nullptr;
+  };
+
+  // 1. Check the active default-route interface first.
+  DWORD best_idx = 0;
+  if (GetBestInterface(0x08080808u, &best_idx) == NO_ERROR && best_idx != 0) {
+    MIB_IF_ROW2 row{};
+    row.InterfaceIndex = best_idx;
+    if (GetIfEntry2(&row) == NO_ERROR &&
+        row.InterfaceAndOperStatusFlags.HardwareInterface &&
+        !row.InterfaceAndOperStatusFlags.FilterInterface) {
+      if (const char* kind = classify_if_type(row.Type)) {
+        return kind;
+      }
+    }
+  }
+
+  // 2. Fallback when VPN / TUN virtual adapter owns the default route: inspect
+  // connected physical NICs (prefer Ethernet over Wi-Fi, matching Windows 11).
+  PMIB_IF_TABLE2 table = nullptr;
+  if (GetIfTable2(&table) == NO_ERROR && table) {
+    bool has_ethernet = false;
+    bool has_wifi = false;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+      const MIB_IF_ROW2& r = table->Table[i];
+      if (r.OperStatus != IfOperStatusUp ||
+          r.MediaConnectState != MediaConnectStateConnected ||
+          !r.InterfaceAndOperStatusFlags.HardwareInterface ||
+          r.InterfaceAndOperStatusFlags.FilterInterface) {
+        continue;
+      }
+      if (const char* kind = classify_if_type(r.Type)) {
+        if (std::strcmp(kind, "ethernet") == 0) {
+          has_ethernet = true;
+        } else if (std::strcmp(kind, "wifi") == 0) {
+          has_wifi = true;
+        }
+      }
+    }
+    FreeMibTable(table);
+    if (has_ethernet) return "ethernet";
+    if (has_wifi) return "wifi";
+  }
+
+  return "wifi";
+}
+
+void RestoreTaskbarWindowsImpl(bool force = false) {
+  const bool was_hidden = g_native_taskbar_hidden.exchange(false);
+  const bool had_saved_style = g_has_saved_primary_exstyle.exchange(false);
+  if (!force && !was_hidden && !had_saved_style) {
+    return;
+  }
+
+  if (HWND primary = TrayProxy::FindRealExplorerTrayWnd()) {
+    SetWindowRgn(primary, nullptr, TRUE);
+    const LONG_PTR current_ex = GetWindowLongPtrW(primary, GWL_EXSTYLE);
+    BYTE current_alpha = 255;
+    DWORD current_lwa_flags = 0;
+    const bool has_lwa =
+        (current_ex & WS_EX_LAYERED) != 0 &&
+        GetLayeredWindowAttributes(primary, nullptr, &current_alpha,
+                                   &current_lwa_flags) != FALSE;
+    if ((current_ex & WS_EX_LAYERED) != 0) {
+      SetLayeredWindowAttributes(primary, 0, 255, LWA_ALPHA);
+    }
+
+    if (had_saved_style) {
+      // Never re-apply a stale WS_EX_TRANSPARENT flag.
+      LONG_PTR restored_ex = g_saved_primary_exstyle.load() &
+                             ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+      SetWindowLongPtrW(primary, GWL_EXSTYLE, restored_ex);
+    } else {
+      LONG_PTR cleaned_ex =
+          current_ex & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+      // If a prior crash/hide left Shell_TrayWnd layered with alpha=0, strip
+      // WS_EX_LAYERED as well so Windows 11 restores stock taskbar hit-testing.
+      if (has_lwa && (current_lwa_flags & LWA_ALPHA) != 0 &&
+          current_alpha < 255) {
+        cleaned_ex &= ~static_cast<LONG_PTR>(WS_EX_LAYERED);
+      }
+      SetWindowLongPtrW(primary, GWL_EXSTYLE, cleaned_ex);
+    }
+    SetWindowPos(primary, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    ShowWindow(primary, SW_SHOWNA);
+    RedrawWindow(primary, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+  }
+
+  HWND secondary = nullptr;
+  while ((secondary = FindWindowExW(nullptr, secondary,
+                                    L"Shell_SecondaryTrayWnd", nullptr)) !=
+         nullptr) {
+    SetWindowRgn(secondary, nullptr, TRUE);
+    ShowWindow(secondary, SW_SHOWNA);
+    RedrawWindow(secondary, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+  }
+}
+
+void WriteCrashDiagnostics(EXCEPTION_POINTERS* info) {
+  if (!info || !info->ExceptionRecord) {
+    return;
+  }
+
+  const std::wstring dir = GetAppDataDir();
+  const std::wstring dmp_path = dir + L"\\crash.dmp";
+  const std::wstring log_path = dir + L"\\crash.log";
+
+  HANDLE dmp_file = CreateFileW(dmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (dmp_file != INVALID_HANDLE_VALUE) {
+    MINIDUMP_EXCEPTION_INFORMATION mdei{};
+    mdei.ThreadId = GetCurrentThreadId();
+    mdei.ExceptionPointers = info;
+    mdei.ClientPointers = FALSE;
+    MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), dmp_file,
+                      MiniDumpNormal, &mdei, nullptr, nullptr);
+    CloseHandle(dmp_file);
+  }
+
+  HANDLE log_file = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                nullptr);
+  if (log_file == INVALID_HANDLE_VALUE) {
+    return;
+  }
+
+  auto write_str = [log_file](const std::string& s) {
+    DWORD written = 0;
+    WriteFile(log_file, s.data(), static_cast<DWORD>(s.size()), &written,
+              nullptr);
+  };
+
+  auto format_addr = [](DWORD64 addr) -> std::string {
+    char line[512] = {};
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(addr)),
+                           &mod) &&
+        mod) {
+      char path[MAX_PATH] = {};
+      DWORD len = GetModuleFileNameA(mod, path, ARRAYSIZE(path));
+      const char* base_name = path;
+      if (len > 0) {
+        for (DWORD i = len; i > 0; --i) {
+          if (path[i - 1] == '\\' || path[i - 1] == '/') {
+            base_name = path + i;
+            break;
+          }
+        }
+      }
+      const DWORD64 rva = addr - reinterpret_cast<DWORD64>(mod);
+      std::snprintf(line, sizeof(line), "0x%016llX (%s+0x%llX)",
+                    static_cast<unsigned long long>(addr), base_name,
+                    static_cast<unsigned long long>(rva));
+    } else {
+      std::snprintf(line, sizeof(line), "0x%016llX (<unknown>)",
+                    static_cast<unsigned long long>(addr));
+    }
+    return std::string(line);
+  };
+
+  SYSTEMTIME st{};
+  GetLocalTime(&st);
+
+  char header[1024] = {};
+  const auto* rec = info->ExceptionRecord;
+  std::snprintf(
+      header, sizeof(header),
+      "LiquidGlassTaskbar Crash Report\r\n"
+      "Time: %04u-%02u-%02u %02u:%02u:%02u.%03u\r\n"
+      "PID: %lu, TID: %lu\r\n"
+      "ExceptionCode: 0x%08lX, Flags: 0x%08lX\r\n"
+      "ExceptionAddress: %s\r\n"
+      "NumParams: %lu, Param0: 0x%llX, Param1: 0x%llX\r\n"
+      "Stack Trace:\r\n",
+      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+      st.wMilliseconds, GetCurrentProcessId(), GetCurrentThreadId(),
+      rec->ExceptionCode, rec->ExceptionFlags,
+      format_addr(reinterpret_cast<DWORD64>(rec->ExceptionAddress)).c_str(),
+      rec->NumberParameters,
+      rec->NumberParameters > 0
+          ? static_cast<unsigned long long>(rec->ExceptionInformation[0])
+          : 0ULL,
+      rec->NumberParameters > 1
+          ? static_cast<unsigned long long>(rec->ExceptionInformation[1])
+          : 0ULL);
+  write_str(header);
+
+#ifdef _M_AMD64
+  if (info->ContextRecord) {
+    HANDLE process = GetCurrentProcess();
+    HANDLE thread = GetCurrentThread();
+    SymInitialize(process, nullptr, TRUE);
+
+    CONTEXT ctx = *info->ContextRecord;
+    STACKFRAME64 frame{};
+    frame.AddrPC.Offset = ctx.Rip;
+    frame.AddrPC.Mode = AddrModeFlat;
+    frame.AddrFrame.Offset = ctx.Rbp;
+    frame.AddrFrame.Mode = AddrModeFlat;
+    frame.AddrStack.Offset = ctx.Rsp;
+    frame.AddrStack.Mode = AddrModeFlat;
+
+    for (int i = 0; i < 32; ++i) {
+      if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, thread, &frame, &ctx,
+                       nullptr, SymFunctionTableAccess64, SymGetModuleBase64,
+                       nullptr) ||
+          frame.AddrPC.Offset == 0) {
+        break;
+      }
+      char line[600] = {};
+      std::snprintf(line, sizeof(line), "  #%02d %s\r\n", i,
+                    format_addr(frame.AddrPC.Offset).c_str());
+      write_str(line);
+    }
+
+    SymCleanup(process);
+  }
+#endif
+
+  CloseHandle(log_file);
+}
+
+void __cdecl OnAtExitRestoreTaskbar() {
+  RestoreTaskbarWindowsImpl();
+}
+
+LONG WINAPI OnUnhandledExceptionRestoreTaskbar(EXCEPTION_POINTERS* info) {
+  RestoreTaskbarWindowsImpl();
+  if (!g_handling_crash.exchange(true)) {
+    WriteCrashDiagnostics(info);
+  }
+  if (g_prev_exception_filter) {
+    return g_prev_exception_filter(info);
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+std::string WideToUtf8(const std::wstring& wide) {
+  if (wide.empty()) {
+    return {};
+  }
+  int len = WideCharToMultiByte(CP_UTF8, 0, wide.data(),
+                                static_cast<int>(wide.size()), nullptr, 0,
+                                nullptr, nullptr);
+  if (len <= 0) {
+    return {};
+  }
+  std::string out(static_cast<size_t>(len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                      out.data(), len, nullptr, nullptr);
+  return out;
+}
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) {
+    return {};
+  }
+  int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+                                static_cast<int>(utf8.size()), nullptr, 0);
+  if (len <= 0) {
+    return {};
+  }
+  std::wstring out(static_cast<size_t>(len), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                      out.data(), len);
+  return out;
+}
+
+std::wstring GetWindowClassNameStr(HWND hwnd) {
+  wchar_t buf[256] = {};
+  int len = GetClassNameW(hwnd, buf, ARRAYSIZE(buf));
+  if (len <= 0) {
+    return {};
+  }
+  return std::wstring(buf, static_cast<size_t>(len));
+}
+
+std::wstring GetWindowTitleStr(HWND hwnd) {
+  int len = GetWindowTextLengthW(hwnd);
+  if (len <= 0) {
+    return {};
+  }
+  std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+  int copied = GetWindowTextW(hwnd, buf.data(), len + 1);
+  if (copied <= 0) {
+    return {};
+  }
+  buf.resize(static_cast<size_t>(copied));
+  return buf;
+}
+
+std::wstring ToLowerStr(std::wstring s) {
+  for (wchar_t& ch : s) {
+    ch = static_cast<wchar_t>(std::towlower(ch));
+  }
+  return s;
+}
+
+std::wstring GetProcessFullPathByPid(DWORD pid) {
+  if (pid == 0) {
+    return {};
+  }
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!proc) {
+    return {};
+  }
+  wchar_t path[MAX_PATH] = {};
+  DWORD sz = ARRAYSIZE(path);
+  std::wstring result;
+  if (QueryFullProcessImageNameW(proc, 0, path, &sz) && sz > 0) {
+    result.assign(path, sz);
+  }
+  CloseHandle(proc);
+  return result;
+}
+
+std::wstring GetWindowExecutablePath(HWND hwnd) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  std::wstring path = GetProcessFullPathByPid(pid);
+
+  // Unwrap UWP ApplicationFrameHost to the hosted CoreWindow process if found.
+  const std::wstring lower = ToLowerStr(path);
+  if (lower.size() >= 24 &&
+      lower.compare(lower.size() - 24, 24, L"applicationframehost.exe") == 0) {
+    struct ChildSearch {
+      DWORD host_pid;
+      DWORD child_pid;
+    } cs{pid, 0};
+    EnumChildWindows(
+        hwnd,
+        [](HWND child, LPARAM lparam) -> BOOL {
+          auto* s = reinterpret_cast<ChildSearch*>(lparam);
+          DWORD cpid = 0;
+          GetWindowThreadProcessId(child, &cpid);
+          if (cpid != 0 && cpid != s->host_pid) {
+            s->child_pid = cpid;
+            return FALSE;
+          }
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&cs));
+    if (cs.child_pid != 0) {
+      std::wstring real_path = GetProcessFullPathByPid(cs.child_pid);
+      if (!real_path.empty()) {
+        return real_path;
+      }
+    }
+  }
+  return path;
+}
+
+std::wstring GetProcessExeLower(HWND hwnd) {
+  std::wstring full = GetWindowExecutablePath(hwnd);
+  if (full.empty()) {
+    return {};
+  }
+  size_t pos = full.find_last_of(L"\\/");
+  return ToLowerStr(pos == std::wstring::npos ? full : full.substr(pos + 1));
+}
+
+// Inline PKEY_AppUserModel_ID so no extra propsys.lib linkage is required.
+constexpr PROPERTYKEY kPkeyAppUserModelId = {
+    {0x9F4C2855,
+     0x9F79,
+     0x4B39,
+     {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+    5};
+
+std::wstring GetWindowAppUserModelId(HWND hwnd) {
+  if (!hwnd || !IsWindow(hwnd)) {
+    return {};
+  }
+  Microsoft::WRL::ComPtr<IPropertyStore> store;
+  if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) ||
+      !store) {
+    return {};
+  }
+  PROPVARIANT pv;
+  PropVariantInit(&pv);
+  std::wstring result;
+  if (SUCCEEDED(store->GetValue(kPkeyAppUserModelId, &pv))) {
+    if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0] != L'\0') {
+      result.assign(pv.pwszVal);
+    }
+    PropVariantClear(&pv);
+  }
+  return result;
+}
+
+std::wstring BuildWindowGroupKey(HWND hwnd,
+                                 const std::wstring& exe_lower,
+                                 std::wstring* out_aumid_lower = nullptr) {
+  const std::wstring aumid = GetWindowAppUserModelId(hwnd);
+  const std::wstring aumid_lower = ToLowerStr(aumid);
+  if (out_aumid_lower) {
+    *out_aumid_lower = aumid_lower;
+  }
+  if (!aumid_lower.empty()) {
+    return L"aumid:" + aumid_lower;
+  }
+  if (!exe_lower.empty()) {
+    return L"exe:" + exe_lower;
+  }
+  return L"hwnd:" +
+         std::to_wstring(reinterpret_cast<uintptr_t>(hwnd));
+}
+
+bool IsLikelyWebAppAumid(const std::wstring& aumid_lower) {
+  return aumid_lower.find(L"._crx_") != std::wstring::npos ||
+         aumid_lower.find(L"webapp") != std::wstring::npos ||
+         aumid_lower.find(L"pwa") != std::wstring::npos;
+}
+
+bool IsWindowCloaked(HWND hwnd) {
+  DWORD cloaked = 0;
+  if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
+                                      sizeof(cloaked)))) {
+    return cloaked != 0;
+  }
+  return false;
+}
+
+constexpr ULONG_PTR kInjectedKeyTag = 0x4C47544Bu;
+
+void SendKeyStroke(WORD vk, bool key_up) {
+  INPUT input{};
+  input.type = INPUT_KEYBOARD;
+  input.ki.wVk = vk;
+  input.ki.dwFlags = key_up ? KEYEVENTF_KEYUP : 0;
+  input.ki.dwExtraInfo = kInjectedKeyTag;
+  SendInput(1, &input, sizeof(INPUT));
+}
+
+void InjectWinSuppressDummyKey() {
+  INPUT inputs[2] = {};
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wVk = 0xE8;
+  inputs[0].ki.dwExtraInfo = kInjectedKeyTag;
+  inputs[1].type = INPUT_KEYBOARD;
+  inputs[1].ki.wVk = 0xE8;
+  inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  inputs[1].ki.dwExtraInfo = kInjectedKeyTag;
+  SendInput(2, inputs, sizeof(INPUT));
+}
+
+void SendWinCombo(WORD vk) {
+  INPUT inputs[4] = {};
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wVk = VK_LWIN;
+  inputs[0].ki.dwExtraInfo = kInjectedKeyTag;
+  inputs[1].type = INPUT_KEYBOARD;
+  inputs[1].ki.wVk = vk;
+  inputs[1].ki.dwExtraInfo = kInjectedKeyTag;
+  inputs[2].type = INPUT_KEYBOARD;
+  inputs[2].ki.wVk = vk;
+  inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+  inputs[2].ki.dwExtraInfo = kInjectedKeyTag;
+  inputs[3].type = INPUT_KEYBOARD;
+  inputs[3].ki.wVk = VK_LWIN;
+  inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+  inputs[3].ki.dwExtraInfo = kInjectedKeyTag;
+  SendInput(4, inputs, sizeof(INPUT));
+}
+
+// Runs strictly on an MTA background worker thread so synchronous out-of-proc
+// UIA calls never block or re-enter the Flutter STA UI thread.
+bool InvokeTrayChevronUiaOnMtaThread() {
+  HWND tray = TrayProxy::FindRealExplorerTrayWnd();
+  if (!tray) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<IUIAutomation> uia;
+  if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&uia))) ||
+      !uia) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<IUIAutomationElement> root;
+  if (FAILED(uia->ElementFromHandle(tray, &root)) || !root) {
+    return false;
+  }
+
+  VARIANT btn_var;
+  VariantInit(&btn_var);
+  btn_var.vt = VT_I4;
+  btn_var.lVal = UIA_ButtonControlTypeId;
+  Microsoft::WRL::ComPtr<IUIAutomationCondition> cond;
+  if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, btn_var,
+                                          &cond)) ||
+      !cond) {
+    VariantClear(&btn_var);
+    return false;
+  }
+  VariantClear(&btn_var);
+
+  Microsoft::WRL::ComPtr<IUIAutomationElementArray> buttons;
+  if (FAILED(root->FindAll(TreeScope_Descendants, cond.Get(), &buttons)) ||
+      !buttons) {
+    return false;
+  }
+
+  int count = 0;
+  buttons->get_Length(&count);
+  for (int i = 0; i < count; ++i) {
+    Microsoft::WRL::ComPtr<IUIAutomationElement> elem;
+    if (FAILED(buttons->GetElement(i, &elem)) || !elem) {
+      continue;
+    }
+
+    BSTR cls_bstr = nullptr;
+    BSTR auto_bstr = nullptr;
+    BSTR name_bstr = nullptr;
+    elem->get_CurrentClassName(&cls_bstr);
+    elem->get_CurrentAutomationId(&auto_bstr);
+    elem->get_CurrentName(&name_bstr);
+
+    std::wstring cls = cls_bstr ? ToLowerStr(cls_bstr) : L"";
+    std::wstring auto_id = auto_bstr ? ToLowerStr(auto_bstr) : L"";
+    std::wstring name = name_bstr ? ToLowerStr(name_bstr) : L"";
+
+    if (cls_bstr) SysFreeString(cls_bstr);
+    if (auto_bstr) SysFreeString(auto_bstr);
+    if (name_bstr) SysFreeString(name_bstr);
+
+    const bool is_chevron =
+        (cls.find(L"chevron") != std::wstring::npos) ||
+        (auto_id == L"systemtrayicon" &&
+         (name.find(L"隐藏") != std::wstring::npos ||
+          name.find(L"hidden") != std::wstring::npos ||
+          name.find(L"overflow") != std::wstring::npos)) ||
+        (name.find(L"显示隐藏的图标") != std::wstring::npos) ||
+        (name.find(L"show hidden icons") != std::wstring::npos);
+
+    if (!is_chevron) {
+      continue;
+    }
+
+    Microsoft::WRL::ComPtr<IUIAutomationInvokePattern> invoke;
+    if (SUCCEEDED(elem->GetCurrentPatternAs(UIA_InvokePatternId,
+                                            IID_PPV_ARGS(&invoke))) &&
+        invoke) {
+      if (SUCCEEDED(invoke->Invoke())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool TryFindJsonValueStart(const std::string& json,
+                           const char* key,
+                           size_t* out_pos) {
+  const std::string quoted = std::string("\"") + key + "\"";
+  size_t pos = json.find(quoted);
+  while (pos != std::string::npos) {
+    size_t colon = pos + quoted.size();
+    while (colon < json.size() &&
+           std::isspace(static_cast<unsigned char>(json[colon]))) {
+      ++colon;
+    }
+    if (colon < json.size() && json[colon] == ':') {
+      size_t val = colon + 1;
+      while (val < json.size() &&
+             std::isspace(static_cast<unsigned char>(json[val]))) {
+        ++val;
+      }
+      if (val < json.size()) {
+        *out_pos = val;
+        return true;
+      }
+    }
+    pos = json.find(quoted, pos + quoted.size());
+  }
+  return false;
+}
+
+bool TryExtractJsonBool(const std::string& json, const char* key, bool* out) {
+  size_t val = 0;
+  if (!TryFindJsonValueStart(json, key, &val)) {
+    return false;
+  }
+  if (json.compare(val, 4, "true") == 0) {
+    *out = true;
+    return true;
+  }
+  if (json.compare(val, 5, "false") == 0) {
+    *out = false;
+    return true;
+  }
+  return false;
+}
+
+bool TryExtractJsonDouble(const std::string& json,
+                          const char* key,
+                          double* out) {
+  size_t val = 0;
+  if (!TryFindJsonValueStart(json, key, &val)) {
+    return false;
+  }
+  const char* start = json.c_str() + val;
+  char* end = nullptr;
+  double parsed = std::strtod(start, &end);
+  if (end == start) {
+    return false;
+  }
+  *out = parsed;
+  return true;
+}
+
+bool ExtractInt64Arg(const flutter::EncodableMap* args,
+                     const char* key,
+                     int64_t* out) {
+  if (!args) {
+    return false;
+  }
+  auto it = args->find(flutter::EncodableValue(key));
+  if (it == args->end()) {
+    return false;
+  }
+  if (const auto* v64 = std::get_if<int64_t>(&it->second)) {
+    *out = *v64;
+    return true;
+  }
+  if (const auto* v32 = std::get_if<int32_t>(&it->second)) {
+    *out = static_cast<int64_t>(*v32);
+    return true;
+  }
+  return false;
+}
+
+bool ExtractDoubleArg(const flutter::EncodableMap* args,
+                      const char* key,
+                      double* out) {
+  if (!args) {
+    return false;
+  }
+  auto it = args->find(flutter::EncodableValue(key));
+  if (it == args->end()) {
+    return false;
+  }
+  if (const auto* d = std::get_if<double>(&it->second)) {
+    *out = *d;
+    return true;
+  }
+  if (const auto* i32 = std::get_if<int32_t>(&it->second)) {
+    *out = static_cast<double>(*i32);
+    return true;
+  }
+  if (const auto* i64 = std::get_if<int64_t>(&it->second)) {
+    *out = static_cast<double>(*i64);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+TaskbarShell* TaskbarShell::active_instance_ = nullptr;
+
+TaskbarShell::~TaskbarShell() {
+  Shutdown();
+}
+
+void TaskbarShell::RestoreNativeTaskbar(bool force) {
+  RestoreTaskbarWindowsImpl(force);
+}
+
+flutter::EncodableMap TaskbarShell::QueryStartupStatus() {
+  const bool has_task = HasScheduledTaskEntry();
+  const bool has_reg = HasRegistryRunEntry();
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("enabled")] =
+      flutter::EncodableValue(has_task || has_reg);
+  map[flutter::EncodableValue("useScheduledTask")] =
+      flutter::EncodableValue(has_task);
+  map[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
+  return map;
+}
+
+flutter::EncodableMap TaskbarShell::ApplyStartupSettings(
+    bool enabled,
+    bool use_scheduled_task) {
+  bool ok = true;
+  if (!enabled) {
+    ok = SetRegistryRunEntry(false) && SetScheduledTaskEntry(false);
+  } else if (use_scheduled_task) {
+    ok = SetScheduledTaskEntry(true);
+    if (ok) {
+      SetRegistryRunEntry(false);
+    }
+  } else {
+    ok = SetRegistryRunEntry(true);
+    if (ok) {
+      SetScheduledTaskEntry(false);
+    }
+  }
+
+  flutter::EncodableMap res = QueryStartupStatus();
+  res[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
+  return res;
+}
+
+std::string TaskbarShell::LoadConfigJson() {
+  std::wstring path = GetConfigFilePath();
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return {};
+  }
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
+      size.QuadPart > 1024 * 1024) {
+    CloseHandle(file);
+    return {};
+  }
+  std::string out(static_cast<size_t>(size.QuadPart), '\0');
+  DWORD read_bytes = 0;
+  BOOL ok = ReadFile(file, out.data(), static_cast<DWORD>(out.size()),
+                     &read_bytes, nullptr);
+  CloseHandle(file);
+  if (!ok) {
+    return {};
+  }
+  out.resize(read_bytes);
+  return out;
+}
+
+bool TaskbarShell::SaveConfigJson(const std::string& json) {
+  if (json.empty() || json.size() > 1024 * 1024) {
+    return false;
+  }
+  std::wstring path = GetConfigFilePath();
+  std::wstring tmp_path = path + L".tmp";
+  HANDLE file = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  DWORD written = 0;
+  BOOL ok = WriteFile(file, json.data(), static_cast<DWORD>(json.size()),
+                      &written, nullptr);
+  CloseHandle(file);
+  if (!ok || written != json.size()) {
+    DeleteFileW(tmp_path.c_str());
+    return false;
+  }
+  return MoveFileExW(tmp_path.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
+                              FlutterDesktopTextureRegistrarRef tex_registrar,
+                              HWND hwnd,
+                              DesktopCapture* capture) {
+  if (!engine || !hwnd || !capture) {
+    return false;
+  }
+
+  shutting_down_.store(false, std::memory_order_release);
+  engine_ = engine;
+  self_hwnd_ = hwnd;
+  tex_registrar_ = tex_registrar;
+  capture_ = capture;
+  active_instance_ = this;
+
+  std::atexit(OnAtExitRestoreTaskbar);
+  if (!g_prev_exception_filter) {
+    g_prev_exception_filter =
+        SetUnhandledExceptionFilter(OnUnhandledExceptionRestoreTaskbar);
+  }
+
+  CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                   IID_PPV_ARGS(&wic_factory_));
+  InitIconAtlas();
+  LoadPinnedApps();
+  tooltip_.Initialize();
+
+  if (!engine->messenger()) {
+    return false;
+  }
+
+  channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      engine->messenger(), "liquid_glass_taskbar/native",
+      &flutter::StandardMethodCodec::GetInstance());
+
+  channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) { HandleMethodCall(call, std::move(result)); });
+
+  HWND fg = GetForegroundWindow();
+  if (fg && fg != self_hwnd_) {
+    last_foreground_hwnd_ = fg;
+  }
+
+  std::string initial_json = LoadConfigJson();
+  if (!initial_json.empty()) {
+    ApplyLayoutConfigFromJson(initial_json, true);
+  }
+
+  StartStatusWorker();
+  StartPanelWorker();
+  SetUseLiquidTray(use_liquid_tray_);
+  InstallWinEventHooks();
+  InstallGlobalHotkeyHook();
+  RegisterPowerAndSessionNotifications();
+  LayoutFloatingWindow(false);
+  UpdateCaptureActiveHeight();
+  SetExcludeFromCapture(exclude_from_capture_);
+  SetTimer(self_hwnd_, kFullscreenCheckTimerId, 500, nullptr);
+  return true;
+}
+
+void TaskbarShell::Shutdown() {
+  shutting_down_.store(true, std::memory_order_release);
+  ++reveal_callback_seq_;
+  reveal_waiting_ = false;
+  pending_overlay_reveal_ = false;
+  pending_volume_reveal_ = false;
+  pending_overlay_result_.reset();
+  tray_proxy_.Stop();
+  tray_icon_slots_.clear();
+  UnregisterPowerAndSessionNotifications();
+  UninstallGlobalHotkeyHook();
+  UninstallContextMenuDismissHooks();
+  UninstallFlyoutLocationHook();
+  UninstallWinEventHooks();
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kWinEventTimerId);
+    KillTimer(self_hwnd_, kFlyoutRepositionTimerId);
+    KillTimer(self_hwnd_, kOverflowKeyTimerId);
+    KillTimer(self_hwnd_, kOverflowWatchTimerId);
+    KillTimer(self_hwnd_, kFullscreenCheckTimerId);
+    KillTimer(self_hwnd_, kOverlayRevealTimerId);
+    KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
+  }
+
+  StopPanelWorker();
+  StopStatusWorker();
+  if (overflow_thread_.joinable()) {
+    overflow_thread_.join();
+  }
+
+  tooltip_.Shutdown();
+  SetNativeTaskbarHidden(false);
+  RestoreNativeTaskbar(true);
+
+  if (channel_) {
+    channel_->SetMethodCallHandler(nullptr);
+    channel_.reset();
+  }
+  ShutdownIconAtlas();
+  ClearWindowThumbnails();
+  ordered_windows_.clear();
+  group_last_active_hwnds_.clear();
+  pinned_apps_.clear();
+  icon_cache_.clear();
+  window_meta_cache_.clear();
+  start_app_icon_slots_.clear();
+  cached_start_apps_cache_.clear();
+  winx_locked_hwnd_ = nullptr;
+  wic_factory_.Reset();
+
+  if (active_instance_ == this) {
+    active_instance_ = nullptr;
+  }
+  engine_ = nullptr;
+  self_hwnd_ = nullptr;
+  tex_registrar_ = nullptr;
+  capture_ = nullptr;
+}
+
+void TaskbarShell::StartStatusWorker() {
+  StopStatusWorker();
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_worker_stop_ = false;
+  }
+  status_thread_ = std::thread(&TaskbarShell::StatusWorkerLoop, this);
+}
+
+void TaskbarShell::StopStatusWorker() {
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_worker_stop_ = true;
+  }
+  status_cv_.notify_all();
+  if (status_thread_.joinable()) {
+    status_thread_.join();
+  }
+}
+
+void TaskbarShell::QueueVolumeDelta(double delta) {
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    if (has_pending_volume_set_) {
+      pending_volume_set_ = std::clamp(pending_volume_set_ + delta, 0.0, 1.0);
+    } else {
+      pending_volume_delta_ += delta;
+    }
+  }
+  status_cv_.notify_one();
+}
+
+void TaskbarShell::QueueVolumeSet(double value) {
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    has_pending_volume_set_ = true;
+    pending_volume_set_ = std::clamp(value, 0.0, 1.0);
+    pending_volume_delta_ = 0.0;
+  }
+  status_cv_.notify_one();
+}
+
+void TaskbarShell::QueueMuteToggle() {
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    pending_mute_toggle_ = !pending_mute_toggle_;
+  }
+  status_cv_.notify_one();
+}
+
+void TaskbarShell::StatusWorkerLoop() {
+  const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool com_init = SUCCEEDED(com_hr);
+
+  Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+  Microsoft::WRL::ComPtr<IMMDevice> cached_audio_device;
+  Microsoft::WRL::ComPtr<IAudioEndpointVolume> cached_endpoint_vol;
+  Microsoft::WRL::ComPtr<INetworkListManager> nlm;
+
+  if (com_init) {
+    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                     CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&enumerator));
+    CoCreateInstance(CLSID_NetworkListManager, nullptr, CLSCTX_ALL,
+                     IID_PPV_ARGS(&nlm));
+  }
+
+  ULONGLONG last_audio_refresh_ms = 0;
+  ULONGLONG last_update_check_ms = 0;
+  bool cached_update_pending = false;
+  bool have_prev_status = false;
+  CachedSystemStatus prev_pushed{};
+
+  while (true) {
+    double vol_delta = 0.0;
+    bool has_vol_set = false;
+    double vol_set = 0.7;
+    bool toggle_mute = false;
+    {
+      std::lock_guard<std::mutex> lock(status_mutex_);
+      if (status_worker_stop_ ||
+          shutting_down_.load(std::memory_order_acquire)) {
+        break;
+      }
+      vol_delta = pending_volume_delta_;
+      pending_volume_delta_ = 0.0;
+      has_vol_set = has_pending_volume_set_;
+      vol_set = pending_volume_set_;
+      has_pending_volume_set_ = false;
+      toggle_mute = pending_mute_toggle_;
+      pending_mute_toggle_ = false;
+    }
+
+    const bool had_audio_action =
+        has_vol_set || (std::abs(vol_delta) > 1e-4) || toggle_mute;
+
+    // Sleep cleanly without COM/RPC/registry polling while screen is locked or off.
+    if (!had_audio_action && power_paused_.load(std::memory_order_acquire)) {
+      std::unique_lock<std::mutex> lock(status_mutex_);
+      status_cv_.wait_for(lock, std::chrono::milliseconds(4000), [this]() {
+        return status_worker_stop_ ||
+               shutting_down_.load(std::memory_order_acquire) ||
+               !power_paused_.load(std::memory_order_acquire) ||
+               has_pending_volume_set_ ||
+               std::abs(pending_volume_delta_) > 1e-4 || pending_mute_toggle_;
+      });
+      continue;
+    }
+
+    const ULONGLONG now_ms = GetTickCount64();
+    double volume = prev_pushed.volume;
+    bool muted = prev_pushed.muted;
+    bool network_connected = prev_pushed.network_connected;
+
+    if (enumerator) {
+      // Reuse cached IAudioEndpointVolume across polls; refresh endpoint every
+      // 20s or immediately if a call fails (e.g. headphones plugged/unplugged).
+      const bool need_rebind =
+          !cached_endpoint_vol || (now_ms - last_audio_refresh_ms) >= 20000;
+      if (need_rebind) {
+        cached_endpoint_vol.Reset();
+        cached_audio_device.Reset();
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(
+                eRender, eConsole, &cached_audio_device)) &&
+            cached_audio_device) {
+          cached_audio_device->Activate(__uuidof(IAudioEndpointVolume),
+                                        CLSCTX_INPROC_SERVER, nullptr,
+                                        &cached_endpoint_vol);
+        }
+        last_audio_refresh_ms = now_ms;
+      }
+
+      if (cached_endpoint_vol) {
+        float scalar = 0.7f;
+        BOOL is_muted = FALSE;
+        const HRESULT hr_vol =
+            cached_endpoint_vol->GetMasterVolumeLevelScalar(&scalar);
+        const HRESULT hr_mute = cached_endpoint_vol->GetMute(&is_muted);
+        if (FAILED(hr_vol) || FAILED(hr_mute)) {
+          cached_endpoint_vol.Reset();
+          cached_audio_device.Reset();
+          last_audio_refresh_ms = 0;
+        } else {
+          volume = std::clamp(static_cast<double>(scalar), 0.0, 1.0);
+          muted = (is_muted != FALSE);
+
+          if (has_vol_set || std::abs(vol_delta) > 1e-4) {
+            const double target_vol =
+                has_vol_set ? std::clamp(vol_set, 0.0, 1.0)
+                            : std::clamp(volume + vol_delta, 0.0, 1.0);
+            const float next = static_cast<float>(target_vol);
+            if (SUCCEEDED(cached_endpoint_vol->SetMasterVolumeLevelScalar(
+                    next, nullptr))) {
+              volume = static_cast<double>(next);
+              if (next > 0.005f && muted) {
+                if (SUCCEEDED(cached_endpoint_vol->SetMute(FALSE, nullptr))) {
+                  muted = false;
+                }
+              }
+            }
+          }
+
+          if (toggle_mute) {
+            const BOOL next_mute = muted ? FALSE : TRUE;
+            if (SUCCEEDED(cached_endpoint_vol->SetMute(next_mute, nullptr))) {
+              muted = (next_mute != FALSE);
+            }
+          }
+        }
+      }
+    }
+
+    if (nlm) {
+      NLM_CONNECTIVITY conn = NLM_CONNECTIVITY_DISCONNECTED;
+      if (SUCCEEDED(nlm->GetConnectivity(&conn))) {
+        network_connected =
+            (conn & (NLM_CONNECTIVITY_IPV4_INTERNET |
+                     NLM_CONNECTIVITY_IPV6_INTERNET |
+                     NLM_CONNECTIVITY_IPV4_SUBNET |
+                     NLM_CONNECTIVITY_IPV6_SUBNET)) != 0;
+      }
+    }
+
+    const std::string network_type = DetectActiveNetworkType(network_connected);
+    // Windows Update pending-reboot registry keys rarely change; poll every 5m.
+    if (last_update_check_ms == 0 ||
+        (now_ms - last_update_check_ms) >= 300000) {
+      cached_update_pending = shell_panels::QueryWindowsUpdatePending();
+      last_update_check_ms = now_ms;
+    }
+    const bool update_pending = cached_update_pending;
+
+    {
+      std::lock_guard<std::mutex> lock(status_mutex_);
+      cached_status_.volume = volume;
+      cached_status_.muted = muted;
+      cached_status_.network_connected = network_connected;
+      cached_status_.network_type = network_type;
+      cached_status_.update_pending = update_pending;
+    }
+
+    const bool status_changed =
+        !have_prev_status ||
+        std::abs(volume - prev_pushed.volume) >= 0.005 ||
+        muted != prev_pushed.muted ||
+        network_connected != prev_pushed.network_connected ||
+        network_type != prev_pushed.network_type ||
+        update_pending != prev_pushed.update_pending;
+
+    if ((had_audio_action || status_changed) &&
+        !shutting_down_.load(std::memory_order_acquire) && self_hwnd_) {
+      prev_pushed.volume = volume;
+      prev_pushed.muted = muted;
+      prev_pushed.network_connected = network_connected;
+      prev_pushed.network_type = network_type;
+      prev_pushed.update_pending = update_pending;
+      have_prev_status = true;
+      PostMessageW(self_hwnd_, kWmStatusUpdated, 0, 0);
+    }
+
+    std::unique_lock<std::mutex> lock(status_mutex_);
+    status_cv_.wait_for(lock, std::chrono::milliseconds(4000), [this]() {
+      return status_worker_stop_ ||
+             shutting_down_.load(std::memory_order_acquire) ||
+             has_pending_volume_set_ ||
+             std::abs(pending_volume_delta_) > 1e-4 || pending_mute_toggle_;
+    });
+  }
+
+  cached_endpoint_vol.Reset();
+  cached_audio_device.Reset();
+  nlm.Reset();
+  enumerator.Reset();
+  if (com_init) {
+    CoUninitialize();
+  }
+}
+
+void TaskbarShell::OnStatusUpdatedMessage() {
+  if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+    channel_->InvokeMethod(
+        "onStatusChanged",
+        std::make_unique<flutter::EncodableValue>(QuerySystemStatus()));
+  }
+}
+
+namespace {
+
+bool TryExtractJsonStringField(const std::string& json,
+                               const char* key,
+                               std::string* out) {
+  if (!key || !out) return false;
+  const std::string needle = std::string("\"") + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() &&
+         std::isspace(static_cast<unsigned char>(json[pos]))) {
+    ++pos;
+  }
+  if (pos >= json.size() || json[pos] != '"') return false;
+  ++pos;
+  std::string result;
+  while (pos < json.size()) {
+    char ch = json[pos++];
+    if (ch == '\\' && pos < json.size()) {
+      char next = json[pos++];
+      if (next == '"' || next == '\\' || next == '/') {
+        result.push_back(next);
+      } else if (next == 'n') {
+        result.push_back('\n');
+      } else if (next == 'r') {
+        result.push_back('\r');
+      } else if (next == 't') {
+        result.push_back('\t');
+      } else {
+        result.push_back(next);
+      }
+      continue;
+    }
+    if (ch == '"') {
+      *out = std::move(result);
+      return true;
+    }
+    result.push_back(ch);
+  }
+  return false;
+}
+
+}  // namespace
+
+void TaskbarShell::ApplyLayoutConfigFromJson(const std::string& json,
+                                             bool apply_native_taskbar_toggle) {
+  bool b_val = false;
+  double d_val = 0.0;
+  std::string s_val;
+
+  if (TryExtractJsonBool(json, "autoWidth", &b_val)) {
+    auto_width_ = b_val;
+  }
+  if (TryExtractJsonDouble(json, "capsuleWidth", &d_val)) {
+    custom_bar_width_logical_ =
+        std::clamp(static_cast<int>(std::lround(d_val)), 680, 2400);
+  }
+  if (TryExtractJsonDouble(json, "capsuleHeight", &d_val)) {
+    base_bar_height_logical_ =
+        std::clamp(static_cast<int>(std::lround(d_val)), 48, 74);
+  }
+  if (TryExtractJsonDouble(json, "cornerRadius", &d_val)) {
+    bar_corner_radius_logical_ = std::clamp(d_val, 12.0, 32.0);
+  }
+  if (TryExtractJsonDouble(json, "bottomMargin", &d_val)) {
+    bottom_margin_logical_ =
+        std::clamp(static_cast<int>(std::lround(d_val)), 4, 36);
+  }
+  if (TryExtractJsonBool(json, "alignSystemFlyouts", &b_val)) {
+    align_system_flyouts_ = b_val;
+  }
+  if (TryExtractJsonBool(json, "useLiquidTray", &b_val)) {
+    SetUseLiquidTray(b_val);
+  }
+  bool clash_cfg_changed = false;
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    if (TryExtractJsonStringField(json, "clashApiUrl", &s_val) &&
+        !s_val.empty() && s_val != clash_api_url_) {
+      clash_api_url_ = s_val;
+      clash_cfg_changed = true;
+    }
+    if (TryExtractJsonStringField(json, "clashSecret", &s_val) &&
+        s_val != clash_secret_) {
+      clash_secret_ = s_val;
+      clash_cfg_changed = true;
+    }
+  }
+  if (clash_cfg_changed) {
+    QueueControlCenterRefresh();
+  }
+  if (TryExtractJsonBool(json, "excludeFromCapture", &b_val)) {
+    SetExcludeFromCapture(b_val);
+  }
+  if (apply_native_taskbar_toggle &&
+      TryExtractJsonBool(json, "hideNativeTaskbar", &b_val)) {
+    SetNativeTaskbarHidden(b_val);
+    return;  // SetNativeTaskbarHidden calls LayoutFloatingWindow(true).
+  }
+  LayoutFloatingWindow(true);
+}
+
+void TaskbarShell::HandleMethodCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const std::string& method = call.method_name();
+
+  if (method == "getBackdropInfo") {
+    result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
+    return;
+  }
+
+  if (method == "getRunningWindows") {
+    result->Success(flutter::EncodableValue(EnumerateRunningWindows()));
+    return;
+  }
+
+  if (method == "getSystemStatus") {
+    result->Success(flutter::EncodableValue(QuerySystemStatus()));
+    return;
+  }
+
+  if (method == "loadConfig") {
+    result->Success(flutter::EncodableValue(LoadConfigJson()));
+    return;
+  }
+
+  if (method == "saveConfig") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string json;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("json"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          json = *s;
+        }
+      }
+    }
+    if (!json.empty()) {
+      SaveConfigJson(json);
+      ApplyLayoutConfigFromJson(json, true);
+    }
+    result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
+    return;
+  }
+
+  if (method == "openSettingsWindow") {
+    tooltip_.Hide();
+    OpenSettingsWindow();
+    result->Success();
+    return;
+  }
+
+  if (method == "showTooltip") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string text;
+    double anchor_x = 0.0;
+    double anchor_y = 0.0;
+    bool has_anchor_y = false;
+    bool is_dark = false;
+    if (args) {
+      auto it_text = args->find(flutter::EncodableValue("text"));
+      if (it_text != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_text->second)) {
+          text = *s;
+        }
+      }
+      ExtractDoubleArg(args, "anchorX", &anchor_x);
+      has_anchor_y = ExtractDoubleArg(args, "anchorY", &anchor_y);
+      auto it_dark = args->find(flutter::EncodableValue("isDark"));
+      if (it_dark != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it_dark->second)) {
+          is_dark = *b;
+        }
+      }
+    }
+    ShowHoverTooltip(text, anchor_x, is_dark, has_anchor_y, anchor_y);
+    result->Success();
+    return;
+  }
+
+  if (method == "hideTooltip") {
+    tooltip_.Hide();
+    result->Success();
+    return;
+  }
+
+  if (method == "activateOrMinimizeWindow") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    ExtractInt64Arg(args, "hwnd", &target);
+    ActivateOrMinimizeWindow(target);
+    result->Success();
+    return;
+  }
+
+  if (method == "closeWindow") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    ExtractInt64Arg(args, "hwnd", &target);
+    CloseTargetWindow(target);
+    result->Success();
+    return;
+  }
+
+  if (method == "activateWindow") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    ExtractInt64Arg(args, "hwnd", &target);
+    ActivateWindowOnly(target);
+    result->Success();
+    return;
+  }
+
+  if (method == "minimizeWindowByHwnd") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    ExtractInt64Arg(args, "hwnd", &target);
+    MinimizeTargetWindow(target);
+    result->Success();
+    return;
+  }
+
+  if (method == "toggleMaximizeWindowByHwnd") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    ExtractInt64Arg(args, "hwnd", &target);
+    ToggleMaximizeTargetWindow(target);
+    result->Success();
+    return;
+  }
+
+  if (method == "closeWindows") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::vector<int64_t> hwnds;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("hwnds"));
+      if (it != args->end()) {
+        if (const auto* list = std::get_if<flutter::EncodableList>(&it->second)) {
+          hwnds.reserve(list->size());
+          for (const auto& elem : *list) {
+            if (const auto* v64 = std::get_if<int64_t>(&elem)) {
+              hwnds.push_back(*v64);
+            } else if (const auto* v32 = std::get_if<int32_t>(&elem)) {
+              hwnds.push_back(static_cast<int64_t>(*v32));
+            }
+          }
+        }
+      }
+    }
+    CloseTargetWindows(hwnds);
+    result->Success();
+    return;
+  }
+
+  if (method == "syncWindowThumbnails") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    double opacity = 1.0;
+    ExtractDoubleArg(args, "opacity", &opacity);
+    std::vector<ThumbnailSlotRequest> slots;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("slots"));
+      if (it != args->end()) {
+        if (const auto* list = std::get_if<flutter::EncodableList>(&it->second)) {
+          slots.reserve(list->size());
+          for (const auto& elem : *list) {
+            const auto* m = std::get_if<flutter::EncodableMap>(&elem);
+            if (!m) continue;
+            int64_t hwnd_val = 0;
+            ThumbnailSlotRequest req{};
+            if (ExtractInt64Arg(m, "hwnd", &hwnd_val) && hwnd_val != 0) {
+              req.hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+              ExtractDoubleArg(m, "left", &req.left);
+              ExtractDoubleArg(m, "top", &req.top);
+              ExtractDoubleArg(m, "width", &req.width);
+              ExtractDoubleArg(m, "height", &req.height);
+              slots.push_back(req);
+            }
+          }
+        }
+      }
+    }
+    SyncWindowThumbnails(slots, opacity);
+    result->Success();
+    return;
+  }
+
+  if (method == "clearWindowThumbnails") {
+    ClearWindowThumbnails();
+    result->Success();
+    return;
+  }
+
+  if (method == "openWindowLocation") {
+    tooltip_.Hide();
+    ClearContextMenuRegion();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    std::string exe_path;
+    ExtractInt64Arg(args, "hwnd", &target);
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("exePath"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          exe_path = *s;
+        }
+      }
+    }
+    OpenWindowLocation(target, exe_path);
+    result->Success();
+    return;
+  }
+
+  if (method == "pinApp") {
+    tooltip_.Hide();
+    ClearContextMenuRegion();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    std::string exe_path;
+    std::string title;
+    ExtractInt64Arg(args, "hwnd", &target);
+    if (args) {
+      auto it_exe = args->find(flutter::EncodableValue("exePath"));
+      if (it_exe != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_exe->second)) {
+          exe_path = *s;
+        }
+      }
+      auto it_title = args->find(flutter::EncodableValue("title"));
+      if (it_title != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_title->second)) {
+          title = *s;
+        }
+      }
+    }
+    bool ok = PinApp(target, exe_path, title);
+    if (ok && channel_) {
+      channel_->InvokeMethod("onWindowsChanged", nullptr);
+    }
+    result->Success(flutter::EncodableValue(ok));
+    return;
+  }
+
+  if (method == "unpinApp") {
+    tooltip_.Hide();
+    ClearContextMenuRegion();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    std::string exe_path;
+    ExtractInt64Arg(args, "hwnd", &target);
+    if (args) {
+      auto it_exe = args->find(flutter::EncodableValue("exePath"));
+      if (it_exe != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_exe->second)) {
+          exe_path = *s;
+        }
+      }
+    }
+    bool ok = UnpinApp(target, exe_path);
+    if (ok && channel_) {
+      channel_->InvokeMethod("onWindowsChanged", nullptr);
+    }
+    result->Success(flutter::EncodableValue(ok));
+    return;
+  }
+
+  if (method == "launchAppPath") {
+    tooltip_.Hide();
+    ClearContextMenuRegion();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string exe_path;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("exePath"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          exe_path = *s;
+        }
+      }
+    }
+    LaunchAppPath(exe_path);
+    result->Success();
+    return;
+  }
+
+  if (method == "openSystemUri") {
+    tooltip_.Hide();
+    ClearContextMenuRegion();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string uri;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("uri"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          uri = *s;
+        }
+      }
+    }
+    OpenSystemUri(uri);
+    result->Success();
+    return;
+  }
+
+  if (method == "launchNewInstance") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    ExtractInt64Arg(args, "hwnd", &target);
+    LaunchNewInstanceForWindow(target);
+    result->Success();
+    return;
+  }
+
+  if (method == "showWindowContextMenu") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t target = 0;
+    double anchor_x = 0.0;
+    ExtractInt64Arg(args, "hwnd", &target);
+    ExtractDoubleArg(args, "anchorX", &anchor_x);
+    ShowWindowContextMenu(target, anchor_x);
+    result->Success();
+    return;
+  }
+
+  if (method == "showTaskbarContextMenu") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    double anchor_x = 0.0;
+    ExtractDoubleArg(args, "anchorX", &anchor_x);
+    ShowTaskbarContextMenu(anchor_x);
+    result->Success();
+    return;
+  }
+
+  if (method == "showTrayContextMenu") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string area;
+    double anchor_x = 0.0;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("area"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          area = *s;
+        }
+      }
+    }
+    ExtractDoubleArg(args, "anchorX", &anchor_x);
+    ShowTrayContextMenu(area, anchor_x);
+    result->Success();
+    return;
+  }
+
+  if (method == "adjustVolume") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    double delta = 0.0;
+    if (ExtractDoubleArg(args, "delta", &delta)) {
+      QueueVolumeDelta(std::clamp(delta, -0.25, 0.25));
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "setVolume") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    double value = 0.0;
+    if (ExtractDoubleArg(args, "value", &value)) {
+      QueueVolumeSet(std::clamp(value, 0.0, 1.0));
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "setContextMenuRegion") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    double left = 0.0;
+    double top = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    double radius = 20.0;
+    ExtractDoubleArg(args, "left", &left);
+    ExtractDoubleArg(args, "top", &top);
+    ExtractDoubleArg(args, "width", &width);
+    ExtractDoubleArg(args, "height", &height);
+    ExtractDoubleArg(args, "radius", &radius);
+    SetContextMenuRegion(left, top, width, height, radius);
+    result->Success();
+    return;
+  }
+
+  if (method == "clearContextMenuRegion" || method == "clearOverlayPanel") {
+    ClearContextMenuRegion();
+    result->Success();
+    return;
+  }
+
+  if (method == "setOverlayPanel") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    double left = 0.0;
+    double bottom_offset = 68.0;
+    double width = 0.0;
+    double height = 0.0;
+    double radius = 20.0;
+    double required_headroom = static_cast<double>(kMenuHeadroomLogical);
+    bool allow_focus = false;
+    ExtractDoubleArg(args, "left", &left);
+    ExtractDoubleArg(args, "bottomOffset", &bottom_offset);
+    ExtractDoubleArg(args, "width", &width);
+    ExtractDoubleArg(args, "height", &height);
+    ExtractDoubleArg(args, "radius", &radius);
+    ExtractDoubleArg(args, "requiredHeadroom", &required_headroom);
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("allowFocus"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          allow_focus = *b;
+        }
+      }
+    }
+    SetOverlayPanelRegion(left, bottom_offset, width, height, radius,
+                          required_headroom, allow_focus, std::move(result));
+    return;
+  }
+
+  if (method == "executeWinXAction") {
+    tooltip_.Hide();
+    ClearContextMenuRegion();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string action;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("action"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          action = *s;
+        }
+      }
+    }
+    ExecuteWinXAction(action);
+    result->Success();
+    return;
+  }
+
+  if (method == "getControlCenterState") {
+    QueueControlCenterRefresh();
+    result->Success(flutter::EncodableValue(QueryControlCenterState()));
+    return;
+  }
+
+  if (method == "setDefaultAudioDevice") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string id;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("id"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          id = *s;
+        }
+      }
+    }
+    if (!id.empty()) {
+      QueueSetAudioDevice(id);
+    }
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "toggleMute") {
+    QueueMuteToggle();
+    result->Success();
+    return;
+  }
+
+  if (method == "disconnectWifi") {
+    QueueDisconnectWifi();
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "setWifiEnabled") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    bool enabled = true;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("enabled"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          enabled = *b;
+        }
+      }
+    }
+    QueueSetWifiEnabled(enabled);
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "setBluetoothEnabled") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    bool enabled = false;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("enabled"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          enabled = *b;
+        }
+      }
+    }
+    QueueSetBluetoothEnabled(enabled);
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "setClashMode") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string mode;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("mode"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          mode = *s;
+        }
+      }
+    }
+    if (!mode.empty()) {
+      QueueSetClashMode(mode);
+    }
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "getTrayIcons") {
+    if (tray_proxy_.IsRunning()) {
+      tray_proxy_.EnsureFront();
+    }
+    result->Success(flutter::EncodableValue(QueryTrayIconsList()));
+    return;
+  }
+
+  if (method == "refreshTrayIcons") {
+    if (tray_proxy_.IsRunning()) {
+      tray_proxy_.RequestResync();
+    }
+    result->Success(flutter::EncodableValue(QueryTrayIconsList()));
+    return;
+  }
+
+  if (method == "interactTrayIcon") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t icon_id = 0;
+    std::string action = "leftClick";
+    if (args) {
+      auto it_id = args->find(flutter::EncodableValue("id"));
+      if (it_id != args->end()) {
+        if (const auto* v64 = std::get_if<int64_t>(&it_id->second)) {
+          icon_id = *v64;
+        } else if (const auto* v32 = std::get_if<int32_t>(&it_id->second)) {
+          icon_id = *v32;
+        }
+      }
+      auto it_act = args->find(flutter::EncodableValue("action"));
+      if (it_act != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_act->second)) {
+          action = *s;
+        }
+      }
+    }
+    bool uipi_blocked = false;
+    if (action == "rightClick") {
+      // Remember the target process so our mouse-dismiss hook lets the user
+      // interact with its spawned popup menu without collapsing the tray first.
+      tray_rightclick_menu_active_ = true;
+      tray_rightclick_pid_ = 0;
+      const auto snap = tray_proxy_.GetSnapshot();
+      for (const auto& entry : snap) {
+        if (entry.id == icon_id && entry.owner_hwnd &&
+            IsWindow(entry.owner_hwnd)) {
+          GetWindowThreadProcessId(entry.owner_hwnd, &tray_rightclick_pid_);
+          break;
+        }
+      }
+    } else {
+      tray_rightclick_menu_active_ = false;
+      tray_rightclick_pid_ = 0;
+    }
+    const bool ok = tray_proxy_.Interact(icon_id, action, &uipi_blocked);
+    if (!ok && action == "rightClick") {
+      tray_rightclick_menu_active_ = false;
+      tray_rightclick_pid_ = 0;
+    }
+    flutter::EncodableMap out;
+    out[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
+    out[flutter::EncodableValue("uipiBlocked")] =
+        flutter::EncodableValue(uipi_blocked);
+    result->Success(flutter::EncodableValue(std::move(out)));
+    return;
+  }
+
+  if (method == "runControlAction") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string action;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("action"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          action = *s;
+        }
+      }
+    }
+    if (action == "screenshot") {
+      ClearContextMenuRegion();
+      ShellExecuteW(nullptr, L"open", L"ms-screenclip:", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+    } else if (action == "project") {
+      ClearContextMenuRegion();
+      ShellExecuteW(nullptr, L"open", L"DisplaySwitch.exe", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+    } else if (action == "bluetooth") {
+      ClearContextMenuRegion();
+      ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr,
+                    nullptr, SW_SHOWNORMAL);
+    } else if (action == "nightLight") {
+      ClearContextMenuRegion();
+      ShellExecuteW(nullptr, L"open", L"ms-settings:nightlight", nullptr,
+                    nullptr, SW_SHOWNORMAL);
+    } else if (action == "wifiSettings") {
+      ClearContextMenuRegion();
+      ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr,
+                    nullptr, SW_SHOWNORMAL);
+    } else if (action == "networkSettings") {
+      ClearContextMenuRegion();
+      ShellExecuteW(nullptr, L"open", L"ms-settings:network", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+    } else if (action == "soundSettings") {
+      ClearContextMenuRegion();
+      ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+    } else if (action == "powerSettings") {
+      ClearContextMenuRegion();
+      ShellExecuteW(nullptr, L"open", L"ms-settings:powersleep", nullptr,
+                    nullptr, SW_SHOWNORMAL);
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "getStartMenuApps") {
+    result->Success(flutter::EncodableValue(QueryStartMenuApps()));
+    return;
+  }
+
+  if (method == "setVolumePopupRegion") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    double left = 0.0;
+    double bottom_offset = static_cast<double>(base_bar_height_logical_) + 10.0;
+    double width = 0.0;
+    double height = 0.0;
+    double radius = 22.0;
+    ExtractDoubleArg(args, "left", &left);
+    if (!ExtractDoubleArg(args, "bottomOffset", &bottom_offset)) {
+      double top = 0.0;
+      if (ExtractDoubleArg(args, "top", &top) &&
+          ExtractDoubleArg(args, "height", &height)) {
+        bottom_offset =
+            static_cast<double>(active_headroom_logical_ +
+                                base_bar_height_logical_) -
+            (top + height);
+      }
+    }
+    ExtractDoubleArg(args, "width", &width);
+    ExtractDoubleArg(args, "height", &height);
+    ExtractDoubleArg(args, "radius", &radius);
+    SetVolumePopupRegion(left, bottom_offset, width, height, radius);
+    result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
+    return;
+  }
+
+  if (method == "clearVolumePopupRegion") {
+    ClearVolumePopupRegion();
+    result->Success();
+    return;
+  }
+
+  if (method == "openTaskManager") {
+    tooltip_.Hide();
+    ClearContextMenuRegion();
+    ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr,
+                  SW_SHOWNORMAL);
+    result->Success();
+    return;
+  }
+
+  if (method == "sendSystemShortcut") {
+    tooltip_.Hide();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string action;
+    double anchor_x = 0.0;
+    bool has_anchor = false;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("action"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          action = *s;
+        }
+      }
+      has_anchor = ExtractDoubleArg(args, "anchorX", &anchor_x);
+    }
+    SendSystemShortcut(action, has_anchor, anchor_x);
+    result->Success();
+    return;
+  }
+
+  if (method == "setNativeTaskbarHidden") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    bool hidden = false;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("hidden"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          hidden = *b;
+        }
+      }
+    }
+    SetNativeTaskbarHidden(hidden);
+    result->Success();
+    return;
+  }
+
+  if (method == "setExcludeFromCapture") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    bool exclude = true;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("exclude"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          exclude = *b;
+        }
+      }
+    }
+    SetExcludeFromCapture(exclude);
+    result->Success();
+    return;
+  }
+
+  if (method == "setCaptureEnabled") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    bool enabled = true;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("enabled"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          enabled = *b;
+        }
+      }
+    }
+    if (capture_) {
+      capture_->SetEnabled(enabled);
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "recenterWindow") {
+    LayoutFloatingWindow(true);
+    result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
+    return;
+  }
+
+  if (method == "startWindowDrag") {
+    tooltip_.Hide();
+    if (self_hwnd_) {
+      ReleaseCapture();
+      SendMessageW(self_hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    }
+    result->Success();
+    return;
+  }
+
+  if (method == "quitApp") {
+    tooltip_.Hide();
+    SetNativeTaskbarHidden(false);
+    if (self_hwnd_) {
+      PostMessageW(self_hwnd_, WM_CLOSE, 0, 0);
+    }
+    result->Success();
+    return;
+  }
+
+  result->NotImplemented();
+}
+
+flutter::EncodableMap TaskbarShell::BuildBackdropMetricsMap() const {
+  BackdropCaptureMetrics metrics{};
+  if (capture_) {
+    metrics = capture_->GetMetrics();
+  }
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("textureId")] =
+      flutter::EncodableValue(metrics.texture_id);
+  map[flutter::EncodableValue("captureWidth")] =
+      flutter::EncodableValue(metrics.capture_width);
+  map[flutter::EncodableValue("captureHeight")] =
+      flutter::EncodableValue(metrics.capture_height);
+  map[flutter::EncodableValue("marginLeft")] =
+      flutter::EncodableValue(metrics.margin_left);
+  map[flutter::EncodableValue("marginTop")] =
+      flutter::EncodableValue(metrics.margin_top);
+  map[flutter::EncodableValue("marginRight")] =
+      flutter::EncodableValue(metrics.margin_right);
+  map[flutter::EncodableValue("marginBottom")] =
+      flutter::EncodableValue(metrics.margin_bottom);
+  map[flutter::EncodableValue("overlayTextureId")] =
+      flutter::EncodableValue(metrics.overlay_texture_id);
+  map[flutter::EncodableValue("overlayOriginX")] =
+      flutter::EncodableValue(metrics.overlay_origin_x);
+  map[flutter::EncodableValue("overlayOriginY")] =
+      flutter::EncodableValue(metrics.overlay_origin_y);
+  map[flutter::EncodableValue("overlayWidth")] =
+      flutter::EncodableValue(metrics.overlay_width);
+  map[flutter::EncodableValue("overlayHeight")] =
+      flutter::EncodableValue(metrics.overlay_height);
+  map[flutter::EncodableValue("nativeTaskbarHidden")] =
+      flutter::EncodableValue(native_taskbar_hidden_);
+  map[flutter::EncodableValue("excludeFromCapture")] =
+      flutter::EncodableValue(exclude_from_capture_);
+  map[flutter::EncodableValue("iconAtlasTextureId")] =
+      flutter::EncodableValue(icon_atlas_texture_id_);
+  map[flutter::EncodableValue("iconAtlasCols")] =
+      flutter::EncodableValue(kIconAtlasCols);
+  map[flutter::EncodableValue("iconAtlasRows")] =
+      flutter::EncodableValue(kIconAtlasRows);
+  return map;
+}
+
+void TaskbarShell::LayoutFloatingWindow(bool /*animate_or_repaint*/) {
+  if (!self_hwnd_) {
+    return;
+  }
+
+  HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(monitor, &mi)) {
+    return;
+  }
+
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+
+  int monitor_logical_w =
+      static_cast<int>((mi.rcMonitor.right - mi.rcMonitor.left) / dpr);
+  if (auto_width_) {
+    base_bar_width_logical_ = std::clamp(monitor_logical_w - 160, 860, 1460);
+  } else {
+    int max_w = std::max(680, monitor_logical_w - 24);
+    base_bar_width_logical_ =
+        std::clamp(custom_bar_width_logical_, 680, max_w);
+  }
+
+  int width_px = static_cast<int>(base_bar_width_logical_ * dpr + 0.5);
+  int bar_height_px = static_cast<int>(base_bar_height_logical_ * dpr + 0.5);
+  int headroom_px = static_cast<int>(active_headroom_logical_ * dpr + 0.5);
+  int total_height_px = bar_height_px + headroom_px;
+
+  const int margin_px = static_cast<int>(bottom_margin_logical_ * dpr + 0.5);
+  int bottom_anchor_px = native_taskbar_hidden_
+                             ? (mi.rcMonitor.bottom - margin_px)
+                             : (mi.rcWork.bottom - margin_px);
+  if (!native_taskbar_hidden_ && mi.rcWork.bottom == mi.rcMonitor.bottom) {
+    bottom_anchor_px = mi.rcMonitor.bottom - margin_px;
+  }
+
+  int x_px = mi.rcMonitor.left +
+             ((mi.rcMonitor.right - mi.rcMonitor.left) - width_px) / 2;
+  int y_px = bottom_anchor_px - total_height_px;
+  if (y_px < mi.rcMonitor.top + 8) {
+    y_px = mi.rcMonitor.top + 8;
+  }
+
+  if (hidden_for_fullscreen_) {
+    SetWindowPos(self_hwnd_, nullptr, x_px, y_px, width_px, total_height_px,
+                 SWP_NOACTIVATE | SWP_NOZORDER);
+  } else {
+    SetWindowPos(self_hwnd_, HWND_TOPMOST, x_px, y_px, width_px,
+                 total_height_px, SWP_NOACTIVATE);
+  }
+  if (tray_proxy_.IsRunning()) {
+    tray_proxy_.EnsureFront();
+  }
+  ApplyWindowRegion(width_px, total_height_px, dpr);
+
+  if (capture_) {
+    RECT cr{};
+    POINT tl{0, 0};
+    if (GetClientRect(self_hwnd_, &cr) && ClientToScreen(self_hwnd_, &tl)) {
+      RECT screen_client{tl.x, tl.y, tl.x + cr.right, tl.y + cr.bottom};
+      capture_->UpdateCaptureRect(screen_client);
+      UpdateCaptureActiveHeight();
+    }
+  }
+}
+
+void TaskbarShell::ApplyWindowRegion(int width_px,
+                                     int total_height_px,
+                                     double dpr,
+                                     bool bar_only,
+                                     bool redraw) {
+  if (!self_hwnd_ || width_px <= 0 || total_height_px <= 0) {
+    return;
+  }
+
+  // A superellipse of radius R insets ~0.214*R at 45 deg, whereas a GDI
+  // circular CreateRoundRectRgn of radius r insets ~0.293*r. Using
+  // r = max(0, R*0.65 - 4) guarantees the 1-bit GDI click-through HRGN stays
+  // ~1.5-2px strictly OUTSIDE Flutter's GPU anti-aliased superellipse edge so
+  // it never chops jagged stair-steps into any glass corner.
+  auto gdi_diam_for_superellipse = [dpr](double radius_logical) -> int {
+    const double gdi_r = std::max(0.0, radius_logical * 0.65 - 4.0);
+    return static_cast<int>(gdi_r * 2.0 * dpr + 0.5);
+  };
+
+  const int bar_height_px =
+      static_cast<int>(base_bar_height_logical_ * dpr + 0.5);
+  const int bar_top_px = std::max(0, total_height_px - bar_height_px);
+  const int bar_diam = gdi_diam_for_superellipse(bar_corner_radius_logical_);
+  HRGN rgn = CreateRoundRectRgn(0, bar_top_px, width_px + 1,
+                                total_height_px + 1, bar_diam, bar_diam);
+  if (!rgn) {
+    return;
+  }
+
+  POINT bar_tl{0, 0};
+  if (ClientToScreen(self_hwnd_, &bar_tl)) {
+    bar_screen_rect_ = RECT{bar_tl.x, bar_tl.y + bar_top_px,
+                            bar_tl.x + width_px, bar_tl.y + total_height_px};
+  }
+
+  if (!bar_only && context_menu_open_ && context_menu_width_logical_ > 1.0 &&
+      context_menu_height_logical_ > 1.0) {
+    const int ml =
+        static_cast<int>(std::floor(context_menu_left_logical_ * dpr));
+    const int mr = static_cast<int>(
+        std::ceil((context_menu_left_logical_ + context_menu_width_logical_) *
+                  dpr));
+    int mt = 0;
+    int mb = 0;
+    if (overlay_use_bottom_offset_) {
+      mb = total_height_px -
+           static_cast<int>(std::floor(overlay_bottom_offset_logical_ * dpr));
+      mt = mb -
+           static_cast<int>(std::ceil(context_menu_height_logical_ * dpr));
+    } else {
+      mt = static_cast<int>(std::floor(context_menu_top_logical_ * dpr));
+      mb = static_cast<int>(
+          std::ceil((context_menu_top_logical_ + context_menu_height_logical_) *
+                    dpr));
+    }
+    mt = std::max(0, mt);
+    mb = std::clamp(mb, mt + 1, total_height_px);
+    const int mdiam = gdi_diam_for_superellipse(context_menu_radius_logical_);
+    HRGN menu_rgn = CreateRoundRectRgn(ml, mt, mr + 1, mb + 1, mdiam, mdiam);
+    if (menu_rgn) {
+      CombineRgn(rgn, rgn, menu_rgn, RGN_OR);
+      DeleteObject(menu_rgn);
+    }
+
+    POINT tl{0, 0};
+    if (ClientToScreen(self_hwnd_, &tl)) {
+      context_menu_screen_rect_ =
+          RECT{tl.x + ml, tl.y + mt, tl.x + mr, tl.y + mb};
+    }
+  } else if (!bar_only) {
+    SetRectEmpty(&context_menu_screen_rect_);
+  }
+
+  if (!bar_only && volume_popup_open_ && volume_popup_width_logical_ > 1.0 &&
+      volume_popup_height_logical_ > 1.0) {
+    const int vl =
+        static_cast<int>(std::floor(volume_popup_left_logical_ * dpr));
+    const int vr = static_cast<int>(
+        std::ceil((volume_popup_left_logical_ + volume_popup_width_logical_) *
+                  dpr));
+    const int vb = std::clamp(
+        total_height_px -
+            static_cast<int>(
+                std::floor(volume_popup_bottom_offset_logical_ * dpr)),
+        1, total_height_px);
+    const int vt = std::max(
+        0, vb - static_cast<int>(std::ceil(volume_popup_height_logical_ * dpr)));
+    const int vdiam = gdi_diam_for_superellipse(volume_popup_radius_logical_);
+    HRGN vol_rgn = CreateRoundRectRgn(vl, vt, vr + 1, vb + 1, vdiam, vdiam);
+    if (vol_rgn) {
+      CombineRgn(rgn, rgn, vol_rgn, RGN_OR);
+      DeleteObject(vol_rgn);
+    }
+  }
+
+  if (!SetWindowRgn(self_hwnd_, rgn, redraw ? TRUE : FALSE)) {
+    DeleteObject(rgn);
+  }
+}
+
+void TaskbarShell::RefreshWindowRegion(bool bar_only, bool redraw) {
+  if (!self_hwnd_) {
+    return;
+  }
+  RECT cr{};
+  if (GetClientRect(self_hwnd_, &cr)) {
+    HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
+    UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+    double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+    ApplyWindowRegion(cr.right - cr.left, cr.bottom - cr.top, dpr, bar_only,
+                      redraw);
+  }
+}
+
+uint64_t TaskbarShell::CaptureSnapshotForActiveOverlay(
+    bool had_previous_overlay) {
+  if (!capture_ || !self_hwnd_) {
+    return 0;
+  }
+  if (had_previous_overlay) {
+    // Hide any live DWM thumbnails and shrink HRGN back to the bottom capsule
+    // before waiting one DWM vsync so the previous overlay no longer covers the
+    // foreground window before capture.
+    HideWindowThumbnails();
+    RefreshWindowRegion(true, true);
+    DwmFlush();
+  }
+
+  HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+
+  const int bar_height_px =
+      static_cast<int>(base_bar_height_logical_ * dpr + 0.5);
+  const int exclude_bottom_px = bar_height_px + 2;
+
+  RECT client_cr{};
+  RECT overlay_rc{};
+  bool has_overlay_rc = false;
+  if (GetClientRect(self_hwnd_, &client_cr)) {
+    const int total_h_px = client_cr.bottom - client_cr.top;
+    if (context_menu_open_ && context_menu_width_logical_ > 1.0 &&
+        context_menu_height_logical_ > 1.0) {
+      const int l = static_cast<int>(std::floor(context_menu_left_logical_ * dpr));
+      const int r = static_cast<int>(std::ceil(
+          (context_menu_left_logical_ + context_menu_width_logical_) * dpr));
+      int b = 0;
+      int t = 0;
+      if (overlay_use_bottom_offset_) {
+        b = total_h_px -
+            static_cast<int>(std::floor(overlay_bottom_offset_logical_ * dpr));
+        t = b - static_cast<int>(std::ceil(context_menu_height_logical_ * dpr));
+      } else {
+        t = static_cast<int>(std::floor(context_menu_top_logical_ * dpr));
+        b = static_cast<int>(std::ceil(
+            (context_menu_top_logical_ + context_menu_height_logical_) * dpr));
+      }
+      overlay_rc = RECT{l, t, r, b};
+      has_overlay_rc = true;
+    } else if (volume_popup_open_ && volume_popup_width_logical_ > 1.0 &&
+               volume_popup_height_logical_ > 1.0) {
+      const int l = static_cast<int>(std::floor(volume_popup_left_logical_ * dpr));
+      const int r = static_cast<int>(std::ceil(
+          (volume_popup_left_logical_ + volume_popup_width_logical_) * dpr));
+      const int b = total_h_px -
+          static_cast<int>(std::floor(volume_popup_bottom_offset_logical_ * dpr));
+      const int t =
+          b - static_cast<int>(std::ceil(volume_popup_height_logical_ * dpr));
+      overlay_rc = RECT{l, t, r, b};
+      has_overlay_rc = true;
+    }
+  }
+
+  return capture_->CaptureOverlaySnapshotAndFreeze(
+      exclude_bottom_px, has_overlay_rc ? &overlay_rc : nullptr);
+}
+
+void TaskbarShell::SetContextMenuRegion(double left_logical,
+                                        double top_logical,
+                                        double width_logical,
+                                        double height_logical,
+                                        double radius_logical) {
+  if (!self_hwnd_) {
+    return;
+  }
+  ClearWindowThumbnails();
+  const bool had_overlay = context_menu_open_ || volume_popup_open_;
+  context_menu_open_ = true;
+  overlay_use_bottom_offset_ = false;
+  overlay_allows_focus_ = false;
+  context_menu_left_logical_ = left_logical;
+  context_menu_top_logical_ = top_logical;
+  context_menu_width_logical_ = width_logical;
+  context_menu_height_logical_ = height_logical;
+  context_menu_radius_logical_ = std::clamp(radius_logical, 8.0, 32.0);
+  CaptureSnapshotForActiveOverlay(had_overlay);
+  RefreshWindowRegion(false);
+  InstallContextMenuDismissHooks();
+}
+
+void TaskbarShell::UpdateCaptureActiveHeight() {
+  if (!capture_ || !self_hwnd_) {
+    return;
+  }
+  HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+  // Compact live capture strictly matches the bottom capsule height (+ internal
+  // margin_px_ inside DesktopCapture), keeping live buffer size ~1 MB.
+  const int bar_px = static_cast<int>(std::ceil(base_bar_height_logical_ * dpr));
+  capture_->SetBarHeightPx(bar_px);
+}
+
+void TaskbarShell::ScheduleNextFrameReveal(uint64_t target_generation) {
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kOverlayRevealTimerId);
+    SetTimer(self_hwnd_, kOverlayRevealTimerId, 140, nullptr);
+  }
+  target_reveal_generation_ = target_generation;
+  reveal_rearm_count_ = 0;
+  ++reveal_callback_seq_;
+  reveal_waiting_ = true;
+  if (engine_ && !shutting_down_.load(std::memory_order_acquire)) {
+    ArmRevealFrameCallback();
+  } else {
+    CommitPendingReveals();
+  }
+}
+
+void TaskbarShell::ArmRevealFrameCallback() {
+  if (!engine_ || shutting_down_.load(std::memory_order_acquire) ||
+      !reveal_waiting_ || next_frame_cb_armed_) {
+    return;
+  }
+  // Never call FlutterEngine::SetNextFrameCallback re-entrantly from inside
+  // the callback itself (Flutter's cpp_client_wrapper resets
+  // next_frame_callback_ = nullptr AFTER invoking the lambda, which would wipe
+  // a re-entrantly registered callback and throw std::bad_function_call on the
+  // next frame). Defer all re-arm / commit work via PostMessageW instead.
+  next_frame_cb_armed_ = true;
+  engine_->SetNextFrameCallback([this]() {
+    next_frame_cb_armed_ = false;
+    if (!shutting_down_.load(std::memory_order_acquire) && self_hwnd_ &&
+        reveal_waiting_) {
+      PostMessageW(self_hwnd_, kWmRevealFrameReady, 0, 0);
+    }
+  });
+}
+
+void TaskbarShell::OnRevealFrameReadyMessage() {
+  if (shutting_down_.load(std::memory_order_acquire) || !reveal_waiting_) {
+    return;
+  }
+  // An already-in-flight frame (e.g. from hover/tap animation) may finish
+  // presenting BEFORE Flutter's raster thread has sampled our newly captured
+  // desktop snapshot. Re-arm asynchronously (strictly outside FlutterEngine's
+  // callback invocation) until the raster thread consumes target_generation.
+  if (capture_ && target_reveal_generation_ > 0 &&
+      capture_->GetOverlayConsumedGeneration() < target_reveal_generation_ &&
+      reveal_rearm_count_ < 8) {
+    ++reveal_rearm_count_;
+    ArmRevealFrameCallback();
+    return;
+  }
+  // Wait one DWM composition sync so the newly presented SwapChain front
+  // buffer is guaranteed latched in DWM before SetWindowRgn exposes it.
+  DwmFlush();
+  CommitPendingReveals();
+}
+
+void TaskbarShell::OnOverlayRevealTimer() {
+  CommitPendingReveals();
+}
+
+void TaskbarShell::OnOverlayCloseFallbackTimer() {
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
+  }
+  ClearContextMenuRegion();
+}
+
+void TaskbarShell::CommitPendingReveals() {
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kOverlayRevealTimerId);
+  }
+  ++reveal_callback_seq_;
+  reveal_waiting_ = false;
+  target_reveal_generation_ = 0;
+  reveal_rearm_count_ = 0;
+
+  const bool do_overlay = pending_overlay_reveal_;
+  const bool do_volume = pending_volume_reveal_;
+  pending_overlay_reveal_ = false;
+  pending_volume_reveal_ = false;
+
+  auto pending_res = std::move(pending_overlay_result_);
+
+  if (self_hwnd_ && !shutting_down_.load(std::memory_order_acquire)) {
+    if ((do_overlay && context_menu_open_) || (do_volume && volume_popup_open_)) {
+      // Pass redraw=false when expanding over an already-fresh DirectComposition
+      // SwapChain buffer so Win32 never forces a synchronous GDI erase/flash.
+      RefreshWindowRegion(false, false);
+    }
+
+    if (do_overlay && context_menu_open_) {
+      LONG_PTR ex = GetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE);
+      if (overlay_allows_focus_) {
+        if ((ex & WS_EX_NOACTIVATE) != 0) {
+          SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+        }
+        SetForegroundWindow(self_hwnd_);
+      } else if ((ex & WS_EX_NOACTIVATE) == 0) {
+        SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+      }
+      InstallContextMenuDismissHooks();
+    }
+  }
+
+  if (pending_res) {
+    pending_res->Success();
+  }
+}
+
+void TaskbarShell::SetOverlayPanelRegion(
+    double left_logical,
+    double bottom_offset_logical,
+    double width_logical,
+    double height_logical,
+    double radius_logical,
+    double /*required_headroom_logical*/,
+    bool allow_focus,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (!self_hwnd_) {
+    if (result) result->Success();
+    return;
+  }
+  KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
+  const bool had_overlay = context_menu_open_ || volume_popup_open_;
+  const bool rect_changed =
+      !context_menu_open_ || !overlay_use_bottom_offset_ ||
+      std::abs(context_menu_left_logical_ - left_logical) > 0.5 ||
+      std::abs(overlay_bottom_offset_logical_ - std::max(0.0, bottom_offset_logical)) > 0.5 ||
+      std::abs(context_menu_width_logical_ - width_logical) > 0.5 ||
+      std::abs(context_menu_height_logical_ - height_logical) > 0.5;
+
+  context_menu_open_ = true;
+  overlay_use_bottom_offset_ = true;
+  overlay_allows_focus_ = allow_focus;
+  context_menu_left_logical_ = left_logical;
+  overlay_bottom_offset_logical_ = std::max(0.0, bottom_offset_logical);
+  context_menu_width_logical_ = width_logical;
+  context_menu_height_logical_ = height_logical;
+  context_menu_radius_logical_ = std::clamp(radius_logical, 8.0, 36.0);
+
+  if (pending_overlay_result_) {
+    auto stale = std::move(pending_overlay_result_);
+    stale->Success();
+  }
+
+  if (rect_changed) {
+    // Capture ONE clean, tightly-cropped uncovered snapshot into the on-demand
+    // overlay texture BEFORE SetWindowRgn expands, immediately return updated
+    // overlay metrics so Dart mounts LiquidPopupGlassPlate, and defer
+    // SetWindowRgn until Flutter's raster thread has sampled this generation
+    // and DWM has latched the presented frame (zero flash, zero deadlock).
+    const uint64_t target_gen = CaptureSnapshotForActiveOverlay(had_overlay);
+    pending_overlay_reveal_ = true;
+    if (result) {
+      result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
+    }
+    ScheduleNextFrameReveal(target_gen);
+    return;
+  }
+
+  pending_overlay_reveal_ = true;
+  CommitPendingReveals();
+  if (result) {
+    result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
+  }
+}
+
+void TaskbarShell::ClearContextMenuRegion() {
+  ClearWindowThumbnails();
+  UninstallContextMenuDismissHooks();
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
+  }
+  pending_overlay_reveal_ = false;
+  if (pending_overlay_result_) {
+    auto stale = std::move(pending_overlay_result_);
+    stale->Success();
+  }
+  if (!pending_volume_reveal_) {
+    ++reveal_callback_seq_;
+    reveal_waiting_ = false;
+    target_reveal_generation_ = 0;
+    reveal_rearm_count_ = 0;
+    if (self_hwnd_) {
+      KillTimer(self_hwnd_, kOverlayRevealTimerId);
+    }
+  }
+  const bool was_open = context_menu_open_;
+  const bool had_focus = overlay_allows_focus_;
+  context_menu_open_ = false;
+  overlay_use_bottom_offset_ = false;
+  overlay_allows_focus_ = false;
+  tray_rightclick_menu_active_ = false;
+  tray_rightclick_pid_ = 0;
+  SetRectEmpty(&context_menu_screen_rect_);
+
+  if (self_hwnd_ && had_focus) {
+    LONG_PTR ex = GetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE);
+    if ((ex & WS_EX_NOACTIVATE) == 0) {
+      SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+    }
+  }
+
+  if (was_open) {
+    RefreshWindowRegion(false, true);
+    UpdateCaptureActiveHeight();
+    if (!volume_popup_open_ && capture_) {
+      capture_->ReleaseOverlaySnapshot();
+      capture_->SetOverlayFrozen(false);
+    }
+  }
+}
+
+void TaskbarShell::SetVolumePopupRegion(double left_logical,
+                                        double bottom_offset_logical,
+                                        double width_logical,
+                                        double height_logical,
+                                        double radius_logical) {
+  if (!self_hwnd_) {
+    return;
+  }
+  ClearWindowThumbnails();
+  const bool had_overlay = context_menu_open_ || volume_popup_open_;
+  const bool rect_changed =
+      !volume_popup_open_ ||
+      std::abs(volume_popup_left_logical_ - left_logical) > 0.5 ||
+      std::abs(volume_popup_bottom_offset_logical_ - std::max(0.0, bottom_offset_logical)) > 0.5 ||
+      std::abs(volume_popup_width_logical_ - width_logical) > 0.5 ||
+      std::abs(volume_popup_height_logical_ - height_logical) > 0.5;
+
+  volume_popup_open_ = true;
+  volume_popup_left_logical_ = left_logical;
+  volume_popup_bottom_offset_logical_ = std::max(0.0, bottom_offset_logical);
+  volume_popup_width_logical_ = width_logical;
+  volume_popup_height_logical_ = height_logical;
+  volume_popup_radius_logical_ = std::clamp(radius_logical, 8.0, 32.0);
+  if (rect_changed) {
+    const uint64_t target_gen = CaptureSnapshotForActiveOverlay(had_overlay);
+    pending_volume_reveal_ = true;
+    ScheduleNextFrameReveal(target_gen);
+    return;
+  }
+  RefreshWindowRegion(false, false);
+}
+
+void TaskbarShell::ClearVolumePopupRegion() {
+  pending_volume_reveal_ = false;
+  if (!pending_overlay_reveal_) {
+    ++reveal_callback_seq_;
+    reveal_waiting_ = false;
+    target_reveal_generation_ = 0;
+    reveal_rearm_count_ = 0;
+    if (self_hwnd_) {
+      KillTimer(self_hwnd_, kOverlayRevealTimerId);
+    }
+  }
+  if (!volume_popup_open_) {
+    return;
+  }
+  volume_popup_open_ = false;
+  RefreshWindowRegion(false, true);
+  UpdateCaptureActiveHeight();
+  if (!context_menu_open_ && capture_) {
+    capture_->ReleaseOverlaySnapshot();
+    capture_->SetOverlayFrozen(false);
+  }
+}
+
+void TaskbarShell::InstallContextMenuDismissHooks() {
+  if (!context_menu_mouse_hook_) {
+    context_menu_mouse_hook_ = SetWindowsHookExW(
+        WH_MOUSE_LL, &TaskbarShell::ContextMenuMouseProc, nullptr, 0);
+  }
+  if (!context_menu_key_hook_) {
+    context_menu_key_hook_ = SetWindowsHookExW(
+        WH_KEYBOARD_LL, &TaskbarShell::ContextMenuKeyProc, nullptr, 0);
+  }
+}
+
+void TaskbarShell::UninstallContextMenuDismissHooks() {
+  if (context_menu_mouse_hook_) {
+    UnhookWindowsHookEx(context_menu_mouse_hook_);
+    context_menu_mouse_hook_ = nullptr;
+  }
+  if (context_menu_key_hook_) {
+    UnhookWindowsHookEx(context_menu_key_hook_);
+    context_menu_key_hook_ = nullptr;
+  }
+}
+
+LRESULT CALLBACK TaskbarShell::ContextMenuMouseProc(int code,
+                                                    WPARAM wparam,
+                                                    LPARAM lparam) {
+  if (code == HC_ACTION &&
+      (wparam == WM_LBUTTONDOWN || wparam == WM_RBUTTONDOWN ||
+       wparam == WM_MBUTTONDOWN || wparam == WM_LBUTTONUP)) {
+    TaskbarShell* self = active_instance_;
+    if (self && self->context_menu_open_ && self->self_hwnd_) {
+      const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
+      if (ms && !PtInRect(&self->context_menu_screen_rect_, ms->pt)) {
+        if (self->tray_rightclick_menu_active_) {
+          HWND under = WindowFromPoint(ms->pt);
+          HWND root = under ? GetAncestor(under, GA_ROOT) : nullptr;
+          DWORD under_pid = 0;
+          if (root) {
+            GetWindowThreadProcessId(root, &under_pid);
+          }
+          const std::wstring cls = root ? GetWindowClassNameStr(root) : L"";
+          const bool is_tray_popup_menu =
+              (cls == L"#32768") ||
+              (cls == L"Xaml_WindowedPopupClass") ||
+              (self->tray_rightclick_pid_ != 0 &&
+               under_pid == self->tray_rightclick_pid_);
+          if (wparam == WM_LBUTTONDOWN && is_tray_popup_menu) {
+            // Let the user's click land cleanly on the tray app's context menu
+            // item first; dismiss our overflow panel on WM_LBUTTONUP instead.
+            return CallNextHookEx(nullptr, code, wparam, lparam);
+          }
+          if (wparam == WM_LBUTTONUP) {
+            if (is_tray_popup_menu) {
+              self->tray_rightclick_menu_active_ = false;
+              self->tray_rightclick_pid_ = 0;
+              PostMessageW(self->self_hwnd_, kWmDismissContextMenu, 0, 0);
+            }
+            return CallNextHookEx(nullptr, code, wparam, lparam);
+          }
+        }
+        // Let clicks inside our own taskbar capsule pass straight to Flutter so
+        // toggle buttons (Tray chevron / Start / Control Center) can cleanly
+        // toggle-close on WM_LBUTTONUP instead of being dismissed on
+        // WM_LBUTTONDOWN and immediately re-opened on WM_LBUTTONUP.
+        if (PtInRect(&self->bar_screen_rect_, ms->pt) &&
+            (wparam == WM_LBUTTONDOWN || wparam == WM_RBUTTONDOWN ||
+             wparam == WM_LBUTTONUP)) {
+          if (wparam != WM_LBUTTONUP) {
+            self->tray_rightclick_menu_active_ = false;
+            self->tray_rightclick_pid_ = 0;
+          }
+          return CallNextHookEx(nullptr, code, wparam, lparam);
+        }
+        if (wparam != WM_LBUTTONUP) {
+          self->tray_rightclick_menu_active_ = false;
+          self->tray_rightclick_pid_ = 0;
+          PostMessageW(self->self_hwnd_, kWmDismissContextMenu, 0, 0);
+        }
+      }
+    }
+  }
+  return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+LRESULT CALLBACK TaskbarShell::ContextMenuKeyProc(int code,
+                                                  WPARAM wparam,
+                                                  LPARAM lparam) {
+  if (code == HC_ACTION &&
+      (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN)) {
+    TaskbarShell* self = active_instance_;
+    if (self && self->context_menu_open_ && self->self_hwnd_) {
+      const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+      if (ks && ks->vkCode == VK_ESCAPE) {
+        PostMessageW(self->self_hwnd_, kWmDismissContextMenu, 0, 0);
+      }
+    }
+  }
+  return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+void TaskbarShell::OnDismissContextMenuMessage() {
+  // Uninstall hooks and release activation immediately so the user's outside
+  // click lands cleanly, while keeping SetWindowRgn alive long enough for
+  // Flutter's ~210ms smooth exit animation (which then calls clearOverlayPanel;
+  // kOverlayCloseFallbackTimerId guarantees cleanup even if Dart is busy).
+  UninstallContextMenuDismissHooks();
+  tray_rightclick_menu_active_ = false;
+  tray_rightclick_pid_ = 0;
+  if (self_hwnd_ && overlay_allows_focus_) {
+    overlay_allows_focus_ = false;
+    LONG_PTR ex = GetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE);
+    if ((ex & WS_EX_NOACTIVATE) == 0) {
+      SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+    }
+  }
+  if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+    if (self_hwnd_) {
+      KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
+      SetTimer(self_hwnd_, kOverlayCloseFallbackTimerId, 450, nullptr);
+    }
+    channel_->InvokeMethod("onDismissContextMenu", nullptr);
+  } else {
+    ClearContextMenuRegion();
+  }
+}
+
+void TaskbarShell::InstallGlobalHotkeyHook() {
+  if (!global_hotkey_hook_) {
+    global_hotkey_hook_ = SetWindowsHookExW(
+        WH_KEYBOARD_LL, &TaskbarShell::GlobalHotkeyProc, nullptr, 0);
+  }
+}
+
+void TaskbarShell::UninstallGlobalHotkeyHook() {
+  if (global_hotkey_hook_) {
+    UnhookWindowsHookEx(global_hotkey_hook_);
+    global_hotkey_hook_ = nullptr;
+  }
+  lwin_down_ = false;
+  rwin_down_ = false;
+  win_combo_used_ = false;
+}
+
+LRESULT CALLBACK TaskbarShell::GlobalHotkeyProc(int code,
+                                                WPARAM wparam,
+                                                LPARAM lparam) {
+  TaskbarShell* self = active_instance_;
+  if (code != HC_ACTION || !self || !self->self_hwnd_ ||
+      self->shutting_down_.load(std::memory_order_acquire)) {
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+  }
+
+  const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+  if (!ks || ks->dwExtraInfo == kInjectedKeyTag) {
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+  }
+
+  // Never interfere with keyboard shortcuts during fullscreen games.
+  if (self->hidden_for_fullscreen_) {
+    self->lwin_down_ = false;
+    self->rwin_down_ = false;
+    self->win_combo_used_ = false;
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+  }
+
+  const bool is_down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
+  const bool is_up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
+  const DWORD vk = ks->vkCode;
+
+  if (vk == VK_LWIN || vk == VK_RWIN) {
+    if (is_down) {
+      const bool was_down = self->lwin_down_ || self->rwin_down_;
+      if (vk == VK_LWIN) self->lwin_down_ = true;
+      if (vk == VK_RWIN) self->rwin_down_ = true;
+      if (!was_down) {
+        self->win_combo_used_ = false;
+      }
+      return CallNextHookEx(nullptr, code, wparam, lparam);
+    }
+    if (is_up) {
+      const bool was_solo =
+          (self->lwin_down_ || self->rwin_down_) && !self->win_combo_used_;
+      if (vk == VK_LWIN) self->lwin_down_ = false;
+      if (vk == VK_RWIN) self->rwin_down_ = false;
+      if (!self->lwin_down_ && !self->rwin_down_) {
+        self->win_combo_used_ = false;
+      }
+      if (was_solo && self->intercept_start_menu_) {
+        InjectWinSuppressDummyKey();
+        PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeyStartMenu, 0);
+      }
+      return CallNextHookEx(nullptr, code, wparam, lparam);
+    }
+  }
+
+  const bool win_held = self->lwin_down_ || self->rwin_down_;
+  if (win_held && is_down) {
+    const bool other_mods =
+        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+        (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+        (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    self->win_combo_used_ = true;
+    if (!other_mods) {
+      if (vk == 'X' && self->intercept_winx_) {
+        InjectWinSuppressDummyKey();
+        PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeyWinX, 0);
+        return 1;
+      }
+      if (vk == 'A' && self->intercept_quick_settings_) {
+        InjectWinSuppressDummyKey();
+        PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeyQuickSettings,
+                     0);
+        return 1;
+      }
+    }
+  }
+
+  return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+void TaskbarShell::OnGlobalHotkeyMessage(WPARAM hotkey_id) {
+  if (!channel_ || shutting_down_.load(std::memory_order_acquire) ||
+      hidden_for_fullscreen_) {
+    return;
+  }
+  std::string name;
+  switch (hotkey_id) {
+    case kHotkeyWinX:
+      name = "winX";
+      break;
+    case kHotkeyQuickSettings:
+      name = "quickSettings";
+      break;
+    case kHotkeyStartMenu:
+      name = "startMenu";
+      break;
+    default:
+      return;
+  }
+  flutter::EncodableMap payload;
+  payload[flutter::EncodableValue("action")] = flutter::EncodableValue(name);
+  channel_->InvokeMethod(
+      "onGlobalHotkey",
+      std::make_unique<flutter::EncodableValue>(std::move(payload)));
+}
+
+void TaskbarShell::ExecuteWinXAction(const std::string& action) {
+  auto launch = [](const wchar_t* verb, const wchar_t* file,
+                   const wchar_t* params = nullptr) -> bool {
+    HINSTANCE r =
+        ShellExecuteW(nullptr, verb, file, params, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<intptr_t>(r) > 32;
+  };
+
+  if (action == "appsFeatures") {
+    launch(L"open", L"ms-settings:appsfeatures");
+  } else if (action == "powerOptions") {
+    launch(L"open", L"ms-settings:powersleep");
+  } else if (action == "eventViewer") {
+    launch(L"open", L"eventvwr.msc");
+  } else if (action == "system") {
+    launch(L"open", L"ms-settings:about");
+  } else if (action == "deviceManager") {
+    launch(L"open", L"devmgmt.msc");
+  } else if (action == "networkConnections") {
+    launch(L"open", L"ms-settings:network");
+  } else if (action == "diskManagement") {
+    launch(L"open", L"diskmgmt.msc");
+  } else if (action == "computerManagement") {
+    launch(L"open", L"compmgmt.msc");
+  } else if (action == "terminal") {
+    if (!launch(L"open", L"wt.exe")) {
+      launch(L"open", L"powershell.exe");
+    }
+  } else if (action == "terminalAdmin") {
+    if (!launch(L"runas", L"wt.exe")) {
+      launch(L"runas", L"powershell.exe");
+    }
+  } else if (action == "taskManager") {
+    launch(L"open", L"taskmgr.exe");
+  } else if (action == "settings") {
+    launch(L"open", L"ms-settings:");
+  } else if (action == "explorer") {
+    launch(L"open", L"explorer.exe");
+  } else if (action == "search") {
+    SendWinCombo('S');
+  } else if (action == "run") {
+    Microsoft::WRL::ComPtr<IShellDispatch2> shell;
+    if (SUCCEEDED(CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&shell))) &&
+        shell) {
+      shell->FileRun();
+    } else {
+      SendWinCombo('R');
+    }
+  } else if (action == "desktop") {
+    Microsoft::WRL::ComPtr<IShellDispatch4> shell;
+    if (SUCCEEDED(CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&shell))) &&
+        shell) {
+      shell->ToggleDesktop();
+    } else {
+      SendWinCombo('D');
+    }
+  } else if (action == "lock") {
+    LockWorkStation();
+  } else if (action == "sleep") {
+    SetSuspendState(FALSE, FALSE, FALSE);
+  } else if (action == "signOut") {
+    ExitWindowsEx(EWX_LOGOFF, 0);
+  } else if (action == "restart") {
+    shell_panels::InitiatePowerActionWithUpdates(true, false);
+  } else if (action == "shutdown") {
+    shell_panels::InitiatePowerActionWithUpdates(false, false);
+  } else if (action == "updateAndRestart") {
+    shell_panels::InitiatePowerActionWithUpdates(true, true);
+  } else if (action == "updateAndShutdown") {
+    shell_panels::InitiatePowerActionWithUpdates(false, true);
+  }
+}
+
+void TaskbarShell::SetNativeTaskbarHidden(bool hidden) {
+  native_taskbar_hidden_ = hidden;
+
+  if (hidden) {
+    g_native_taskbar_hidden.store(true);
+    if (HWND primary = TrayProxy::FindRealExplorerTrayWnd()) {
+      if (!g_has_saved_primary_exstyle.exchange(true)) {
+        LONG_PTR orig_ex = GetWindowLongPtrW(primary, GWL_EXSTYLE) &
+                           ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+        BYTE cur_alpha = 255;
+        DWORD cur_flags = 0;
+        if ((orig_ex & WS_EX_LAYERED) != 0 &&
+            GetLayeredWindowAttributes(primary, nullptr, &cur_alpha,
+                                       &cur_flags) != FALSE &&
+            (cur_flags & LWA_ALPHA) != 0 && cur_alpha < 255) {
+          orig_ex &= ~static_cast<LONG_PTR>(WS_EX_LAYERED);
+        }
+        g_saved_primary_exstyle.store(orig_ex);
+      }
+      LONG_PTR base_ex = g_saved_primary_exstyle.load();
+      SetWindowLongPtrW(primary, GWL_EXSTYLE,
+                        base_ex | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+      SetLayeredWindowAttributes(primary, 0, 0, LWA_ALPHA);
+      HRGN empty_rgn = CreateRectRgn(0, 0, 0, 0);
+      if (empty_rgn && !SetWindowRgn(primary, empty_rgn, FALSE)) {
+        DeleteObject(empty_rgn);
+      }
+      // Keep Shell_TrayWnd WS_VISIBLE while alpha=0 & region=empty so Explorer's
+      // XAML overflow island opens smoothly with zero visual taskbar flash.
+      if (!IsWindowVisible(primary)) {
+        ShowWindow(primary, SW_SHOWNA);
+      }
+      if (tray_proxy_.IsRunning()) {
+        tray_proxy_.EnsureFront();
+      }
+    }
+
+    HWND secondary = nullptr;
+    while ((secondary = FindWindowExW(nullptr, secondary,
+                                      L"Shell_SecondaryTrayWnd", nullptr)) !=
+           nullptr) {
+      ShowWindow(secondary, SW_HIDE);
+    }
+  } else {
+    RestoreTaskbarWindowsImpl();
+  }
+
+  LayoutFloatingWindow(true);
+}
+
+void TaskbarShell::SetExcludeFromCapture(bool exclude) {
+  exclude_from_capture_ = exclude;
+  if (!self_hwnd_) {
+    return;
+  }
+  if (!exclude) {
+    // Capture ONE clean snapshot while WDA_EXCLUDEFROMCAPTURE is still active
+    // and freeze background capture BEFORE exposing the taskbar to screenshots,
+    // so screenshots capture the taskbar cleanly with zero glass mirror echo.
+    SetWindowDisplayAffinity(self_hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    if (capture_) {
+      capture_->CaptureFullSnapshotAndScreenshotFreeze();
+    }
+    SetWindowDisplayAffinity(self_hwnd_, WDA_NONE);
+  } else {
+    SetWindowDisplayAffinity(self_hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    if (capture_) {
+      capture_->SetScreenshotFrozen(false);
+    }
+  }
+}
+
+bool TaskbarShell::ClientLogicalToScreen(double logical_x,
+                                         int* out_screen_x,
+                                         int* out_bar_top_y,
+                                         double* out_dpr) const {
+  if (!self_hwnd_) {
+    return false;
+  }
+  HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+
+  POINT tl{0, 0};
+  if (!ClientToScreen(self_hwnd_, &tl)) {
+    return false;
+  }
+  *out_screen_x = tl.x + static_cast<int>(std::lround(logical_x * dpr));
+  *out_bar_top_y =
+      tl.y + static_cast<int>(std::lround(kMenuHeadroomLogical * dpr));
+  if (out_dpr) {
+    *out_dpr = dpr;
+  }
+  return true;
+}
+
+void TaskbarShell::ShowHoverTooltip(const std::string& utf8_text,
+                                    double anchor_x_logical,
+                                    bool is_dark,
+                                    bool has_anchor_y,
+                                    double anchor_y_logical) {
+  int screen_x = 0;
+  int bar_top_y = 0;
+  double dpr = 1.0;
+  if (!ClientLogicalToScreen(anchor_x_logical, &screen_x, &bar_top_y, &dpr)) {
+    return;
+  }
+  int anchor_y_px = bar_top_y;
+  if (has_anchor_y && self_hwnd_) {
+    POINT tl{0, 0};
+    if (ClientToScreen(self_hwnd_, &tl)) {
+      anchor_y_px = tl.y + static_cast<int>(std::lround(anchor_y_logical * dpr));
+    }
+  }
+  tooltip_.Show(Utf8ToWide(utf8_text), screen_x, anchor_y_px, dpr, is_dark);
+}
+
+void TaskbarShell::OpenSettingsWindow() {
+  if (HWND existing = FindWindowW(nullptr, kSettingsWindowTitle)) {
+    ShowWindow(existing, SW_RESTORE);
+    SetForegroundWindow(existing);
+    return;
+  }
+
+  wchar_t exe_path[MAX_PATH] = {};
+  DWORD len = GetModuleFileNameW(nullptr, exe_path, ARRAYSIZE(exe_path));
+  if (len == 0 || len >= ARRAYSIZE(exe_path)) {
+    return;
+  }
+
+  std::wstring cmd = std::wstring(L"\"") + exe_path + L"\" --settings";
+  std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+  cmd_buf.push_back(L'\0');
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (CreateProcessW(exe_path, cmd_buf.data(), nullptr, nullptr, FALSE, 0,
+                     nullptr, nullptr, &si, &pi)) {
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+}
+
+void TaskbarShell::OnCopyData(const COPYDATASTRUCT* cds) {
+  if (!cds || !cds->lpData || cds->cbData == 0) {
+    return;
+  }
+  std::string payload(static_cast<const char*>(cds->lpData),
+                      static_cast<size_t>(cds->cbData));
+  while (!payload.empty() && payload.back() == '\0') {
+    payload.pop_back();
+  }
+  if (cds->dwData == kCopyDataConfig) {
+    SaveConfigJson(payload);
+    ApplyLayoutConfigFromJson(payload, true);
+    if (channel_) {
+      flutter::EncodableMap args;
+      args[flutter::EncodableValue("json")] = flutter::EncodableValue(payload);
+      args[flutter::EncodableValue("backdrop")] =
+          flutter::EncodableValue(BuildBackdropMetricsMap());
+      channel_->InvokeMethod(
+          "onConfigUpdated",
+          std::make_unique<flutter::EncodableValue>(std::move(args)));
+    }
+  } else if (cds->dwData == kCopyDataCommand) {
+    if (payload == "recenter") {
+      LayoutFloatingWindow(true);
+      if (channel_) {
+        channel_->InvokeMethod(
+            "onBackdropChanged",
+            std::make_unique<flutter::EncodableValue>(
+                BuildBackdropMetricsMap()));
+      }
+    } else if (payload == "quit") {
+      tooltip_.Hide();
+      SetNativeTaskbarHidden(false);
+      if (self_hwnd_) {
+        PostMessageW(self_hwnd_, WM_CLOSE, 0, 0);
+      }
+    }
+  }
+}
+
+void TaskbarShell::SnapshotVisibleFlyouts() {
+  pre_flyout_hwnds_.clear();
+  EnumWindows(
+      [](HWND hwnd, LPARAM lparam) -> BOOL {
+        auto* set = reinterpret_cast<std::unordered_set<int64_t>*>(lparam);
+        if (IsWindowVisible(hwnd) && !IsWindowCloaked(hwnd)) {
+          set->insert(static_cast<int64_t>(reinterpret_cast<intptr_t>(hwnd)));
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&pre_flyout_hwnds_));
+}
+
+void TaskbarShell::PreAlignFlyoutWindow(HWND target,
+                                        int anchor_screen_x,
+                                        int bar_top_screen_y) const {
+  if (!target || !IsWindow(target)) {
+    return;
+  }
+  RECT r{};
+  if (!GetWindowRect(target, &r)) {
+    return;
+  }
+  const int w = r.right - r.left;
+  const int h = r.bottom - r.top;
+  if (w < 40 || h < 40) {
+    return;
+  }
+
+  HMONITOR monitor = MonitorFromPoint(POINT{anchor_screen_x, bar_top_screen_y},
+                                      MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(monitor, &mi)) {
+    return;
+  }
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+
+  const int margin = static_cast<int>(10.0 * dpr);
+  const int gap = static_cast<int>(10.0 * dpr);
+  int min_x = static_cast<int>(mi.rcMonitor.left) + margin;
+  int max_x = std::max(min_x, static_cast<int>(mi.rcMonitor.right) - w - margin);
+  int new_x = std::clamp(anchor_screen_x - w / 2, min_x, max_x);
+
+  int min_y = static_cast<int>(mi.rcMonitor.top) + margin;
+  int max_y =
+      std::max(min_y, static_cast<int>(mi.rcMonitor.bottom) - h - margin);
+  int new_y = std::clamp(bar_top_screen_y - h - gap, min_y, max_y);
+
+  SetWindowPos(target, nullptr, new_x, new_y, 0, 0,
+               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+bool TaskbarShell::IsFullscreenAppActive() const {
+  if (!self_hwnd_ || power_paused_.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  // Always verify the ACTUAL foreground window FIRST. Windows frequently keeps
+  // reporting QUNS_RUNNING_D3D_FULL_SCREEN even after the user Alt-Tabs out of
+  // a borderless/DXGI game (e.g. VALORANT) onto a normal desktop window; blindly
+  // trusting SHQueryUserNotificationState strands the taskbar hidden.
+  HWND fg = GetForegroundWindow();
+  if (!fg || fg == self_hwnd_ || !IsWindowVisible(fg) || IsIconic(fg)) {
+    return false;
+  }
+
+  // Fast-path geometry rejection (<1 us) BEFORE any DWM / OpenProcess syscalls:
+  // 99% of normal desktop windows do not cover the entire taskbar monitor.
+  HMONITOR bar_mon = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTOPRIMARY);
+  HMONITOR fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+  if (!bar_mon || fg_mon != bar_mon) {
+    return false;
+  }
+
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(bar_mon, &mi)) {
+    return false;
+  }
+
+  RECT fg_rect{};
+  if (!GetWindowRect(fg, &fg_rect)) {
+    return false;
+  }
+
+  const bool covers_monitor =
+      fg_rect.left <= mi.rcMonitor.left + 1 &&
+      fg_rect.top <= mi.rcMonitor.top + 1 &&
+      fg_rect.right >= mi.rcMonitor.right - 1 &&
+      fg_rect.bottom >= mi.rcMonitor.bottom - 1;
+  if (!covers_monitor) {
+    return false;
+  }
+
+  if (IsWindowCloaked(fg)) {
+    return false;
+  }
+
+  const std::wstring cls = GetWindowClassNameStr(fg);
+  if (cls == L"Progman" || cls == L"WorkerW" || cls == L"SHELLDLL_DefView" ||
+      cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd" ||
+      cls == L"TopLevelWindowForOverflowXamlIsland" ||
+      cls == L"NotifyIconOverflowWindow" ||
+      cls == L"LIQUID_GLASS_TASKBAR_TOOLTIP" ||
+      cls == L"ApplicationManager_ImmersiveShellWindow") {
+    return false;
+  }
+
+  const std::wstring exe = GetProcessExeLower(fg);
+  if (exe == L"startmenuexperiencehost.exe" || exe == L"searchhost.exe" ||
+      exe == L"searchapp.exe" || exe == L"shellexperiencehost.exe" ||
+      exe == L"shellhost.exe" || exe == L"textinputhost.exe") {
+    return false;
+  }
+
+  // 1. Exclusive Direct3D / Vulkan / OpenGL fullscreen game (confirmed to be
+  //    the active foreground window covering this monitor).
+  QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+  if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
+    if (quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+      return true;
+    }
+  }
+
+  // 2. Borderless-fullscreen game, F11 browser, and fullscreen video detection.
+  const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+  const bool has_standard_frame =
+      ((style & WS_CAPTION) == WS_CAPTION) &&
+      ((style & WS_THICKFRAME) == WS_THICKFRAME);
+
+  // Borderless fullscreen games / F11 video players lack a standard window
+  // caption+thickframe, or explicitly span past the work area without WS_MAXIMIZE.
+  if (!has_standard_frame) {
+    return true;
+  }
+  if (mi.rcWork.bottom < mi.rcMonitor.bottom && !IsZoomed(fg)) {
+    return true;
+  }
+  return false;
+}
+
+void TaskbarShell::UpdateFullscreenAutoHide() {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  const bool fullscreen = IsFullscreenAppActive();
+  if (fullscreen && !hidden_for_fullscreen_) {
+    hidden_for_fullscreen_ = true;
+    tooltip_.Hide();
+    ShowWindow(self_hwnd_, SW_HIDE);
+    if (capture_) {
+      capture_->SetEnabled(false);
+    }
+  } else if (!fullscreen && hidden_for_fullscreen_) {
+    hidden_for_fullscreen_ = false;
+    if (capture_) {
+      capture_->SetEnabled(true);
+    }
+    ShowWindow(self_hwnd_, SW_SHOWNOACTIVATE);
+    LayoutFloatingWindow(false);
+  } else if (!fullscreen && !hidden_for_fullscreen_ &&
+             !power_paused_.load(std::memory_order_acquire) &&
+             !IsWindowVisible(self_hwnd_)) {
+    // Self-heal if an external fullscreen mode switch hid our HWND.
+    if (capture_) {
+      capture_->SetEnabled(true);
+    }
+    ShowWindow(self_hwnd_, SW_SHOWNOACTIVATE);
+    LayoutFloatingWindow(false);
+  }
+}
+
+void TaskbarShell::OnFullscreenCheckTimer() {
+  UpdateFullscreenAutoHide();
+  if (tray_proxy_.IsRunning()) {
+    tray_proxy_.EnsureFront();
+  }
+}
+
+bool TaskbarShell::IsTrayOverflowVisible() const {
+  HWND overflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+  if (!overflow) {
+    overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+  }
+  return overflow != nullptr && IsWindowVisible(overflow) &&
+         !IsWindowCloaked(overflow);
+}
+
+void TaskbarShell::ToggleNativeTrayOverflow(bool has_anchor,
+                                            int anchor_screen_x,
+                                            int bar_top_screen_y) {
+  const ULONGLONG now_ms = GetTickCount64();
+  if (now_ms - last_overflow_toggle_ms_ < 220 ||
+      overflow_op_in_flight_.load(std::memory_order_acquire)) {
+    return;
+  }
+  last_overflow_toggle_ms_ = now_ms;
+
+  HWND existing = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+  if (!existing) {
+    existing = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+  }
+
+  if (existing && IsWindowVisible(existing) && !IsWindowCloaked(existing)) {
+    if (self_hwnd_) {
+      KillTimer(self_hwnd_, kFlyoutRepositionTimerId);
+      KillTimer(self_hwnd_, kOverflowWatchTimerId);
+    }
+    pending_flyout_action_.clear();
+    ShowWindowAsync(existing, SW_HIDE);
+    PostMessageW(existing, WM_ACTIVATE, WA_INACTIVE, 0);
+    last_tray_overflow_open_ = false;
+    overflow_seen_open_ = false;
+    if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+      auto status_map = QuerySystemStatus();
+      status_map[flutter::EncodableValue("trayOverflowOpen")] =
+          flutter::EncodableValue(false);
+      channel_->InvokeMethod(
+          "onStatusChanged",
+          std::make_unique<flutter::EncodableValue>(std::move(status_map)));
+    }
+    return;
+  }
+
+  // Ensure Shell_TrayWnd remains invisible/click-through yet WS_VISIBLE so
+  // Explorer opens the overflow island without ever flashing the native bar.
+  if (native_taskbar_hidden_) {
+    if (HWND tray =
+            TrayProxy::FindRealExplorerTrayWnd(tray_proxy_.GetProxyHwnd())) {
+      if (!IsWindowVisible(tray)) {
+        SetLayeredWindowAttributes(tray, 0, 0, LWA_ALPHA);
+        ShowWindow(tray, SW_SHOWNA);
+      }
+      if (tray_proxy_.IsRunning()) {
+        tray_proxy_.EnsureFront();
+      }
+    }
+  }
+
+  if (existing && has_anchor) {
+    PreAlignFlyoutWindow(existing, anchor_screen_x, bar_top_screen_y);
+  }
+
+  SnapshotVisibleFlyouts();
+
+  if (overflow_thread_.joinable()) {
+    overflow_thread_.join();
+  }
+
+  overflow_op_in_flight_.store(true, std::memory_order_release);
+  HWND notify_hwnd = self_hwnd_;
+  overflow_thread_ = std::thread([this, notify_hwnd]() {
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool com_ok = SUCCEEDED(hr);
+    bool invoked = false;
+    if (com_ok) {
+      invoked = InvokeTrayChevronUiaOnMtaThread();
+      CoUninitialize();
+    }
+    overflow_op_in_flight_.store(false, std::memory_order_release);
+    if (!invoked && !shutting_down_.load(std::memory_order_acquire) &&
+        notify_hwnd) {
+      PostMessageW(notify_hwnd, kWmOverflowFallback, 0, 0);
+    }
+  });
+
+  if (self_hwnd_) {
+    overflow_seen_open_ = false;
+    overflow_watch_ticks_ = 0;
+    KillTimer(self_hwnd_, kOverflowWatchTimerId);
+    SetTimer(self_hwnd_, kOverflowWatchTimerId, 90, nullptr);
+  }
+
+  if (has_anchor) {
+    ScheduleFlyoutReposition("trayOverflow", anchor_screen_x, bar_top_screen_y);
+  }
+}
+
+void TaskbarShell::OnOverflowWatchTimer() {
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    if (self_hwnd_) {
+      KillTimer(self_hwnd_, kOverflowWatchTimerId);
+    }
+    return;
+  }
+
+  const bool is_open = IsTrayOverflowVisible();
+  if (is_open) {
+    overflow_seen_open_ = true;
+  }
+
+  if (is_open != last_tray_overflow_open_) {
+    last_tray_overflow_open_ = is_open;
+    OnStatusUpdatedMessage();
+  }
+
+  if (overflow_seen_open_ && !is_open) {
+    if (self_hwnd_) {
+      KillTimer(self_hwnd_, kOverflowWatchTimerId);
+    }
+    overflow_seen_open_ = false;
+    return;
+  }
+
+  if (!overflow_seen_open_ && ++overflow_watch_ticks_ > 26) {
+    if (self_hwnd_) {
+      KillTimer(self_hwnd_, kOverflowWatchTimerId);
+    }
+    if (last_tray_overflow_open_) {
+      last_tray_overflow_open_ = false;
+      OnStatusUpdatedMessage();
+    }
+  }
+}
+
+void TaskbarShell::OnOverflowFallbackMessage() {
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  HWND existing = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+  if (!existing) {
+    existing = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+  }
+  if (existing && IsWindowVisible(existing) && !IsWindowCloaked(existing)) {
+    return;
+  }
+
+  // Shell_TrayWnd is already WS_VISIBLE with alpha=0, so Win+B + Space opens
+  // the overflow popup cleanly with zero taskbar flash.
+  SendWinCombo('B');
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kOverflowKeyTimerId);
+    SetTimer(self_hwnd_, kOverflowKeyTimerId, 55, nullptr);
+  }
+}
+
+void TaskbarShell::OnOverflowKeyTimer() {
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kOverflowKeyTimerId);
+  }
+  SendKeyStroke(VK_SPACE, false);
+  SendKeyStroke(VK_SPACE, true);
+}
+
+void TaskbarShell::InstallFlyoutLocationHook() {
+  if (!flyout_location_hook_) {
+    flyout_location_hook_ = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+        &TaskbarShell::WinEventProc, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+  }
+}
+
+void TaskbarShell::UninstallFlyoutLocationHook() {
+  if (flyout_location_hook_) {
+    UnhookWinEvent(flyout_location_hook_);
+    flyout_location_hook_ = nullptr;
+  }
+}
+
+void TaskbarShell::ScheduleFlyoutReposition(const std::string& action,
+                                            int anchor_screen_x,
+                                            int bar_top_screen_y) {
+  if (!self_hwnd_) {
+    return;
+  }
+  KillTimer(self_hwnd_, kFlyoutRepositionTimerId);
+  pending_flyout_action_ = action;
+  flyout_anchor_screen_x_ = anchor_screen_x;
+  flyout_bar_top_screen_y_ = bar_top_screen_y;
+  flyout_attempts_ = 0;
+  flyout_stable_ticks_ = 0;
+  last_repositioned_flyout_ = nullptr;
+  SetRectEmpty(&last_applied_flyout_rect_);
+  InstallFlyoutLocationHook();
+  SetTimer(self_hwnd_, kFlyoutRepositionTimerId, 8, nullptr);
+}
+
+HWND TaskbarShell::FindTargetFlyoutWindow(const std::string& action) const {
+  auto is_quick_settings_window = [](HWND hwnd, const std::wstring& cls,
+                                     const std::wstring& exe) -> bool {
+    if (cls == L"TopLevelWindowForOverflowXamlIsland" ||
+        cls == L"NotifyIconOverflowWindow" || cls == L"Shell_TrayWnd") {
+      return false;
+    }
+    if (cls == L"ControlCenterWindow") {
+      return true;
+    }
+    const std::wstring title = ToLowerStr(GetWindowTitleStr(hwnd));
+    if (title.find(L"快速设置") != std::wstring::npos ||
+        title.find(L"quick settings") != std::wstring::npos ||
+        title.find(L"control center") != std::wstring::npos) {
+      return true;
+    }
+    if (exe == L"shellhost.exe" && cls == L"Windows.UI.Core.CoreWindow") {
+      return true;
+    }
+    return false;
+  };
+
+  // For Quick Settings (Win+A), Windows 11 always activates the popup as the
+  // foreground window — check it first so pre-existing ShellExperienceHost
+  // windows never shadow the real Quick Settings flyout.
+  if (action == "quickSettings") {
+    HWND fg = GetForegroundWindow();
+    if (fg && fg != self_hwnd_ && IsWindowVisible(fg) && !IsWindowCloaked(fg)) {
+      RECT fr{};
+      if (GetWindowRect(fg, &fr) && (fr.right - fr.left) >= 180 &&
+          (fr.bottom - fr.top) >= 160) {
+        const std::wstring cls = GetWindowClassNameStr(fg);
+        const std::wstring exe = GetProcessExeLower(fg);
+        if (is_quick_settings_window(fg, cls, exe) ||
+            exe == L"shellhost.exe" || exe == L"shellexperiencehost.exe") {
+          return fg;
+        }
+      }
+    }
+  }
+
+  // For Win+X (Windows logo right-click menu), check active menu / foreground
+  // popup first so SysShadow or hidden Explorer windows never shadow the real
+  // power-user menu.
+  if (action == "winX") {
+    HMONITOR mon = MonitorFromPoint(
+        POINT{flyout_anchor_screen_x_, flyout_bar_top_screen_y_},
+        MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    UINT dpi = FlutterDesktopGetDpiForMonitor(mon);
+    double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+    const int min_w = static_cast<int>(100.0 * dpr);
+    const int min_h = static_cast<int>(150.0 * dpr);
+    const int max_popup_w =
+        static_cast<int>((mi.rcMonitor.right - mi.rcMonitor.left) * 0.65);
+
+    auto is_valid_winx = [&](HWND candidate) -> bool {
+      if (!candidate || candidate == self_hwnd_ || !IsWindowVisible(candidate) ||
+          IsWindowCloaked(candidate)) {
+        return false;
+      }
+      const std::wstring cls = GetWindowClassNameStr(candidate);
+      if (cls == L"SysShadow" || cls == L"Shell_TrayWnd" ||
+          cls == L"Shell_SecondaryTrayWnd" || cls == L"Progman" ||
+          cls == L"WorkerW" || cls == L"CabinetWClass" ||
+          cls == L"ExploreWClass" ||
+          cls == L"TopLevelWindowForOverflowXamlIsland" ||
+          cls == L"NotifyIconOverflowWindow" ||
+          cls == L"LIQUID_GLASS_TASKBAR_TOOLTIP") {
+        return false;
+      }
+      RECT r{};
+      if (!GetWindowRect(candidate, &r)) {
+        return false;
+      }
+      const int w = r.right - r.left;
+      const int h = r.bottom - r.top;
+      if (w < min_w || h < min_h) {
+        return false;
+      }
+      const std::wstring exe = GetProcessExeLower(candidate);
+      const bool shell_exe =
+          (exe == L"explorer.exe" || exe == L"shellhost.exe" ||
+           exe == L"shellexperiencehost.exe" ||
+           exe == L"startmenuexperiencehost.exe");
+      if (!shell_exe) {
+        return false;
+      }
+      if (cls == L"Xaml_WindowedPopupClass" || cls == L"#32768" ||
+          cls == L"LauncherTipWnd") {
+        return w <= max_popup_w || cls == L"LauncherTipWnd";
+      }
+      const bool is_fresh =
+          pre_flyout_hwnds_.find(static_cast<int64_t>(
+              reinterpret_cast<intptr_t>(candidate))) == pre_flyout_hwnds_.end();
+      if (cls == L"Windows.UI.Core.CoreWindow" && is_fresh) {
+        return true;
+      }
+      return is_fresh && w <= max_popup_w;
+    };
+
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(0, &gti)) {
+      if (is_valid_winx(gti.hwndMenuOwner)) return gti.hwndMenuOwner;
+      if (is_valid_winx(gti.hwndActive)) return gti.hwndActive;
+      if (is_valid_winx(gti.hwndFocus)) return gti.hwndFocus;
+    }
+    HWND fg = GetForegroundWindow();
+    if (is_valid_winx(fg)) {
+      return fg;
+    }
+  }
+
+  struct SearchCtx {
+    HWND self_hwnd;
+    const std::string* action;
+    const std::unordered_set<int64_t>* pre_visible;
+    int min_winx_w;
+    int min_winx_h;
+    int max_winx_w;
+    HWND matched;
+    bool matched_is_fresh;
+  } ctx{self_hwnd_, &action, &pre_flyout_hwnds_, 100, 150, 900, nullptr, false};
+
+  if (action == "winX") {
+    HMONITOR mon = MonitorFromPoint(
+        POINT{flyout_anchor_screen_x_, flyout_bar_top_screen_y_},
+        MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+      UINT dpi = FlutterDesktopGetDpiForMonitor(mon);
+      double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+      ctx.min_winx_w = static_cast<int>(100.0 * dpr);
+      ctx.min_winx_h = static_cast<int>(150.0 * dpr);
+      ctx.max_winx_w =
+          static_cast<int>((mi.rcMonitor.right - mi.rcMonitor.left) * 0.65);
+    }
+  }
+
+  EnumWindows(
+      [](HWND hwnd, LPARAM lparam) -> BOOL {
+        auto* c = reinterpret_cast<SearchCtx*>(lparam);
+        if (hwnd == c->self_hwnd || !IsWindowVisible(hwnd) ||
+            IsWindowCloaked(hwnd)) {
+          return TRUE;
+        }
+        RECT r{};
+        if (!GetWindowRect(hwnd, &r)) {
+          return TRUE;
+        }
+        const int w = r.right - r.left;
+        const int h = r.bottom - r.top;
+        if (w < 40 || h < 40) {
+          return TRUE;
+        }
+
+        const std::wstring cls = GetWindowClassNameStr(hwnd);
+        const std::wstring exe = GetProcessExeLower(hwnd);
+        const bool is_fresh =
+            c->pre_visible->find(static_cast<int64_t>(
+                reinterpret_cast<intptr_t>(hwnd))) == c->pre_visible->end();
+
+        bool match = false;
+        if (*c->action == "trayOverflow") {
+          match = (cls == L"TopLevelWindowForOverflowXamlIsland" ||
+                   cls == L"NotifyIconOverflowWindow");
+        } else if (*c->action == "start") {
+          match = (exe == L"startmenuexperiencehost.exe" && w >= 200 &&
+                   h >= 200);
+        } else if (*c->action == "search") {
+          match = ((exe == L"searchhost.exe" || exe == L"searchapp.exe") &&
+                   w >= 200 && h >= 200);
+        } else if (*c->action == "winX") {
+          const bool excluded_cls =
+              (cls == L"SysShadow" || cls == L"Shell_TrayWnd" ||
+               cls == L"Shell_SecondaryTrayWnd" || cls == L"Progman" ||
+               cls == L"WorkerW" || cls == L"CabinetWClass" ||
+               cls == L"ExploreWClass" ||
+               cls == L"TopLevelWindowForOverflowXamlIsland" ||
+               cls == L"NotifyIconOverflowWindow" ||
+               cls == L"LIQUID_GLASS_TASKBAR_TOOLTIP");
+          if (!excluded_cls && w >= c->min_winx_w && h >= c->min_winx_h) {
+            const bool is_popup_cls =
+                (cls == L"Xaml_WindowedPopupClass" || cls == L"#32768" ||
+                 cls == L"LauncherTipWnd");
+            const bool is_shell_exe =
+                (exe == L"explorer.exe" || exe == L"shellhost.exe" ||
+                 exe == L"shellexperiencehost.exe" ||
+                 exe == L"startmenuexperiencehost.exe");
+            if (is_shell_exe &&
+                ((is_popup_cls && (w <= c->max_winx_w || cls == L"LauncherTipWnd")) ||
+                 (is_fresh && (cls == L"Windows.UI.Core.CoreWindow" ||
+                               w <= c->max_winx_w)))) {
+              match = true;
+            }
+          }
+        } else if (*c->action == "quickSettings") {
+          if (cls != L"TopLevelWindowForOverflowXamlIsland" && w >= 180 &&
+              h >= 160) {
+            const std::wstring title = ToLowerStr(GetWindowTitleStr(hwnd));
+            const bool named_qs =
+                (cls == L"ControlCenterWindow") ||
+                (title.find(L"快速设置") != std::wstring::npos) ||
+                (title.find(L"quick settings") != std::wstring::npos);
+            if (named_qs ||
+                ((exe == L"shellhost.exe" ||
+                  exe == L"shellexperiencehost.exe") &&
+                 is_fresh)) {
+              match = true;
+            }
+          }
+        }
+
+        if (match) {
+          if (!c->matched || (is_fresh && !c->matched_is_fresh)) {
+            c->matched = hwnd;
+            c->matched_is_fresh = is_fresh;
+          }
+          if (is_fresh) {
+            return FALSE;
+          }
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+
+  return ctx.matched;
+}
+
+bool TaskbarShell::AlignFlyoutWindowNow(HWND target,
+                                        const std::string& action) {
+  if (!target || !IsWindow(target)) {
+    return false;
+  }
+
+  RECT r{};
+  if (!GetWindowRect(target, &r)) {
+    return false;
+  }
+  const int w = r.right - r.left;
+  const int h = r.bottom - r.top;
+  if (w < 40 || h < 40) {
+    return false;
+  }
+
+  const bool is_winx = (action == "winX");
+  const int anchor_x = is_winx && winx_anchor_screen_x_ > 0
+                           ? winx_anchor_screen_x_
+                           : flyout_anchor_screen_x_;
+  const int bar_top_y = is_winx && winx_bar_top_screen_y_ > 0
+                            ? winx_bar_top_screen_y_
+                            : flyout_bar_top_screen_y_;
+
+  HMONITOR monitor =
+      MonitorFromPoint(POINT{anchor_x, bar_top_y}, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(monitor, &mi)) {
+    return false;
+  }
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+
+  // Use DWM extended frame bounds for Start/Search/QuickSettings, but use
+  // direct GetWindowRect for Win+X so mid-animation shadow bounds never cause
+  // frame-to-frame Y oscillation/flickering.
+  int vis_bottom = r.bottom;
+  int bottom_shadow_pad = 0;
+  if (!is_winx) {
+    RECT vis_rect{};
+    if (SUCCEEDED(DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                        &vis_rect, sizeof(vis_rect)))) {
+      vis_bottom = vis_rect.bottom;
+      bottom_shadow_pad =
+          std::clamp<int>(static_cast<int>(r.bottom - vis_rect.bottom), 0,
+                          static_cast<int>(48.0 * dpr));
+    }
+  }
+
+  const bool is_tall_menu =
+      (action == "start" || action == "search" || is_winx);
+  const bool is_quick_settings = (action == "quickSettings");
+  const int margin = static_cast<int>(8.0 * dpr);
+  const int gap = static_cast<int>(
+      (is_tall_menu ? 28.0 : (is_quick_settings ? 18.0 : 14.0)) * dpr);
+  const int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+  const int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+
+  int new_x = r.left;
+  if (w < static_cast<int>(mon_w * 0.92)) {
+    int min_x = static_cast<int>(mi.rcMonitor.left) + margin;
+    int max_x =
+        std::max(min_x, static_cast<int>(mi.rcMonitor.right) - w - margin);
+    new_x = std::clamp(anchor_x - w / 2, min_x, max_x);
+  }
+
+  const int desired_bottom = bar_top_y - gap;
+  int new_y = r.top;
+  if (h < static_cast<int>(mon_h * 0.90)) {
+    int min_y = static_cast<int>(mi.rcMonitor.top) + margin;
+    int max_y =
+        std::max(min_y, static_cast<int>(mi.rcMonitor.bottom) - h - margin);
+    new_y = std::clamp(desired_bottom - h + bottom_shadow_pad, min_y, max_y);
+  } else if (is_tall_menu || is_quick_settings) {
+    // Full-height Windows 11 CoreWindow: shift the transparent host upward
+    // idempotently until its bottom clears our floating capsule.
+    const int shift_up = vis_bottom - desired_bottom;
+    if (shift_up > 2) {
+      const int min_top =
+          static_cast<int>(mi.rcMonitor.top) - static_cast<int>(180.0 * dpr);
+      new_y = std::max(min_top, static_cast<int>(r.top) - shift_up);
+    }
+  }
+
+  if (std::abs(r.left - new_x) <= 3 && std::abs(r.top - new_y) <= 3) {
+    if (is_winx) {
+      winx_locked_hwnd_ = target;
+    }
+    return false;
+  }
+
+  const int dx = new_x - r.left;
+  const int dy = new_y - r.top;
+
+  // If Win+X popup is owned by LauncherTipWnd, shift the owner anchor with it
+  // so WinUI XAML does not snap the popup back down over the taskbar.
+  if (is_winx) {
+    HWND owner = GetWindow(target, GW_OWNER);
+    if (owner && owner != self_hwnd_ &&
+        GetWindowClassNameStr(owner) == L"LauncherTipWnd") {
+      RECT orct{};
+      if (GetWindowRect(owner, &orct)) {
+        SetWindowPos(owner, nullptr, orct.left + dx, orct.top + dy, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+      }
+    }
+    winx_locked_hwnd_ = target;
+  }
+
+  last_repositioned_flyout_ = target;
+  last_applied_flyout_rect_ = RECT{new_x, new_y, new_x + w, new_y + h};
+  SetWindowPos(target, nullptr, new_x, new_y, 0, 0,
+               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  return true;
+}
+
+void TaskbarShell::OnFlyoutRepositionTimer() {
+  ++flyout_attempts_;
+  const bool is_winx = (pending_flyout_action_ == "winX");
+  const bool is_tall_menu =
+      (pending_flyout_action_ == "start" || pending_flyout_action_ == "search" ||
+       is_winx);
+  const int max_attempts = is_tall_menu ? 90 : 60;
+  if (flyout_attempts_ > max_attempts || pending_flyout_action_.empty()) {
+    if (self_hwnd_) {
+      KillTimer(self_hwnd_, kFlyoutRepositionTimerId);
+    }
+    if (!(winx_locked_hwnd_ && IsWindow(winx_locked_hwnd_) &&
+          IsWindowVisible(winx_locked_hwnd_))) {
+      winx_locked_hwnd_ = nullptr;
+      UninstallFlyoutLocationHook();
+    }
+    pending_flyout_action_.clear();
+    return;
+  }
+
+  HWND target = FindTargetFlyoutWindow(pending_flyout_action_);
+  if (!target || !IsWindow(target)) {
+    return;
+  }
+
+  const bool moved = AlignFlyoutWindowNow(target, pending_flyout_action_);
+  if (!moved && target == last_repositioned_flyout_) {
+    ++flyout_stable_ticks_;
+    const int required_stable =
+        (pending_flyout_action_ == "trayOverflow") ? 6 : (is_tall_menu ? 16 : 10);
+    if (flyout_stable_ticks_ >= required_stable) {
+      if (self_hwnd_) {
+        KillTimer(self_hwnd_, kFlyoutRepositionTimerId);
+      }
+      if (!(is_winx && winx_locked_hwnd_ && IsWindow(winx_locked_hwnd_) &&
+            IsWindowVisible(winx_locked_hwnd_))) {
+        UninstallFlyoutLocationHook();
+      }
+      pending_flyout_action_.clear();
+    }
+  } else {
+    last_repositioned_flyout_ = target;
+    flyout_stable_ticks_ = 0;
+  }
+}
+
+namespace {
+
+HWND ResolveActivationTarget(HWND root) {
+  if (!root || !IsWindow(root)) {
+    return nullptr;
+  }
+  HWND popup = GetLastActivePopup(root);
+  if (popup && popup != root && IsWindow(popup) && IsWindowVisible(popup) &&
+      IsWindowEnabled(popup)) {
+    return popup;
+  }
+  return root;
+}
+
+bool IsTargetWindowActive(HWND root, HWND activate_target, HWND fg) {
+  if (!fg || !root) {
+    return false;
+  }
+  if (fg == activate_target || fg == root) {
+    return true;
+  }
+  if (GetAncestor(fg, GA_ROOTOWNER) == root ||
+      GetAncestor(fg, GA_ROOT) == root) {
+    return true;
+  }
+  return false;
+}
+
+bool IsTargetInForeground(HWND root, HWND activate_target) {
+  return IsTargetWindowActive(root, activate_target, GetForegroundWindow());
+}
+
+}  // namespace
+
+flutter::EncodableList TaskbarShell::EnumerateRunningWindows() {
+  struct EnumContext {
+    TaskbarShell* self;
+    HWND active_hwnd;
+    std::vector<HWND> windows;
+  };
+
+  HWND fg = GetForegroundWindow();
+  if (fg && fg != self_hwnd_) {
+    last_foreground_hwnd_ = fg;
+  }
+  HWND active = (fg && fg != self_hwnd_) ? fg : last_foreground_hwnd_;
+
+  EnumContext ctx{this, active, {}};
+  EnumWindows(
+      [](HWND hwnd, LPARAM lparam) -> BOOL {
+        auto* c = reinterpret_cast<EnumContext*>(lparam);
+        if (hwnd == c->self->self_hwnd_ || !IsWindowVisible(hwnd)) {
+          return TRUE;
+        }
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const bool is_app_window = (ex & WS_EX_APPWINDOW) != 0;
+        if (!is_app_window) {
+          if ((ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0) {
+            return TRUE;
+          }
+          if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+            return TRUE;
+          }
+        }
+
+        if (GetWindowTextLengthW(hwnd) <= 0) {
+          return TRUE;
+        }
+
+        std::wstring cls = GetWindowClassNameStr(hwnd);
+        if (cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd" ||
+            cls == L"Progman" || cls == L"WorkerW" ||
+            cls == L"Windows.UI.Core.CoreWindow" ||
+            cls == L"TopLevelWindowForOverflowXamlIsland" ||
+            cls == L"NotifyIconOverflowWindow" ||
+            cls == L"LIQUID_GLASS_TASKBAR_TOOLTIP") {
+          return TRUE;
+        }
+
+        if (IsWindowCloaked(hwnd)) {
+          return TRUE;
+        }
+
+        if (!IsIconic(hwnd)) {
+          RECT r{};
+          if (!GetWindowRect(hwnd, &r) || (r.right - r.left) <= 1 ||
+              (r.bottom - r.top) <= 1) {
+            return TRUE;
+          }
+        }
+
+        c->windows.push_back(hwnd);
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+
+  // Maintain stable icon ordering matching native Windows taskbar: prune closed
+  // windows and append newly opened windows at the end without ever reordering
+  // when focus changes.
+  std::unordered_set<HWND> current_set(ctx.windows.begin(), ctx.windows.end());
+  ordered_windows_.erase(
+      std::remove_if(ordered_windows_.begin(), ordered_windows_.end(),
+                     [&current_set](HWND w) {
+                       return current_set.find(w) == current_set.end();
+                     }),
+      ordered_windows_.end());
+
+  if (ordered_windows_.empty()) {
+    // On first discovery, reverse EnumWindows Z-order so older windows sit left
+    // and the most recently used window sits right.
+    ordered_windows_.assign(ctx.windows.rbegin(), ctx.windows.rend());
+  } else {
+    std::unordered_set<HWND> existing_set(ordered_windows_.begin(),
+                                          ordered_windows_.end());
+    for (HWND hwnd : ctx.windows) {
+      if (existing_set.find(hwnd) == existing_set.end()) {
+        ordered_windows_.push_back(hwnd);
+        existing_set.insert(hwnd);
+      }
+    }
+  }
+
+  // Prune dead HWNDs from icon cache and reclaim their atlas slots.
+  for (auto it = icon_cache_.begin(); it != icon_cache_.end();) {
+    if (!IsWindow(reinterpret_cast<HWND>(static_cast<intptr_t>(it->first)))) {
+      const int slot = it->second.slot_index;
+      if (slot >= 0 && slot < kIconAtlasMaxSlots &&
+          icon_atlas_slot_hwnd_[static_cast<size_t>(slot)] == it->first) {
+        icon_atlas_slot_hwnd_[static_cast<size_t>(slot)] = 0;
+        ClearIconAtlasSlot(slot);
+      }
+      it = icon_cache_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  // Group all running windows by stable application identity (AUMID first,
+  // falling back to normalized executable path) while preserving discovery
+  // order of groups and opening order of sub-windows within each group.
+  struct WindowGroup {
+    std::wstring key;
+    std::wstring exe_path;
+    std::wstring exe_lower;
+    std::wstring aumid_lower;
+    std::vector<HWND> hwnds;
+  };
+
+  std::vector<WindowGroup> groups;
+  std::unordered_map<std::wstring, size_t> group_index_by_key;
+  groups.reserve(ordered_windows_.size());
+
+  for (auto it = window_meta_cache_.begin(); it != window_meta_cache_.end();) {
+    if (!IsWindow(reinterpret_cast<HWND>(static_cast<intptr_t>(it->first)))) {
+      it = window_meta_cache_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  for (HWND hwnd : ordered_windows_) {
+    const int64_t hwnd_key =
+        static_cast<int64_t>(reinterpret_cast<intptr_t>(hwnd));
+    auto meta_it = window_meta_cache_.find(hwnd_key);
+    if (meta_it == window_meta_cache_.end()) {
+      CachedWindowMeta meta;
+      meta.exe_path = GetWindowExecutablePath(hwnd);
+      meta.exe_lower = ToLowerStr(meta.exe_path);
+      meta.group_key =
+          BuildWindowGroupKey(hwnd, meta.exe_lower, &meta.aumid_lower);
+      meta_it = window_meta_cache_.emplace(hwnd_key, std::move(meta)).first;
+    }
+    const CachedWindowMeta& meta = meta_it->second;
+    if (!meta.exe_lower.empty()) {
+      last_known_app_hwnds_[meta.exe_lower] = hwnd;
+    }
+
+    auto it = group_index_by_key.find(meta.group_key);
+    if (it == group_index_by_key.end()) {
+      const size_t idx = groups.size();
+      WindowGroup grp;
+      grp.key = meta.group_key;
+      grp.exe_path = meta.exe_path;
+      grp.exe_lower = meta.exe_lower;
+      grp.aumid_lower = meta.aumid_lower;
+      grp.hwnds.push_back(hwnd);
+      group_index_by_key[grp.key] = idx;
+      groups.push_back(std::move(grp));
+    } else {
+      WindowGroup& grp = groups[it->second];
+      grp.hwnds.push_back(hwnd);
+      if (grp.exe_path.empty() && !meta.exe_path.empty()) {
+        grp.exe_path = meta.exe_path;
+        grp.exe_lower = meta.exe_lower;
+      }
+    }
+  }
+
+  for (auto it = last_known_app_hwnds_.begin();
+       it != last_known_app_hwnds_.end();) {
+    if (!it->second || !IsWindow(it->second)) {
+      it = last_known_app_hwnds_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = group_last_active_hwnds_.begin();
+       it != group_last_active_hwnds_.end();) {
+    if (!it->second || !IsWindow(it->second)) {
+      it = group_last_active_hwnds_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  auto build_group_item = [&](const WindowGroup& grp,
+                              PinnedAppEntry* pin) -> flutter::EncodableMap {
+    flutter::EncodableList sub_windows;
+    sub_windows.reserve(grp.hwnds.size());
+
+    HWND active_member = nullptr;
+    HWND last_active_member = nullptr;
+    auto last_it = group_last_active_hwnds_.find(grp.key);
+    if (last_it != group_last_active_hwnds_.end()) {
+      last_active_member = last_it->second;
+    }
+    bool last_active_still_in_group = false;
+    bool all_minimized = true;
+    int active_icon_slot = -1;
+    int first_icon_slot = -1;
+
+    for (HWND h : grp.hwnds) {
+      const int64_t h_id = static_cast<int64_t>(reinterpret_cast<intptr_t>(h));
+      const bool member_active =
+          IsTargetWindowActive(h, ResolveActivationTarget(h), ctx.active_hwnd);
+      const bool member_min = IsIconic(h) != FALSE;
+      if (!member_min) {
+        all_minimized = false;
+      }
+      if (member_active) {
+        active_member = h;
+        group_last_active_hwnds_[grp.key] = h;
+      }
+      if (h == last_active_member) {
+        last_active_still_in_group = true;
+      }
+
+      std::wstring w_title = GetWindowTitleStr(h);
+      if (w_title.empty() && pin && !pin->display_name.empty()) {
+        w_title = pin->display_name;
+      }
+      int w_icon = EnsureWindowIconSlot(h);
+      if (w_icon < 0 && pin) {
+        w_icon = EnsurePinnedAppIconSlot(pin);
+      }
+      if (first_icon_slot < 0 && w_icon >= 0) {
+        first_icon_slot = w_icon;
+      }
+      if (member_active && w_icon >= 0) {
+        active_icon_slot = w_icon;
+      }
+
+      flutter::EncodableMap sub;
+      sub[flutter::EncodableValue("hwnd")] = flutter::EncodableValue(h_id);
+      sub[flutter::EncodableValue("title")] =
+          flutter::EncodableValue(WideToUtf8(w_title));
+      sub[flutter::EncodableValue("isActive")] =
+          flutter::EncodableValue(member_active);
+      sub[flutter::EncodableValue("isMinimized")] =
+          flutter::EncodableValue(member_min);
+      sub[flutter::EncodableValue("iconSlot")] =
+          flutter::EncodableValue(w_icon);
+      sub_windows.push_back(flutter::EncodableValue(std::move(sub)));
+    }
+
+    HWND rep_hwnd = active_member
+                        ? active_member
+                        : (last_active_still_in_group ? last_active_member
+                                                      : grp.hwnds.front());
+    const int64_t rep_id =
+        static_cast<int64_t>(reinterpret_cast<intptr_t>(rep_hwnd));
+    std::wstring rep_title = GetWindowTitleStr(rep_hwnd);
+    if (rep_title.empty() && pin && !pin->display_name.empty()) {
+      rep_title = pin->display_name;
+    }
+
+    const std::wstring& exe_path =
+        (pin && !pin->exe_path.empty()) ? pin->exe_path : grp.exe_path;
+    const std::wstring app_name =
+        (pin && !pin->display_name.empty())
+            ? pin->display_name
+            : ResolveFriendlyAppName(exe_path, rep_title);
+
+    int rep_icon_slot =
+        active_icon_slot >= 0 ? active_icon_slot : EnsureWindowIconSlot(rep_hwnd);
+    if (rep_icon_slot < 0) {
+      rep_icon_slot = first_icon_slot;
+    }
+    if (rep_icon_slot < 0 && pin) {
+      rep_icon_slot = EnsurePinnedAppIconSlot(pin);
+    }
+
+    const bool pinned =
+        (pin != nullptr) || (!grp.exe_lower.empty() && IsExePinned(grp.exe_lower));
+
+    flutter::EncodableMap item;
+    item[flutter::EncodableValue("groupKey")] =
+        flutter::EncodableValue(WideToUtf8(grp.key));
+    item[flutter::EncodableValue("hwnd")] = flutter::EncodableValue(rep_id);
+    item[flutter::EncodableValue("title")] =
+        flutter::EncodableValue(WideToUtf8(rep_title));
+    item[flutter::EncodableValue("appName")] =
+        flutter::EncodableValue(WideToUtf8(app_name));
+    item[flutter::EncodableValue("exePath")] =
+        flutter::EncodableValue(WideToUtf8(exe_path));
+    item[flutter::EncodableValue("isActive")] =
+        flutter::EncodableValue(active_member != nullptr);
+    item[flutter::EncodableValue("isMinimized")] =
+        flutter::EncodableValue(all_minimized);
+    item[flutter::EncodableValue("isPinned")] = flutter::EncodableValue(pinned);
+    item[flutter::EncodableValue("isRunning")] = flutter::EncodableValue(true);
+    item[flutter::EncodableValue("iconSlot")] =
+        flutter::EncodableValue(rep_icon_slot);
+    item[flutter::EncodableValue("iconPng")] =
+        flutter::EncodableValue(std::vector<uint8_t>{});
+    item[flutter::EncodableValue("subWindows")] =
+        flutter::EncodableValue(std::move(sub_windows));
+    return item;
+  };
+
+  std::vector<bool> group_consumed(groups.size(), false);
+  flutter::EncodableList list;
+
+  // 1. Pinned apps first (in user-pinned order), merging their entire matching
+  // running window group into a single grouped slot.
+  for (auto& pin : pinned_apps_) {
+    int matched_group = -1;
+    int fallback_group = -1;
+    for (size_t g = 0; g < groups.size(); ++g) {
+      if (group_consumed[g] || groups[g].exe_lower.empty() ||
+          groups[g].exe_lower != pin.exe_lower) {
+        continue;
+      }
+      if (!IsLikelyWebAppAumid(groups[g].aumid_lower)) {
+        matched_group = static_cast<int>(g);
+        break;
+      }
+      if (fallback_group < 0) {
+        fallback_group = static_cast<int>(g);
+      }
+    }
+    if (matched_group < 0) {
+      matched_group = fallback_group;
+    }
+
+    if (matched_group >= 0) {
+      group_consumed[static_cast<size_t>(matched_group)] = true;
+      list.push_back(flutter::EncodableValue(
+          build_group_item(groups[static_cast<size_t>(matched_group)], &pin)));
+    } else {
+      const int icon_slot = EnsurePinnedAppIconSlot(&pin);
+      const std::wstring app_name =
+          !pin.display_name.empty()
+              ? pin.display_name
+              : ResolveFriendlyAppName(pin.exe_path, L"");
+      flutter::EncodableMap item;
+      item[flutter::EncodableValue("groupKey")] =
+          flutter::EncodableValue(WideToUtf8(L"exe:" + pin.exe_lower));
+      item[flutter::EncodableValue("hwnd")] =
+          flutter::EncodableValue(static_cast<int64_t>(0));
+      item[flutter::EncodableValue("title")] =
+          flutter::EncodableValue(WideToUtf8(app_name));
+      item[flutter::EncodableValue("appName")] =
+          flutter::EncodableValue(WideToUtf8(app_name));
+      item[flutter::EncodableValue("exePath")] =
+          flutter::EncodableValue(WideToUtf8(pin.exe_path));
+      item[flutter::EncodableValue("isActive")] =
+          flutter::EncodableValue(false);
+      item[flutter::EncodableValue("isMinimized")] =
+          flutter::EncodableValue(false);
+      item[flutter::EncodableValue("isPinned")] = flutter::EncodableValue(true);
+      item[flutter::EncodableValue("isRunning")] =
+          flutter::EncodableValue(false);
+      item[flutter::EncodableValue("iconSlot")] =
+          flutter::EncodableValue(icon_slot);
+      item[flutter::EncodableValue("iconPng")] =
+          flutter::EncodableValue(std::vector<uint8_t>{});
+      item[flutter::EncodableValue("subWindows")] =
+          flutter::EncodableValue(flutter::EncodableList{});
+      list.push_back(flutter::EncodableValue(std::move(item)));
+    }
+  }
+
+  // 2. Remaining running app groups in their stable discovery order.
+  for (size_t g = 0; g < groups.size(); ++g) {
+    if (group_consumed[g]) {
+      continue;
+    }
+    list.push_back(flutter::EncodableValue(build_group_item(groups[g], nullptr)));
+  }
+
+  if (icon_atlas_dirty_) {
+    PublishIconAtlas();
+    icon_atlas_dirty_ = false;
+  }
+
+  return list;
+}
+
+void TaskbarShell::ReleaseIconAtlasCallback(void* context) {
+  auto* slot = static_cast<IconAtlasSlot*>(context);
+  if (!slot || !slot->owner) {
+    return;
+  }
+  IconAtlasSharedState* state = slot->owner;
+  std::shared_ptr<IconAtlasSharedState> state_pin;
+  std::shared_ptr<const AtlasFrameBuffer> frame_pin;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    frame_pin = std::move(slot->keep_alive);
+    state_pin = std::move(slot->self_pin);
+    slot->descriptor.buffer = nullptr;
+    slot->descriptor.width = 0;
+    slot->descriptor.height = 0;
+    slot->in_use = false;
+  }
+  frame_pin.reset();
+  state_pin.reset();
+}
+
+const FlutterDesktopPixelBuffer* TaskbarShell::CopyIconAtlasCallback(
+    size_t /*width*/,
+    size_t /*height*/,
+    void* user_data) {
+  auto* weak_ptr = static_cast<std::weak_ptr<IconAtlasSharedState>*>(user_data);
+  if (!weak_ptr) {
+    return nullptr;
+  }
+  auto state = weak_ptr->lock();
+  if (!state || state->shutting_down.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+
+  std::lock_guard<std::mutex> lock(state->mutex);
+  if (!state->alive || state->shutting_down.load(std::memory_order_acquire) ||
+      !state->latest_frame || state->latest_frame->pixels.empty()) {
+    return nullptr;
+  }
+
+  IconAtlasSlot* chosen = nullptr;
+  for (size_t i = 0; i < state->pool.size(); ++i) {
+    if (!state->pool[i].in_use) {
+      chosen = &state->pool[i];
+      chosen->owner = state.get();
+      break;
+    }
+  }
+  if (!chosen) {
+    return nullptr;
+  }
+
+  chosen->in_use = true;
+  chosen->self_pin = state;
+  chosen->keep_alive = state->latest_frame;
+  chosen->descriptor.buffer = chosen->keep_alive->pixels.data();
+  chosen->descriptor.width = chosen->keep_alive->width;
+  chosen->descriptor.height = chosen->keep_alive->height;
+  chosen->descriptor.release_callback = &TaskbarShell::ReleaseIconAtlasCallback;
+  chosen->descriptor.release_context = chosen;
+  return &chosen->descriptor;
+}
+
+void TaskbarShell::UnregisterIconAtlasCallback(void* user_data) {
+  delete static_cast<std::weak_ptr<IconAtlasSharedState>*>(user_data);
+}
+
+bool TaskbarShell::InitIconAtlas() {
+  ShutdownIconAtlas();
+  if (!tex_registrar_) {
+    return false;
+  }
+
+  icon_atlas_pixels_.assign(
+      static_cast<size_t>(kIconAtlasWidth) * kIconAtlasHeight * 4u,
+      uint8_t{0});
+  icon_atlas_slot_hwnd_.fill(0);
+  icon_atlas_dirty_ = false;
+
+  icon_atlas_state_ = std::make_shared<IconAtlasSharedState>();
+  for (auto& slot : icon_atlas_state_->pool) {
+    slot.owner = icon_atlas_state_.get();
+  }
+
+  icon_atlas_user_data_ =
+      new std::weak_ptr<IconAtlasSharedState>(icon_atlas_state_);
+
+  FlutterDesktopTextureInfo info{};
+  info.type = kFlutterDesktopPixelBufferTexture;
+  info.pixel_buffer_config.callback = &TaskbarShell::CopyIconAtlasCallback;
+  info.pixel_buffer_config.user_data = icon_atlas_user_data_;
+
+  icon_atlas_texture_id_ =
+      FlutterDesktopTextureRegistrarRegisterExternalTexture(tex_registrar_,
+                                                            &info);
+  if (icon_atlas_texture_id_ < 0) {
+    delete icon_atlas_user_data_;
+    icon_atlas_user_data_ = nullptr;
+    icon_atlas_state_.reset();
+    return false;
+  }
+
+  PublishIconAtlas();
+  return true;
+}
+
+void TaskbarShell::ShutdownIconAtlas() {
+  if (icon_atlas_state_) {
+    icon_atlas_state_->shutting_down.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(icon_atlas_state_->mutex);
+    icon_atlas_state_->alive = false;
+    icon_atlas_state_->latest_frame.reset();
+  }
+
+  if (tex_registrar_ && icon_atlas_texture_id_ >= 0) {
+    FlutterDesktopTextureRegistrarUnregisterExternalTexture(
+        tex_registrar_, icon_atlas_texture_id_,
+        &TaskbarShell::UnregisterIconAtlasCallback, icon_atlas_user_data_);
+    icon_atlas_user_data_ = nullptr;
+    icon_atlas_texture_id_ = -1;
+  } else if (icon_atlas_user_data_) {
+    delete icon_atlas_user_data_;
+    icon_atlas_user_data_ = nullptr;
+  }
+
+  icon_atlas_state_.reset();
+  icon_atlas_pixels_.clear();
+  icon_atlas_slot_hwnd_.fill(0);
+  icon_atlas_dirty_ = false;
+}
+
+void TaskbarShell::PublishIconAtlas() {
+  if (!icon_atlas_state_ || icon_atlas_pixels_.empty()) {
+    return;
+  }
+  auto frame = std::make_shared<AtlasFrameBuffer>();
+  frame->width = static_cast<size_t>(kIconAtlasWidth);
+  frame->height = static_cast<size_t>(kIconAtlasHeight);
+  frame->pixels = icon_atlas_pixels_;
+  {
+    std::lock_guard<std::mutex> lock(icon_atlas_state_->mutex);
+    if (icon_atlas_state_->alive &&
+        !icon_atlas_state_->shutting_down.load(std::memory_order_acquire)) {
+      icon_atlas_state_->latest_frame = std::move(frame);
+    }
+  }
+  if (tex_registrar_ && icon_atlas_texture_id_ >= 0 &&
+      !shutting_down_.load(std::memory_order_acquire)) {
+    FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+        tex_registrar_, icon_atlas_texture_id_);
+  }
+}
+
+void TaskbarShell::ClearIconAtlasSlot(int slot_index) {
+  if (slot_index < 0 || slot_index >= kIconAtlasMaxSlots ||
+      icon_atlas_pixels_.empty()) {
+    return;
+  }
+  const int col = slot_index % kIconAtlasCols;
+  const int row = slot_index / kIconAtlasCols;
+  const int base_x = col * kIconCellSize;
+  const int base_y = row * kIconCellSize;
+  for (int y = 0; y < kIconCellSize; ++y) {
+    uint8_t* dst = icon_atlas_pixels_.data() +
+                   (static_cast<size_t>(base_y + y) * kIconAtlasWidth +
+                    static_cast<size_t>(base_x)) *
+                       4u;
+    std::fill_n(dst, static_cast<size_t>(kIconCellSize) * 4u, uint8_t{0});
+  }
+  icon_atlas_dirty_ = true;
+}
+
+bool TaskbarShell::WriteIconAtlasCellIfChanged(
+    int slot_index,
+    const std::vector<uint8_t>& cell_rgba,
+    bool is_new_slot) {
+  if (slot_index < 0 || slot_index >= kIconAtlasMaxSlots ||
+      icon_atlas_pixels_.empty() ||
+      cell_rgba.size() !=
+          static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u) {
+    return false;
+  }
+
+  const int col = slot_index % kIconAtlasCols;
+  const int row = slot_index / kIconAtlasCols;
+  const int dst_x = col * kIconCellSize + kIconInnerPad;
+  const int dst_y = row * kIconCellSize + kIconInnerPad;
+  const size_t row_bytes = static_cast<size_t>(kIconInnerSize) * 4u;
+
+  if (!is_new_slot) {
+    bool identical = true;
+    for (int y = 0; y < kIconInnerSize; ++y) {
+      const uint8_t* src_row =
+          cell_rgba.data() + static_cast<size_t>(y) * row_bytes;
+      const uint8_t* dst_row =
+          icon_atlas_pixels_.data() +
+          (static_cast<size_t>(dst_y + y) * kIconAtlasWidth +
+           static_cast<size_t>(dst_x)) *
+              4u;
+      if (std::memcmp(src_row, dst_row, row_bytes) != 0) {
+        identical = false;
+        break;
+      }
+    }
+    if (identical) {
+      return false;
+    }
+  }
+
+  ClearIconAtlasSlot(slot_index);
+  for (int y = 0; y < kIconInnerSize; ++y) {
+    const uint8_t* src_row =
+        cell_rgba.data() + static_cast<size_t>(y) * row_bytes;
+    uint8_t* dst_row = icon_atlas_pixels_.data() +
+                       (static_cast<size_t>(dst_y + y) * kIconAtlasWidth +
+                        static_cast<size_t>(dst_x)) *
+                           4u;
+    std::copy_n(src_row, row_bytes, dst_row);
+  }
+  icon_atlas_dirty_ = true;
+  return true;
+}
+
+int TaskbarShell::AllocateIconAtlasSlot(int64_t hwnd_key) {
+  for (int i = 0; i < kIconAtlasMaxSlots; ++i) {
+    if (icon_atlas_slot_hwnd_[static_cast<size_t>(i)] == hwnd_key) {
+      return i;
+    }
+  }
+  for (int i = 0; i < kIconAtlasMaxSlots; ++i) {
+    if (icon_atlas_slot_hwnd_[static_cast<size_t>(i)] == 0) {
+      icon_atlas_slot_hwnd_[static_cast<size_t>(i)] = hwnd_key;
+      return i;
+    }
+  }
+  return -1;
+}
+
+int TaskbarShell::EnsureWindowIconSlot(HWND target_hwnd) {
+  if (icon_atlas_texture_id_ < 0 || icon_atlas_pixels_.empty()) {
+    return -1;
+  }
+
+  const int64_t hwnd_key =
+      static_cast<int64_t>(reinterpret_cast<intptr_t>(target_hwnd));
+  const ULONGLONG now_ms = GetTickCount64();
+  auto cache_it = icon_cache_.find(hwnd_key);
+
+  // Fast-path cache hit: avoid cross-process SendMessageTimeoutW(WM_GETICON)
+  // IPC on every window enumeration; re-verify at most every 15 seconds.
+  if (cache_it != icon_cache_.end() && cache_it->second.slot_index >= 0 &&
+      (now_ms - cache_it->second.last_check_ms) < 15000) {
+    return cache_it->second.slot_index;
+  }
+
+  HICON icon = nullptr;
+  bool owns_icon = false;
+  DWORD_PTR msg_result = 0;
+
+  if (SendMessageTimeoutW(target_hwnd, WM_GETICON, ICON_BIG, 0,
+                          SMTO_ABORTIFHUNG, 35, &msg_result) &&
+      msg_result != 0) {
+    icon = reinterpret_cast<HICON>(msg_result);
+  }
+  if (!icon &&
+      SendMessageTimeoutW(target_hwnd, WM_GETICON, ICON_SMALL2, 0,
+                          SMTO_ABORTIFHUNG, 35, &msg_result) &&
+      msg_result != 0) {
+    icon = reinterpret_cast<HICON>(msg_result);
+  }
+  if (!icon) {
+    icon = reinterpret_cast<HICON>(GetClassLongPtrW(target_hwnd, GCLP_HICON));
+  }
+  if (!icon) {
+    icon = reinterpret_cast<HICON>(GetClassLongPtrW(target_hwnd, GCLP_HICONSM));
+  }
+
+  if (icon && cache_it != icon_cache_.end() &&
+      cache_it->second.icon_handle == icon && cache_it->second.slot_index >= 0) {
+    cache_it->second.last_check_ms = now_ms;
+    return cache_it->second.slot_index;
+  }
+
+  if (!icon) {
+    // Reuse already-rasterized shell fallback icon for this HWND if present.
+    if (cache_it != icon_cache_.end() && cache_it->second.slot_index >= 0) {
+      cache_it->second.last_check_ms = now_ms;
+      return cache_it->second.slot_index;
+    }
+    std::wstring exe_path = GetWindowExecutablePath(target_hwnd);
+    if (!exe_path.empty()) {
+      SHFILEINFOW sfi{};
+      if (SHGetFileInfoW(exe_path.c_str(), 0, &sfi, sizeof(sfi),
+                         SHGFI_ICON | SHGFI_LARGEICON) &&
+          sfi.hIcon) {
+        icon = sfi.hIcon;
+        owns_icon = true;
+      }
+    }
+  }
+
+  if (!icon) {
+    return (cache_it != icon_cache_.end()) ? cache_it->second.slot_index : -1;
+  }
+
+  std::vector<uint8_t> cell_rgba;
+  const bool rasterized =
+      RasterizeHiconToPrgba(icon, kIconInnerSize, &cell_rgba);
+  if (owns_icon) {
+    DestroyIcon(icon);
+  }
+  if (!rasterized ||
+      cell_rgba.size() !=
+          static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u) {
+    return (cache_it != icon_cache_.end()) ? cache_it->second.slot_index : -1;
+  }
+
+  const bool reused_slot =
+      (cache_it != icon_cache_.end() && cache_it->second.slot_index >= 0);
+  int slot = reused_slot ? cache_it->second.slot_index
+                         : AllocateIconAtlasSlot(hwnd_key);
+  if (slot < 0) {
+    return -1;
+  }
+
+  WriteIconAtlasCellIfChanged(slot, cell_rgba, !reused_slot);
+
+  icon_cache_[hwnd_key] = CachedIcon{owns_icon ? nullptr : icon, slot, now_ms};
+  return slot;
+}
+
+bool TaskbarShell::RasterizeHiconToPrgba(HICON hicon,
+                                         int target_size,
+                                         std::vector<uint8_t>* out_pixels) {
+  if (!hicon || !wic_factory_ || !out_pixels || target_size <= 0) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
+  if (FAILED(wic_factory_->CreateBitmapFromHICON(hicon, &bitmap)) || !bitmap) {
+    // Fallback to GDI DrawIconEx matte recovery for legacy/non-WIC HICONs.
+    HDC screen_dc = GetDC(nullptr);
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    if (screen_dc) ReleaseDC(nullptr, screen_dc);
+    if (!mem_dc) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = target_size;
+    bmi.bmiHeader.biHeight = -target_size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    uint8_t* bits_black = nullptr;
+    HBITMAP bmp_black = CreateDIBSection(
+        mem_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits_black),
+        nullptr, 0);
+    if (!bmp_black || !bits_black) {
+      if (bmp_black) DeleteObject(bmp_black);
+      DeleteDC(mem_dc);
+      return false;
+    }
+
+    const size_t px_count =
+        static_cast<size_t>(target_size) * static_cast<size_t>(target_size);
+    const size_t byte_count = px_count * 4u;
+    std::memset(bits_black, 0, byte_count);
+    HGDIOBJ old_obj = SelectObject(mem_dc, bmp_black);
+    const BOOL drew_black =
+        DrawIconEx(mem_dc, 0, 0, hicon, target_size, target_size, 0, nullptr,
+                   DI_NORMAL);
+    SelectObject(mem_dc, old_obj);
+    if (!drew_black) {
+      DeleteObject(bmp_black);
+      DeleteDC(mem_dc);
+      return false;
+    }
+
+    bool has_alpha = false;
+    for (size_t i = 0; i < px_count; ++i) {
+      if (bits_black[i * 4u + 3u] != 0) {
+        has_alpha = true;
+        break;
+      }
+    }
+
+    out_pixels->resize(byte_count);
+    uint8_t* dst = out_pixels->data();
+    if (has_alpha) {
+      for (size_t i = 0; i < px_count; ++i) {
+        const uint8_t b = bits_black[i * 4u + 0u];
+        const uint8_t g = bits_black[i * 4u + 1u];
+        const uint8_t r = bits_black[i * 4u + 2u];
+        const uint8_t a = bits_black[i * 4u + 3u];
+        dst[i * 4u + 0u] = std::min(r, a);
+        dst[i * 4u + 1u] = std::min(g, a);
+        dst[i * 4u + 2u] = std::min(b, a);
+        dst[i * 4u + 3u] = a;
+      }
+    } else {
+      uint8_t* bits_white = nullptr;
+      HBITMAP bmp_white = CreateDIBSection(
+          mem_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits_white),
+          nullptr, 0);
+      if (!bmp_white || !bits_white) {
+        if (bmp_white) DeleteObject(bmp_white);
+        DeleteObject(bmp_black);
+        DeleteDC(mem_dc);
+        return false;
+      }
+      std::memset(bits_white, 0xFF, byte_count);
+      old_obj = SelectObject(mem_dc, bmp_white);
+      DrawIconEx(mem_dc, 0, 0, hicon, target_size, target_size, 0, nullptr,
+                 DI_NORMAL);
+      SelectObject(mem_dc, old_obj);
+      for (size_t i = 0; i < px_count; ++i) {
+        const int bb = bits_black[i * 4u + 0u];
+        const int gb = bits_black[i * 4u + 1u];
+        const int rb = bits_black[i * 4u + 2u];
+        const int bw = bits_white[i * 4u + 0u];
+        const int gw = bits_white[i * 4u + 1u];
+        const int rw = bits_white[i * 4u + 2u];
+        const int diff = ((rw - rb) + (gw - gb) + (bw - bb)) / 3;
+        const uint8_t a = static_cast<uint8_t>(std::clamp(255 - diff, 0, 255));
+        dst[i * 4u + 0u] = static_cast<uint8_t>(std::min(rb, static_cast<int>(a)));
+        dst[i * 4u + 1u] = static_cast<uint8_t>(std::min(gb, static_cast<int>(a)));
+        dst[i * 4u + 2u] = static_cast<uint8_t>(std::min(bb, static_cast<int>(a)));
+        dst[i * 4u + 3u] = a;
+      }
+      DeleteObject(bmp_white);
+    }
+
+    DeleteObject(bmp_black);
+    DeleteDC(mem_dc);
+    return true;
+  }
+
+  UINT src_w = 0;
+  UINT src_h = 0;
+  bitmap->GetSize(&src_w, &src_h);
+  const bool is_upscaling =
+      (src_w > 0 && src_w < static_cast<UINT>(target_size)) ||
+      (src_h > 0 && src_h < static_cast<UINT>(target_size));
+
+  Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+  if (FAILED(wic_factory_->CreateBitmapScaler(&scaler)) || !scaler) {
+    return false;
+  }
+  // Fant is optimized for downscaling but softens small 16x16/24x24 tray icons
+  // when upscaling; HighQualityCubic preserves crisp edges on small tray icons.
+  if (FAILED(scaler->Initialize(
+          bitmap.Get(), static_cast<UINT>(target_size),
+          static_cast<UINT>(target_size),
+          is_upscaling ? WICBitmapInterpolationModeHighQualityCubic
+                       : WICBitmapInterpolationModeFant))) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+  if (FAILED(wic_factory_->CreateFormatConverter(&converter)) || !converter) {
+    return false;
+  }
+
+  const UINT stride = static_cast<UINT>(target_size) * 4u;
+  const UINT buf_size = stride * static_cast<UINT>(target_size);
+  out_pixels->resize(buf_size);
+
+  if (SUCCEEDED(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPRGBA,
+                                      WICBitmapDitherTypeNone, nullptr, 0.0,
+                                      WICBitmapPaletteTypeCustom))) {
+    return SUCCEEDED(
+        converter->CopyPixels(nullptr, stride, buf_size, out_pixels->data()));
+  }
+
+  // Fallback: convert to 32bpp BGRA and premultiply + swizzle to PRGBA.
+  Microsoft::WRL::ComPtr<IWICFormatConverter> bgra_conv;
+  if (FAILED(wic_factory_->CreateFormatConverter(&bgra_conv)) || !bgra_conv ||
+      FAILED(bgra_conv->Initialize(scaler.Get(), GUID_WICPixelFormat32bppBGRA,
+                                   WICBitmapDitherTypeNone, nullptr, 0.0,
+                                   WICBitmapPaletteTypeCustom))) {
+    return false;
+  }
+  if (FAILED(bgra_conv->CopyPixels(nullptr, stride, buf_size,
+                                   out_pixels->data()))) {
+    return false;
+  }
+  const size_t pixel_count =
+      static_cast<size_t>(target_size) * static_cast<size_t>(target_size);
+  uint8_t* p = out_pixels->data();
+  for (size_t i = 0; i < pixel_count; ++i) {
+    const uint8_t b = p[0];
+    const uint8_t g = p[1];
+    const uint8_t r = p[2];
+    const uint8_t a = p[3];
+    p[0] = static_cast<uint8_t>((static_cast<uint32_t>(r) * a + 127u) / 255u);
+    p[1] = static_cast<uint8_t>((static_cast<uint32_t>(g) * a + 127u) / 255u);
+    p[2] = static_cast<uint8_t>((static_cast<uint32_t>(b) * a + 127u) / 255u);
+    p[3] = a;
+    p += 4;
+  }
+  return true;
+}
+
+namespace {
+
+void ForceBringWindowToForeground(HWND target, HWND self_hwnd = nullptr) {
+  if (!target || !IsWindow(target)) {
+    return;
+  }
+  HWND activate_target = ResolveActivationTarget(target);
+  if (!activate_target || !IsWindow(activate_target)) {
+    activate_target = target;
+  }
+
+  DWORD target_pid = 0;
+  DWORD target_tid = GetWindowThreadProcessId(activate_target, &target_pid);
+  if (target_pid != 0) {
+    AllowSetForegroundWindow(target_pid);
+  }
+
+  // Step 0: Restore if hidden or minimized (never alter a non-minimized
+  // window's maximized/snapped placement).
+  if (!IsWindowVisible(target)) {
+    ShowWindow(target, IsIconic(target) ? SW_RESTORE : SW_SHOW);
+  } else if (IsIconic(target)) {
+    ShowWindow(target, SW_RESTORE);
+  }
+  if (activate_target != target && IsIconic(activate_target)) {
+    ShowWindow(activate_target, SW_RESTORE);
+  }
+
+  auto ensure_taskbar_on_top = [self_hwnd]() {
+    if (self_hwnd && IsWindow(self_hwnd)) {
+      SetWindowPos(self_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+  };
+
+  // Tier 1: Direct Win32 activation — ALWAYS verify GetForegroundWindow()
+  // instead of trusting SetForegroundWindow's BOOL return (Windows 11 can
+  // return TRUE while only flashing the taskbar button under foreground lock).
+  BringWindowToTop(activate_target);
+  SetForegroundWindow(activate_target);
+  if (IsTargetInForeground(target, activate_target)) {
+    ensure_taskbar_on_top();
+    return;
+  }
+
+  // Tier 2: Official User32 Alt+Tab shell switcher API — raises overlapping
+  // windows across processes (including UWP/WinUI3/Electron) cleanly even from
+  // a WS_EX_NOACTIVATE taskbar window.
+  SwitchToThisWindow(activate_target, TRUE);
+  if (IsTargetInForeground(target, activate_target)) {
+    ensure_taskbar_on_top();
+    return;
+  }
+
+  // Tier 3: Briefly attach input queue to both the current foreground thread
+  // and the target thread, then raise Z-order and activate.
+  HWND fg = GetForegroundWindow();
+  DWORD cur_tid = GetCurrentThreadId();
+  DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+  bool attached_fg =
+      (fg_tid != 0 && fg_tid != cur_tid)
+          ? (AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE)
+          : false;
+  bool attached_target =
+      (target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid)
+          ? (AttachThreadInput(cur_tid, target_tid, TRUE) != FALSE)
+          : false;
+
+  SetWindowPos(activate_target, HWND_TOP, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  BringWindowToTop(activate_target);
+  SetForegroundWindow(activate_target);
+
+  if (attached_target) {
+    AttachThreadInput(cur_tid, target_tid, FALSE);
+  }
+  if (attached_fg) {
+    AttachThreadInput(cur_tid, fg_tid, FALSE);
+  }
+  if (IsTargetInForeground(target, activate_target)) {
+    ensure_taskbar_on_top();
+    return;
+  }
+
+  // Tier 4: Guaranteed Z-order lift above all overlapping non-topmost windows
+  // without synthetic keyboard injection (avoiding UIPI-split stuck VK_RMENU
+  // when transitioning focus to elevated or anti-cheat protected windows).
+  const bool was_topmost =
+      (GetWindowLongPtrW(activate_target, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+  if (!was_topmost && !IsHungAppWindow(activate_target)) {
+    SetWindowPos(activate_target, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(activate_target, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  } else {
+    SetWindowPos(activate_target, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  }
+  BringWindowToTop(activate_target);
+  SetForegroundWindow(activate_target);
+  SwitchToThisWindow(activate_target, TRUE);
+
+  ensure_taskbar_on_top();
+}
+
+std::wstring ResolveShortcutTargetExe(const std::wstring& path) {
+  if (path.size() < 4) {
+    return {};
+  }
+  const std::wstring tail = ToLowerStr(path.substr(path.size() - 4));
+  if (tail != L".lnk") {
+    return path;
+  }
+  IShellLinkW* link = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_IShellLinkW,
+                              reinterpret_cast<void**>(&link))) ||
+      !link) {
+    return {};
+  }
+  std::wstring resolved;
+  IPersistFile* pf = nullptr;
+  if (SUCCEEDED(link->QueryInterface(IID_IPersistFile,
+                                     reinterpret_cast<void**>(&pf))) &&
+      pf) {
+    if (SUCCEEDED(pf->Load(path.c_str(), STGM_READ))) {
+      wchar_t target_buf[MAX_PATH * 2] = {};
+      if (SUCCEEDED(link->GetPath(target_buf, ARRAYSIZE(target_buf), nullptr,
+                                  SLGP_RAWPATH)) &&
+          target_buf[0] != L'\0') {
+        resolved.assign(target_buf);
+      }
+    }
+    pf->Release();
+  }
+  link->Release();
+  return resolved;
+}
+
+bool IsIgnoredHelperWindowClass(const std::wstring& cls) {
+  return cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd" ||
+         cls == L"Progman" || cls == L"WorkerW" ||
+         cls == L"Windows.UI.Core.CoreWindow" ||
+         cls == L"TopLevelWindowForOverflowXamlIsland" ||
+         cls == L"NotifyIconOverflowWindow" ||
+         cls == L"LIQUID_GLASS_TASKBAR_TOOLTIP" || cls == L"IME" ||
+         cls == L"MSCTFIME UI" || cls == L"GDI+ Hook Window Class" ||
+         cls == L"Chrome_SystemMessageWindow" ||
+         cls == L"Chrome_WidgetWin_0" || cls == L"tooltips_class32" ||
+         cls == L"DummyDWMListenerWindow";
+}
+
+HWND FindTrayHiddenOrExistingMainWindow(const std::wstring& exe_lower,
+                                        HWND self_hwnd) {
+  if (exe_lower.empty()) {
+    return nullptr;
+  }
+  struct SearchCtx {
+    const std::wstring* exe_lower;
+    HWND self_hwnd;
+    HWND best_visible;
+    int64_t best_visible_area;
+    HWND best_hidden;
+    int64_t best_hidden_area;
+  };
+  SearchCtx ctx{&exe_lower, self_hwnd, nullptr, -1, nullptr, -1};
+
+  EnumWindows(
+      [](HWND hwnd, LPARAM lparam) -> BOOL {
+        auto* c = reinterpret_cast<SearchCtx*>(lparam);
+        if (hwnd == c->self_hwnd) {
+          return TRUE;
+        }
+        if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+          return TRUE;
+        }
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const bool is_app_window = (ex & WS_EX_APPWINDOW) != 0;
+        if (!is_app_window &&
+            ((ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0)) {
+          return TRUE;
+        }
+        const bool has_main_chrome =
+            is_app_window ||
+            (style & (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX |
+                      WS_MAXIMIZEBOX | WS_SYSMENU)) != 0;
+        if (!has_main_chrome) {
+          return TRUE;
+        }
+        if (GetWindowTextLengthW(hwnd) <= 0) {
+          return TRUE;
+        }
+
+        const std::wstring cls = GetWindowClassNameStr(hwnd);
+        if (IsIgnoredHelperWindowClass(cls)) {
+          return TRUE;
+        }
+
+        const bool iconic = IsIconic(hwnd) != FALSE;
+        RECT r{};
+        int64_t area = 0;
+        if (iconic) {
+          area = 640LL * 480LL;
+        } else {
+          if (!GetWindowRect(hwnd, &r)) {
+            return TRUE;
+          }
+          const int64_t w = static_cast<int64_t>(r.right) - r.left;
+          const int64_t h = static_cast<int64_t>(r.bottom) - r.top;
+          if (w < 200 || h < 140) {
+            return TRUE;
+          }
+          area = w * h;
+        }
+
+        const std::wstring hwnd_exe = ToLowerStr(GetWindowExecutablePath(hwnd));
+        if (hwnd_exe != *c->exe_lower) {
+          return TRUE;
+        }
+
+        if (IsWindowVisible(hwnd) && !IsWindowCloaked(hwnd)) {
+          if (area > c->best_visible_area) {
+            c->best_visible = hwnd;
+            c->best_visible_area = area;
+          }
+        } else {
+          if (area > c->best_hidden_area) {
+            c->best_hidden = hwnd;
+            c->best_hidden_area = area;
+          }
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+
+  return ctx.best_visible ? ctx.best_visible : ctx.best_hidden;
+}
+
+std::wstring ExtractParentDir(const std::wstring& path) {
+  const size_t pos = path.find_last_of(L"\\/");
+  if (pos == std::wstring::npos || pos == 0) {
+    return {};
+  }
+  return path.substr(0, pos);
+}
+
+}  // namespace
+
+void TaskbarShell::ActivateOrMinimizeWindow(int64_t hwnd_val) {
+  HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+  if (!target || !IsWindow(target)) {
+    return;
+  }
+
+  HWND activate_target = ResolveActivationTarget(target);
+  HWND fg = GetForegroundWindow();
+
+  // Only minimize when the target window (or its owned popup) is ACTUALLY the
+  // current foreground window — never minimize based on a stale cached handle
+  // when focus is on another overlapping window, the desktop, or our menu.
+  if (fg && fg != self_hwnd_ && !IsIconic(target) &&
+      IsTargetWindowActive(target, activate_target, fg)) {
+    ShowWindowAsync(target, SW_MINIMIZE);
+    return;
+  }
+
+  ForceBringWindowToForeground(target, self_hwnd_);
+  HWND new_fg = GetForegroundWindow();
+  if (new_fg && new_fg != self_hwnd_) {
+    last_foreground_hwnd_ = new_fg;
+  } else if (IsTargetInForeground(target, activate_target)) {
+    last_foreground_hwnd_ = target;
+  }
+  if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+    channel_->InvokeMethod("onWindowsChanged", nullptr);
+  }
+}
+
+void TaskbarShell::CloseTargetWindow(int64_t hwnd_val) {
+  HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+  if (target && IsWindow(target)) {
+    PostMessageW(target, WM_CLOSE, 0, 0);
+  }
+}
+
+void TaskbarShell::ActivateWindowOnly(int64_t hwnd_val) {
+  HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+  if (!target || !IsWindow(target)) {
+    return;
+  }
+  HWND activate_target = ResolveActivationTarget(target);
+  ForceBringWindowToForeground(target, self_hwnd_);
+  HWND new_fg = GetForegroundWindow();
+  if (new_fg && new_fg != self_hwnd_) {
+    last_foreground_hwnd_ = new_fg;
+  } else if (IsTargetInForeground(target, activate_target)) {
+    last_foreground_hwnd_ = target;
+  }
+  if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+    channel_->InvokeMethod("onWindowsChanged", nullptr);
+  }
+}
+
+void TaskbarShell::MinimizeTargetWindow(int64_t hwnd_val) {
+  HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+  if (target && IsWindow(target) && !IsIconic(target)) {
+    ShowWindowAsync(target, SW_MINIMIZE);
+  }
+}
+
+void TaskbarShell::ToggleMaximizeTargetWindow(int64_t hwnd_val) {
+  HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+  if (!target || !IsWindow(target)) {
+    return;
+  }
+  if (IsZoomed(target)) {
+    ShowWindowAsync(target, SW_RESTORE);
+  } else {
+    ShowWindowAsync(target, SW_MAXIMIZE);
+  }
+  ForceBringWindowToForeground(target, self_hwnd_);
+}
+
+void TaskbarShell::CloseTargetWindows(const std::vector<int64_t>& hwnds) {
+  for (int64_t hwnd_val : hwnds) {
+    HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+    if (target && IsWindow(target)) {
+      PostMessageW(target, WM_CLOSE, 0, 0);
+    }
+  }
+}
+
+void TaskbarShell::SyncWindowThumbnails(
+    const std::vector<ThumbnailSlotRequest>& slots,
+    double opacity) {
+  if (!self_hwnd_ || slots.empty()) {
+    ClearWindowThumbnails();
+    return;
+  }
+
+  HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  const double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+
+  RECT client_rc{};
+  if (!GetClientRect(self_hwnd_, &client_rc)) {
+    return;
+  }
+  const int client_w = client_rc.right - client_rc.left;
+  const int client_h = client_rc.bottom - client_rc.top;
+  const BYTE alpha =
+      static_cast<BYTE>(std::clamp(opacity, 0.0, 1.0) * 255.0 + 0.5);
+
+  std::unordered_set<HWND> desired;
+  desired.reserve(slots.size());
+  for (const auto& s : slots) {
+    if (s.hwnd && s.hwnd != self_hwnd_ && IsWindow(s.hwnd)) {
+      desired.insert(s.hwnd);
+    }
+  }
+
+  // Unregister thumbnails that are no longer displayed or whose HWND died.
+  for (auto it = dwm_thumbnails_.begin(); it != dwm_thumbnails_.end();) {
+    if (desired.find(it->first) == desired.end() || !IsWindow(it->first)) {
+      if (it->second) {
+        DwmUnregisterThumbnail(it->second);
+      }
+      it = dwm_thumbnails_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  for (const auto& s : slots) {
+    if (!s.hwnd || s.hwnd == self_hwnd_ || !IsWindow(s.hwnd)) {
+      continue;
+    }
+
+    HTHUMBNAIL thumb = nullptr;
+    auto it = dwm_thumbnails_.find(s.hwnd);
+    if (it != dwm_thumbnails_.end()) {
+      thumb = it->second;
+    } else {
+      if (SUCCEEDED(DwmRegisterThumbnail(self_hwnd_, s.hwnd, &thumb)) &&
+          thumb) {
+        dwm_thumbnails_[s.hwnd] = thumb;
+      } else {
+        continue;
+      }
+    }
+
+    SIZE src_size{};
+    if (FAILED(DwmQueryThumbnailSourceSize(thumb, &src_size)) ||
+        src_size.cx <= 0 || src_size.cy <= 0) {
+      RECT wr{};
+      if (GetWindowRect(s.hwnd, &wr) && (wr.right - wr.left) > 0 &&
+          (wr.bottom - wr.top) > 0) {
+        src_size.cx = wr.right - wr.left;
+        src_size.cy = wr.bottom - wr.top;
+      }
+    }
+
+    const int slot_l =
+        std::clamp(static_cast<int>(std::round(s.left * dpr)), 0, client_w);
+    const int slot_t =
+        std::clamp(static_cast<int>(std::round(s.top * dpr)), 0, client_h);
+    const int slot_r = std::clamp(
+        static_cast<int>(std::round((s.left + s.width) * dpr)), slot_l,
+        client_w);
+    const int slot_b = std::clamp(
+        static_cast<int>(std::round((s.top + s.height) * dpr)), slot_t,
+        client_h);
+    const int slot_w = slot_r - slot_l;
+    const int slot_h = slot_b - slot_t;
+
+    DWM_THUMBNAIL_PROPERTIES props{};
+    props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE |
+                    DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+    props.fSourceClientAreaOnly = FALSE;
+    props.opacity = alpha;
+
+    if (alpha == 0 || slot_w <= 2 || slot_h <= 2 || src_size.cx <= 0 ||
+        src_size.cy <= 0) {
+      props.fVisible = FALSE;
+      props.rcDestination = RECT{slot_l, slot_t, slot_l, slot_t};
+    } else {
+      const double scale_x = static_cast<double>(slot_w) / src_size.cx;
+      const double scale_y = static_cast<double>(slot_h) / src_size.cy;
+      // Preserve aspect ratio and avoid over-enlarging tiny dialog windows.
+      const double fit_scale = std::min(1.0, std::min(scale_x, scale_y));
+      const int dst_w =
+          std::max(1, static_cast<int>(std::round(src_size.cx * fit_scale)));
+      const int dst_h =
+          std::max(1, static_cast<int>(std::round(src_size.cy * fit_scale)));
+      const int dst_l = slot_l + (slot_w - dst_w) / 2;
+      const int dst_t = slot_t + (slot_h - dst_h) / 2;
+      props.fVisible = TRUE;
+      props.rcDestination = RECT{dst_l, dst_t, dst_l + dst_w, dst_t + dst_h};
+    }
+
+    DwmUpdateThumbnailProperties(thumb, &props);
+  }
+}
+
+void TaskbarShell::HideWindowThumbnails() {
+  for (auto& kv : dwm_thumbnails_) {
+    if (!kv.second) continue;
+    DWM_THUMBNAIL_PROPERTIES props{};
+    props.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
+    props.fVisible = FALSE;
+    props.opacity = 0;
+    DwmUpdateThumbnailProperties(kv.second, &props);
+  }
+}
+
+void TaskbarShell::ClearWindowThumbnails() {
+  for (auto& kv : dwm_thumbnails_) {
+    if (kv.second) {
+      DwmUnregisterThumbnail(kv.second);
+    }
+  }
+  dwm_thumbnails_.clear();
+}
+
+void TaskbarShell::OpenWindowLocation(int64_t hwnd_val,
+                                      const std::string& exe_path_utf8) {
+  std::wstring exe_path;
+  if (hwnd_val != 0) {
+    HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+    if (target && IsWindow(target)) {
+      exe_path = GetWindowExecutablePath(target);
+    }
+  }
+  if (exe_path.empty() && !exe_path_utf8.empty()) {
+    exe_path = Utf8ToWide(exe_path_utf8);
+  }
+  if (exe_path.empty()) {
+    return;
+  }
+  const std::wstring params = L"/select,\"" + exe_path + L"\"";
+  ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr,
+                SW_SHOWNORMAL);
+}
+
+int TaskbarShell::EnsurePinnedAppIconSlot(PinnedAppEntry* entry) {
+  if (!entry || icon_atlas_texture_id_ < 0 || icon_atlas_pixels_.empty()) {
+    return -1;
+  }
+  if (entry->icon_slot >= 0 && entry->icon_slot < kIconAtlasMaxSlots &&
+      icon_atlas_slot_hwnd_[static_cast<size_t>(entry->icon_slot)] ==
+          entry->slot_key) {
+    return entry->icon_slot;
+  }
+  if (entry->exe_path.empty()) {
+    return -1;
+  }
+
+  SHFILEINFOW sfi{};
+  if (!SHGetFileInfoW(entry->exe_path.c_str(), 0, &sfi, sizeof(sfi),
+                      SHGFI_ICON | SHGFI_LARGEICON) ||
+      !sfi.hIcon) {
+    return -1;
+  }
+
+  std::vector<uint8_t> cell_rgba;
+  const bool rasterized =
+      RasterizeHiconToPrgba(sfi.hIcon, kIconInnerSize, &cell_rgba);
+  DestroyIcon(sfi.hIcon);
+  if (!rasterized ||
+      cell_rgba.size() !=
+          static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u) {
+    return -1;
+  }
+
+  if (entry->slot_key >= 0) {
+    entry->slot_key = -(++next_pinned_slot_key_);
+  }
+  int slot = AllocateIconAtlasSlot(entry->slot_key);
+  if (slot < 0) {
+    return -1;
+  }
+
+  ClearIconAtlasSlot(slot);
+  const int col = slot % kIconAtlasCols;
+  const int row = slot / kIconAtlasCols;
+  const int dst_x = col * kIconCellSize + kIconInnerPad;
+  const int dst_y = row * kIconCellSize + kIconInnerPad;
+  const size_t row_bytes = static_cast<size_t>(kIconInnerSize) * 4u;
+  for (int y = 0; y < kIconInnerSize; ++y) {
+    const uint8_t* src_row =
+        cell_rgba.data() + static_cast<size_t>(y) * row_bytes;
+    uint8_t* dst_row = icon_atlas_pixels_.data() +
+                       (static_cast<size_t>(dst_y + y) * kIconAtlasWidth +
+                        static_cast<size_t>(dst_x)) *
+                           4u;
+    std::copy_n(src_row, row_bytes, dst_row);
+  }
+  icon_atlas_dirty_ = true;
+  entry->icon_slot = slot;
+  return slot;
+}
+
+bool TaskbarShell::IsExePinned(const std::wstring& exe_lower) const {
+  if (exe_lower.empty()) {
+    return false;
+  }
+  for (const auto& pin : pinned_apps_) {
+    if (pin.exe_lower == exe_lower) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void TaskbarShell::LoadPinnedApps() {
+  pinned_apps_.clear();
+  const std::wstring path = GetPinnedAppsFilePath();
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
+      size.QuadPart > 512 * 1024) {
+    CloseHandle(file);
+    return;
+  }
+  std::string content(static_cast<size_t>(size.QuadPart), '\0');
+  DWORD read_bytes = 0;
+  BOOL ok = ReadFile(file, content.data(), static_cast<DWORD>(content.size()),
+                     &read_bytes, nullptr);
+  CloseHandle(file);
+  if (!ok) {
+    return;
+  }
+  content.resize(read_bytes);
+
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t obj_start = content.find('{', pos);
+    if (obj_start == std::string::npos) {
+      break;
+    }
+    size_t obj_end = content.find('}', obj_start);
+    if (obj_end == std::string::npos) {
+      break;
+    }
+
+    std::string exe_utf8;
+    std::string name_utf8;
+    size_t cursor = obj_start + 1;
+    while (cursor < obj_end) {
+      size_t q = content.find('"', cursor);
+      if (q == std::string::npos || q >= obj_end) {
+        break;
+      }
+      std::string key;
+      if (!ReadJsonStringAt(content, &q, &key)) {
+        break;
+      }
+      size_t colon = content.find(':', q);
+      if (colon == std::string::npos || colon >= obj_end) {
+        break;
+      }
+      size_t val_q = content.find('"', colon + 1);
+      if (val_q == std::string::npos || val_q >= obj_end) {
+        break;
+      }
+      std::string val;
+      if (!ReadJsonStringAt(content, &val_q, &val)) {
+        break;
+      }
+      if (key == "exe") {
+        exe_utf8 = std::move(val);
+      } else if (key == "name") {
+        name_utf8 = std::move(val);
+      }
+      cursor = val_q;
+    }
+
+    if (!exe_utf8.empty()) {
+      std::wstring exe_w = Utf8ToWide(exe_utf8);
+      std::wstring exe_low = ToLowerStr(exe_w);
+      if (!exe_low.empty() && !IsExePinned(exe_low) &&
+          GetFileAttributesW(exe_w.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        PinnedAppEntry entry{};
+        entry.exe_path = exe_w;
+        entry.exe_lower = exe_low;
+        entry.display_name =
+            name_utf8.empty()
+                ? ResolveFriendlyAppName(exe_w, L"")
+                : Utf8ToWide(name_utf8);
+        entry.slot_key = -(++next_pinned_slot_key_);
+        entry.icon_slot = -1;
+        pinned_apps_.push_back(std::move(entry));
+      }
+    }
+    pos = obj_end + 1;
+  }
+}
+
+void TaskbarShell::SavePinnedApps() const {
+  std::string out = "[\n";
+  for (size_t i = 0; i < pinned_apps_.size(); ++i) {
+    const auto& pin = pinned_apps_[i];
+    out += "  {\"exe\":\"";
+    out += EscapeJsonString(WideToUtf8(pin.exe_path));
+    out += "\",\"name\":\"";
+    out += EscapeJsonString(WideToUtf8(pin.display_name));
+    out += "\"}";
+    if (i + 1 < pinned_apps_.size()) {
+      out += ",";
+    }
+    out += "\n";
+  }
+  out += "]\n";
+
+  const std::wstring path = GetPinnedAppsFilePath();
+  const std::wstring tmp_path = path + L".tmp";
+  HANDLE file = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  DWORD written = 0;
+  BOOL ok = WriteFile(file, out.data(), static_cast<DWORD>(out.size()),
+                      &written, nullptr);
+  CloseHandle(file);
+  if (!ok || written != out.size()) {
+    DeleteFileW(tmp_path.c_str());
+    return;
+  }
+  MoveFileExW(tmp_path.c_str(), path.c_str(),
+              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+bool TaskbarShell::PinApp(int64_t hwnd_val,
+                          const std::string& exe_path_utf8,
+                          const std::string& fallback_title_utf8) {
+  std::wstring exe_path;
+  std::wstring fallback_title = Utf8ToWide(fallback_title_utf8);
+  if (hwnd_val != 0) {
+    HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+    if (target && IsWindow(target)) {
+      exe_path = GetWindowExecutablePath(target);
+      if (fallback_title.empty()) {
+        fallback_title = GetWindowTitleStr(target);
+      }
+    }
+  }
+  if (exe_path.empty() && !exe_path_utf8.empty()) {
+    exe_path = Utf8ToWide(exe_path_utf8);
+  }
+  if (exe_path.empty()) {
+    return false;
+  }
+  const std::wstring exe_low = ToLowerStr(exe_path);
+  if (IsExePinned(exe_low)) {
+    return true;
+  }
+
+  PinnedAppEntry entry{};
+  entry.exe_path = exe_path;
+  entry.exe_lower = exe_low;
+  entry.display_name = ResolveFriendlyAppName(exe_path, fallback_title);
+  entry.slot_key = -(++next_pinned_slot_key_);
+  entry.icon_slot = -1;
+  pinned_apps_.push_back(std::move(entry));
+  EnsurePinnedAppIconSlot(&pinned_apps_.back());
+  if (icon_atlas_dirty_) {
+    PublishIconAtlas();
+    icon_atlas_dirty_ = false;
+  }
+  SavePinnedApps();
+  return true;
+}
+
+bool TaskbarShell::UnpinApp(int64_t hwnd_val,
+                            const std::string& exe_path_utf8) {
+  std::wstring exe_path;
+  if (!exe_path_utf8.empty()) {
+    exe_path = Utf8ToWide(exe_path_utf8);
+  }
+  if (exe_path.empty() && hwnd_val != 0) {
+    HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+    if (target && IsWindow(target)) {
+      exe_path = GetWindowExecutablePath(target);
+    }
+  }
+  if (exe_path.empty()) {
+    return false;
+  }
+  const std::wstring exe_low = ToLowerStr(exe_path);
+  bool removed = false;
+  for (auto it = pinned_apps_.begin(); it != pinned_apps_.end();) {
+    if (it->exe_lower == exe_low) {
+      const int slot = it->icon_slot;
+      if (slot >= 0 && slot < kIconAtlasMaxSlots &&
+          icon_atlas_slot_hwnd_[static_cast<size_t>(slot)] == it->slot_key) {
+        icon_atlas_slot_hwnd_[static_cast<size_t>(slot)] = 0;
+        ClearIconAtlasSlot(slot);
+      }
+      it = pinned_apps_.erase(it);
+      removed = true;
+    } else {
+      ++it;
+    }
+  }
+  if (removed) {
+    if (icon_atlas_dirty_) {
+      PublishIconAtlas();
+      icon_atlas_dirty_ = false;
+    }
+    SavePinnedApps();
+  }
+  return removed;
+}
+
+void TaskbarShell::LaunchAppPath(const std::string& exe_path_utf8) {
+  if (exe_path_utf8.empty()) {
+    return;
+  }
+  const std::wstring launch_path = Utf8ToWide(exe_path_utf8);
+  if (launch_path.empty()) {
+    return;
+  }
+
+  const std::wstring resolved_exe = ResolveShortcutTargetExe(launch_path);
+  const std::wstring exe_lower =
+      ToLowerStr(resolved_exe.empty() ? launch_path : resolved_exe);
+
+  auto try_wake_window = [this, &exe_lower](HWND candidate) -> bool {
+    if (!candidate || !IsWindow(candidate)) {
+      return false;
+    }
+    ForceBringWindowToForeground(candidate, self_hwnd_);
+    if (IsWindowVisible(candidate)) {
+      last_foreground_hwnd_ = candidate;
+      if (!exe_lower.empty()) {
+        last_known_app_hwnds_[exe_lower] = candidate;
+      }
+      if (channel_) {
+        channel_->InvokeMethod("onWindowsChanged", nullptr);
+      }
+      return true;
+    }
+    return false;
+  };
+
+  // Tier 0: Exact cached HWND remembered before the app hid to the system tray.
+  if (!exe_lower.empty()) {
+    auto it = last_known_app_hwnds_.find(exe_lower);
+    if (it != last_known_app_hwnds_.end()) {
+      HWND cached = it->second;
+      if (cached && IsWindow(cached) &&
+          ToLowerStr(GetWindowExecutablePath(cached)) == exe_lower) {
+        if (try_wake_window(cached)) {
+          return;
+        }
+      } else {
+        last_known_app_hwnds_.erase(it);
+      }
+    }
+
+    // Tier 1: Cold-start scan for a tray-hidden (or already-open) main window
+    // belonging to the same executable (handles apps hidden before taskbar start).
+    HWND found = FindTrayHiddenOrExistingMainWindow(exe_lower, self_hwnd_);
+    if (found && try_wake_window(found)) {
+      return;
+    }
+  }
+
+  // Tier 2: Not running (or tray-only app that destroyed its BrowserWindow on
+  // close). Grant foreground permission and pass proper WorkingDirectory so
+  // single-instance IPC handoff can cleanly show and focus its window.
+  AllowSetForegroundWindow(ASFW_ANY);
+  const std::wstring working_dir = ExtractParentDir(launch_path);
+  ShellExecuteW(nullptr, L"open", launch_path.c_str(), nullptr,
+                working_dir.empty() ? nullptr : working_dir.c_str(),
+                SW_SHOWNORMAL);
+}
+
+int TaskbarShell::EnsureStartAppIconSlot(const std::wstring& path_key,
+                                         const std::wstring& icon_source_path) {
+  if (icon_atlas_texture_id_ < 0 || icon_atlas_pixels_.empty() ||
+      path_key.empty() || icon_source_path.empty()) {
+    return -1;
+  }
+  auto it = start_app_icon_slots_.find(path_key);
+  if (it != start_app_icon_slots_.end()) {
+    return it->second;
+  }
+
+  SHFILEINFOW sfi{};
+  if (!SHGetFileInfoW(icon_source_path.c_str(), 0, &sfi, sizeof(sfi),
+                      SHGFI_ICON | SHGFI_LARGEICON) ||
+      !sfi.hIcon) {
+    start_app_icon_slots_[path_key] = -1;
+    return -1;
+  }
+
+  std::vector<uint8_t> cell_rgba;
+  const bool rasterized =
+      RasterizeHiconToPrgba(sfi.hIcon, kIconInnerSize, &cell_rgba);
+  DestroyIcon(sfi.hIcon);
+  if (!rasterized ||
+      cell_rgba.size() !=
+          static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u) {
+    start_app_icon_slots_[path_key] = -1;
+    return -1;
+  }
+
+  const int64_t slot_key = -(++next_start_slot_key_);
+  int slot = AllocateIconAtlasSlot(slot_key);
+  if (slot < 0) {
+    return -1;
+  }
+
+  ClearIconAtlasSlot(slot);
+  const int col = slot % kIconAtlasCols;
+  const int row = slot / kIconAtlasCols;
+  const int dst_x = col * kIconCellSize + kIconInnerPad;
+  const int dst_y = row * kIconCellSize + kIconInnerPad;
+  const size_t row_bytes = static_cast<size_t>(kIconInnerSize) * 4u;
+  for (int y = 0; y < kIconInnerSize; ++y) {
+    const uint8_t* src_row =
+        cell_rgba.data() + static_cast<size_t>(y) * row_bytes;
+    uint8_t* dst_row = icon_atlas_pixels_.data() +
+                       (static_cast<size_t>(dst_y + y) * kIconAtlasWidth +
+                        static_cast<size_t>(dst_x)) *
+                           4u;
+    std::copy_n(src_row, row_bytes, dst_row);
+  }
+  icon_atlas_dirty_ = true;
+  start_app_icon_slots_[path_key] = slot;
+  return slot;
+}
+
+void TaskbarShell::StartPanelWorker() {
+  StopPanelWorker();
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    panel_worker_stop_ = false;
+    pending_cc_refresh_ = false;
+    pending_start_scan_ = false;
+    pending_disconnect_wifi_ = false;
+    pending_audio_device_id_.clear();
+  }
+  panel_thread_ = std::thread(&TaskbarShell::PanelWorkerLoop, this);
+}
+
+void TaskbarShell::StopPanelWorker() {
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    panel_worker_stop_ = true;
+  }
+  panel_cv_.notify_all();
+  if (panel_thread_.joinable()) {
+    panel_thread_.join();
+  }
+}
+
+void TaskbarShell::QueueControlCenterRefresh() {
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    pending_cc_refresh_ = true;
+  }
+  panel_cv_.notify_one();
+}
+
+void TaskbarShell::QueueStartMenuScan() {
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    pending_start_scan_ = true;
+  }
+  panel_cv_.notify_one();
+}
+
+void TaskbarShell::QueueSetAudioDevice(const std::string& id) {
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    pending_audio_device_id_ = id;
+    pending_cc_refresh_ = true;
+  }
+  panel_cv_.notify_one();
+}
+
+void TaskbarShell::QueueDisconnectWifi() {
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    pending_disconnect_wifi_ = true;
+    pending_cc_refresh_ = true;
+  }
+  panel_cv_.notify_one();
+}
+
+void TaskbarShell::QueueSetWifiEnabled(bool enabled) {
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    has_pending_wifi_toggle_ = true;
+    pending_wifi_enabled_ = enabled;
+    pending_cc_refresh_ = true;
+  }
+  panel_cv_.notify_one();
+}
+
+void TaskbarShell::QueueSetBluetoothEnabled(bool enabled) {
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    has_pending_bt_toggle_ = true;
+    pending_bt_enabled_ = enabled;
+    pending_cc_refresh_ = true;
+  }
+  panel_cv_.notify_one();
+}
+
+void TaskbarShell::QueueSetClashMode(const std::string& mode) {
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    pending_clash_mode_ = mode;
+    pending_cc_refresh_ = true;
+  }
+  panel_cv_.notify_one();
+}
+
+void TaskbarShell::SetUseLiquidTray(bool enabled) {
+  use_liquid_tray_ = enabled;
+  if (!self_hwnd_) {
+    return;
+  }
+  if (enabled) {
+    if (!tray_proxy_.IsRunning()) {
+      tray_proxy_.Start(self_hwnd_, kWmTrayIconsUpdated);
+    }
+  } else {
+    if (tray_proxy_.IsRunning()) {
+      tray_proxy_.Stop();
+      tray_icon_slots_.clear();
+    }
+  }
+}
+
+int TaskbarShell::EnsureTrayIconSlot(const TrayIconEntry& item) {
+  if (icon_atlas_texture_id_ < 0 || icon_atlas_pixels_.empty()) {
+    return -1;
+  }
+  auto existing = tray_icon_slots_.find(item.id);
+  if (existing != tray_icon_slots_.end() &&
+      existing->second.second == item.icon_generation &&
+      existing->second.first >= 0) {
+    return existing->second.first;
+  }
+
+  HICON icon_to_use = item.hicon;
+  HICON temp_fallback = nullptr;
+  if (!icon_to_use && item.owner_hwnd && IsWindow(item.owner_hwnd)) {
+    auto query_win_icon = [](HWND hwnd, WPARAM kind) -> HICON {
+      DWORD_PTR res = 0;
+      if (SendMessageTimeoutW(hwnd, WM_GETICON, kind, 0,
+                              SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &res) &&
+          res != 0) {
+        return reinterpret_cast<HICON>(res);
+      }
+      return nullptr;
+    };
+    icon_to_use = query_win_icon(item.owner_hwnd, ICON_SMALL2);
+    if (!icon_to_use) {
+      icon_to_use = query_win_icon(item.owner_hwnd, ICON_SMALL);
+    }
+    if (!icon_to_use) {
+      icon_to_use = query_win_icon(item.owner_hwnd, ICON_BIG);
+    }
+    if (!icon_to_use) {
+      icon_to_use = reinterpret_cast<HICON>(
+          GetClassLongPtrW(item.owner_hwnd, GCLP_HICONSM));
+    }
+    if (!icon_to_use) {
+      icon_to_use = reinterpret_cast<HICON>(
+          GetClassLongPtrW(item.owner_hwnd, GCLP_HICON));
+    }
+  }
+  if (!icon_to_use && !item.exe_path.empty()) {
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(item.exe_path.c_str(), 0, &sfi, sizeof(sfi),
+                       SHGFI_ICON | SHGFI_LARGEICON) &&
+        sfi.hIcon) {
+      temp_fallback = sfi.hIcon;
+      icon_to_use = temp_fallback;
+    }
+  }
+  if (!icon_to_use) {
+    return -1;
+  }
+
+  std::vector<uint8_t> cell_rgba;
+  const bool rasterized =
+      RasterizeHiconToPrgba(icon_to_use, kIconInnerSize, &cell_rgba);
+  if (temp_fallback) {
+    DestroyIcon(temp_fallback);
+  }
+  if (!rasterized ||
+      cell_rgba.size() !=
+          static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u) {
+    return -1;
+  }
+
+  const bool reused_slot =
+      (existing != tray_icon_slots_.end() && existing->second.first >= 0);
+  int slot = -1;
+  if (reused_slot) {
+    slot = existing->second.first;
+  } else {
+    const int64_t slot_key = -(++next_tray_slot_key_);
+    slot = AllocateIconAtlasSlot(slot_key);
+  }
+  if (slot < 0) {
+    return -1;
+  }
+
+  WriteIconAtlasCellIfChanged(slot, cell_rgba, !reused_slot);
+  tray_icon_slots_[item.id] = {slot, item.icon_generation};
+  return slot;
+}
+
+flutter::EncodableList TaskbarShell::QueryTrayIconsList() {
+  flutter::EncodableList list;
+  const auto items = tray_proxy_.GetSnapshot();
+  std::unordered_set<int64_t> alive_ids;
+  alive_ids.reserve(items.size());
+
+  for (const auto& item : items) {
+    alive_ids.insert(item.id);
+    const int slot = EnsureTrayIconSlot(item);
+    flutter::EncodableMap m;
+    m[flutter::EncodableValue("id")] = flutter::EncodableValue(item.id);
+    m[flutter::EncodableValue("hwnd")] = flutter::EncodableValue(
+        static_cast<int64_t>(reinterpret_cast<intptr_t>(item.owner_hwnd)));
+    m[flutter::EncodableValue("uid")] =
+        flutter::EncodableValue(static_cast<int64_t>(item.uid));
+    m[flutter::EncodableValue("tooltip")] =
+        flutter::EncodableValue(WideToUtf8(item.tooltip));
+    m[flutter::EncodableValue("exePath")] =
+        flutter::EncodableValue(WideToUtf8(item.exe_path));
+    m[flutter::EncodableValue("iconSlot")] = flutter::EncodableValue(slot);
+    list.push_back(flutter::EncodableValue(std::move(m)));
+  }
+
+  for (auto it = tray_icon_slots_.begin(); it != tray_icon_slots_.end();) {
+    if (alive_ids.find(it->first) == alive_ids.end()) {
+      const int slot = it->second.first;
+      if (slot >= 0 && slot < kIconAtlasMaxSlots) {
+        icon_atlas_slot_hwnd_[static_cast<size_t>(slot)] = 0;
+        ClearIconAtlasSlot(slot);
+      }
+      it = tray_icon_slots_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  if (icon_atlas_dirty_) {
+    PublishIconAtlas();
+    icon_atlas_dirty_ = false;
+  }
+  return list;
+}
+
+void TaskbarShell::OnTrayIconsUpdatedMessage() {
+  if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+    channel_->InvokeMethod(
+        "onTrayIconsUpdated",
+        std::make_unique<flutter::EncodableValue>(QueryTrayIconsList()));
+  }
+}
+
+void TaskbarShell::PanelWorkerLoop() {
+  const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool com_init = SUCCEEDED(com_hr);
+
+  while (true) {
+    bool do_cc = false;
+    bool do_start = false;
+    bool do_disconnect_wifi = false;
+    bool do_wifi_toggle = false;
+    bool wifi_target = true;
+    bool do_bt_toggle = false;
+    bool bt_target = false;
+    std::string clash_mode_target;
+    std::string clash_url;
+    std::string clash_secret;
+    std::string audio_id;
+    {
+      std::unique_lock<std::mutex> lock(panel_mutex_);
+      panel_cv_.wait(lock, [this]() {
+        return panel_worker_stop_ ||
+               shutting_down_.load(std::memory_order_acquire) ||
+               pending_cc_refresh_ || pending_start_scan_ ||
+               pending_disconnect_wifi_ || has_pending_wifi_toggle_ ||
+               has_pending_bt_toggle_ || !pending_clash_mode_.empty() ||
+               !pending_audio_device_id_.empty();
+      });
+      if (panel_worker_stop_ ||
+          shutting_down_.load(std::memory_order_acquire)) {
+        break;
+      }
+      do_cc = pending_cc_refresh_;
+      pending_cc_refresh_ = false;
+      do_start = pending_start_scan_;
+      pending_start_scan_ = false;
+      do_disconnect_wifi = pending_disconnect_wifi_;
+      pending_disconnect_wifi_ = false;
+      do_wifi_toggle = has_pending_wifi_toggle_;
+      wifi_target = pending_wifi_enabled_;
+      has_pending_wifi_toggle_ = false;
+      do_bt_toggle = has_pending_bt_toggle_;
+      bt_target = pending_bt_enabled_;
+      has_pending_bt_toggle_ = false;
+      clash_mode_target = std::move(pending_clash_mode_);
+      pending_clash_mode_.clear();
+      clash_url = clash_api_url_;
+      clash_secret = clash_secret_;
+      audio_id = std::move(pending_audio_device_id_);
+      pending_audio_device_id_.clear();
+    }
+
+    if (!audio_id.empty()) {
+      shell_panels::SetDefaultAudioOutputDevice(Utf8ToWide(audio_id));
+      do_cc = true;
+    }
+
+    if (do_disconnect_wifi) {
+      shell_panels::DisconnectActiveWifi();
+      do_cc = true;
+    }
+
+    if (do_wifi_toggle) {
+      shell_panels::SetWifiRadioEnabled(wifi_target);
+      Sleep(250);
+      do_cc = true;
+    }
+
+    if (do_bt_toggle) {
+      shell_panels::SetBluetoothRadioEnabled(bt_target);
+      Sleep(250);
+      do_cc = true;
+    }
+
+    if (!clash_mode_target.empty()) {
+      shell_panels::SetClashProxyMode(clash_url, clash_secret,
+                                      clash_mode_target);
+      do_cc = true;
+    }
+
+    if (do_cc && !shutting_down_.load(std::memory_order_acquire)) {
+      auto snap =
+          shell_panels::QueryControlCenterSnapshot(clash_url, clash_secret);
+      {
+        std::lock_guard<std::mutex> lock(panel_mutex_);
+        cached_cc_snapshot_ = std::move(snap);
+      }
+      if (self_hwnd_ && !shutting_down_.load(std::memory_order_acquire)) {
+        PostMessageW(self_hwnd_, kWmControlCenterUpdated, 0, 0);
+      }
+    }
+
+    if (do_start && !shutting_down_.load(std::memory_order_acquire)) {
+      std::string user_utf8 = WideToUtf8(shell_panels::QueryCurrentUserName());
+      auto apps =
+          shell_panels::EnumerateStartMenuAppsWithIcons(kIconInnerSize);
+      {
+        std::lock_guard<std::mutex> lock(panel_mutex_);
+        staged_user_name_ = std::move(user_utf8);
+        staged_start_apps_ = std::move(apps);
+      }
+      if (self_hwnd_ && !shutting_down_.load(std::memory_order_acquire)) {
+        PostMessageW(self_hwnd_, kWmStartAppsUpdated, 0, 0);
+      }
+    }
+  }
+
+  if (com_init) {
+    CoUninitialize();
+  }
+}
+
+void TaskbarShell::OnControlCenterUpdatedMessage() {
+  if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+    channel_->InvokeMethod(
+        "onControlCenterUpdated",
+        std::make_unique<flutter::EncodableValue>(QueryControlCenterState()));
+  }
+}
+
+void TaskbarShell::OnStartAppsUpdatedMessage() {
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<shell_panels::StartMenuAppEntry> apps;
+  std::string user_name;
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    apps = std::move(staged_start_apps_);
+    user_name = staged_user_name_;
+  }
+  if (!user_name.empty()) {
+    cached_user_name_ = std::move(user_name);
+  }
+  if (!apps.empty()) {
+    cached_start_apps_cache_.clear();
+    cached_start_apps_cache_.reserve(apps.size());
+    const size_t expected_bytes =
+        static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u;
+    for (const auto& app : apps) {
+      const std::wstring key = ToLowerStr(app.shortcut_path);
+      int slot = -1;
+      auto existing = start_app_icon_slots_.find(key);
+      if (existing != start_app_icon_slots_.end()) {
+        slot = existing->second;
+      } else if (app.icon_prgba.size() == expected_bytes &&
+                 !icon_atlas_pixels_.empty()) {
+        const int64_t slot_key = -(++next_start_slot_key_);
+        slot = AllocateIconAtlasSlot(slot_key);
+        if (slot >= 0) {
+          ClearIconAtlasSlot(slot);
+          const int col = slot % kIconAtlasCols;
+          const int row = slot / kIconAtlasCols;
+          const int dst_x = col * kIconCellSize + kIconInnerPad;
+          const int dst_y = row * kIconCellSize + kIconInnerPad;
+          const size_t row_bytes = static_cast<size_t>(kIconInnerSize) * 4u;
+          for (int y = 0; y < kIconInnerSize; ++y) {
+            const uint8_t* src_row =
+                app.icon_prgba.data() + static_cast<size_t>(y) * row_bytes;
+            uint8_t* dst_row =
+                icon_atlas_pixels_.data() +
+                (static_cast<size_t>(dst_y + y) * kIconAtlasWidth +
+                 static_cast<size_t>(dst_x)) *
+                    4u;
+            std::copy_n(src_row, row_bytes, dst_row);
+          }
+          icon_atlas_dirty_ = true;
+          start_app_icon_slots_[key] = slot;
+        }
+      }
+
+      flutter::EncodableMap item;
+      item[flutter::EncodableValue("name")] =
+          flutter::EncodableValue(WideToUtf8(app.name));
+      item[flutter::EncodableValue("shortcutPath")] =
+          flutter::EncodableValue(WideToUtf8(app.shortcut_path));
+      item[flutter::EncodableValue("targetPath")] =
+          flutter::EncodableValue(WideToUtf8(app.target_path));
+      item[flutter::EncodableValue("iconSlot")] = flutter::EncodableValue(slot);
+      item[flutter::EncodableValue("installedTime")] =
+          flutter::EncodableValue(app.installed_time_sec);
+      cached_start_apps_cache_.push_back(std::move(item));
+    }
+    if (icon_atlas_dirty_) {
+      PublishIconAtlas();
+      icon_atlas_dirty_ = false;
+    }
+    last_start_scan_ms_ = GetTickCount64();
+  }
+
+  if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+    flutter::EncodableList app_list;
+    app_list.reserve(cached_start_apps_cache_.size());
+    for (const auto& entry : cached_start_apps_cache_) {
+      app_list.push_back(flutter::EncodableValue(entry));
+    }
+    flutter::EncodableMap res;
+    res[flutter::EncodableValue("userName")] =
+        flutter::EncodableValue(cached_user_name_.empty() ? "Windows"
+                                                          : cached_user_name_);
+    res[flutter::EncodableValue("apps")] =
+        flutter::EncodableValue(std::move(app_list));
+    channel_->InvokeMethod(
+        "onStartMenuUpdated",
+        std::make_unique<flutter::EncodableValue>(std::move(res)));
+  }
+}
+
+flutter::EncodableMap TaskbarShell::QueryControlCenterState() {
+  shell_panels::ControlCenterSnapshot snap{};
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    snap = cached_cc_snapshot_;
+  }
+  flutter::EncodableMap res;
+  flutter::EncodableList devices;
+  for (const auto& d : snap.audio_devices) {
+    flutter::EncodableMap m;
+    m[flutter::EncodableValue("id")] =
+        flutter::EncodableValue(WideToUtf8(d.id));
+    m[flutter::EncodableValue("name")] =
+        flutter::EncodableValue(WideToUtf8(d.name));
+    m[flutter::EncodableValue("isDefault")] =
+        flutter::EncodableValue(d.is_default);
+    devices.push_back(flutter::EncodableValue(std::move(m)));
+  }
+  res[flutter::EncodableValue("audioDevices")] =
+      flutter::EncodableValue(std::move(devices));
+  res[flutter::EncodableValue("ethernetConnected")] =
+      flutter::EncodableValue(snap.ethernet_connected);
+  res[flutter::EncodableValue("wifiAvailable")] =
+      flutter::EncodableValue(snap.wifi_available);
+  res[flutter::EncodableValue("wifiRadioOn")] =
+      flutter::EncodableValue(snap.wifi_radio_on);
+  res[flutter::EncodableValue("wifiConnected")] =
+      flutter::EncodableValue(snap.wifi_connected);
+  res[flutter::EncodableValue("wifiSsid")] =
+      flutter::EncodableValue(WideToUtf8(snap.wifi_ssid));
+  res[flutter::EncodableValue("wifiSignal")] =
+      flutter::EncodableValue(snap.wifi_signal);
+  res[flutter::EncodableValue("bluetoothAvailable")] =
+      flutter::EncodableValue(snap.bluetooth_available);
+  res[flutter::EncodableValue("bluetoothOn")] =
+      flutter::EncodableValue(snap.bluetooth_on);
+  res[flutter::EncodableValue("clashConnected")] =
+      flutter::EncodableValue(snap.clash_connected);
+  res[flutter::EncodableValue("clashMode")] =
+      flutter::EncodableValue(snap.clash_mode);
+  res[flutter::EncodableValue("hasBattery")] =
+      flutter::EncodableValue(snap.has_battery);
+  res[flutter::EncodableValue("batteryPercent")] =
+      flutter::EncodableValue(snap.battery_percent);
+  res[flutter::EncodableValue("acOnline")] =
+      flutter::EncodableValue(snap.ac_online);
+  return res;
+}
+
+flutter::EncodableMap TaskbarShell::QueryStartMenuApps() {
+  const ULONGLONG now = GetTickCount64();
+  if (cached_start_apps_cache_.empty() || (now - last_start_scan_ms_) > 60000) {
+    QueueStartMenuScan();
+  }
+
+  flutter::EncodableList app_list;
+  app_list.reserve(cached_start_apps_cache_.size());
+  for (const auto& entry : cached_start_apps_cache_) {
+    app_list.push_back(flutter::EncodableValue(entry));
+  }
+
+  flutter::EncodableMap res;
+  res[flutter::EncodableValue("userName")] =
+      flutter::EncodableValue(cached_user_name_.empty() ? "Windows"
+                                                        : cached_user_name_);
+  res[flutter::EncodableValue("apps")] =
+      flutter::EncodableValue(std::move(app_list));
+  return res;
+}
+
+void TaskbarShell::OpenSystemUri(const std::string& uri) {
+  if (uri.rfind("ms-settings:", 0) != 0) {
+    return;
+  }
+  const std::wstring wide_uri = Utf8ToWide(uri);
+  if (wide_uri.empty()) {
+    return;
+  }
+  ShellExecuteW(nullptr, L"open", wide_uri.c_str(), nullptr, nullptr,
+                SW_SHOWNORMAL);
+}
+
+void TaskbarShell::LaunchNewInstanceForWindow(int64_t hwnd_val) {
+  HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+  if (!target || !IsWindow(target)) {
+    return;
+  }
+  std::wstring exe_path = GetWindowExecutablePath(target);
+  if (exe_path.empty()) {
+    return;
+  }
+  ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, nullptr,
+                SW_SHOWNORMAL);
+}
+
+void TaskbarShell::ShowWindowContextMenu(int64_t hwnd_val,
+                                         double anchor_x_logical) {
+  HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
+  if (!self_hwnd_ || !target || !IsWindow(target)) {
+    return;
+  }
+
+  int screen_x = 0;
+  int bar_top_y = 0;
+  double dpr = 1.0;
+  if (!ClientLogicalToScreen(anchor_x_logical, &screen_x, &bar_top_y, &dpr)) {
+    return;
+  }
+
+  enum CmdId : UINT {
+    kCmdRestoreOrMinimize = 1001,
+    kCmdMaximizeOrRestore = 1002,
+    kCmdNewInstance = 1003,
+    kCmdOpenLocation = 1004,
+    kCmdClose = 1005,
+  };
+
+  const bool is_iconic = (IsIconic(target) != FALSE);
+  const bool is_zoomed = (IsZoomed(target) != FALSE);
+  const std::wstring exe_path = GetWindowExecutablePath(target);
+
+  HMENU menu = CreatePopupMenu();
+  if (!menu) {
+    return;
+  }
+
+  AppendMenuW(menu, MF_STRING, kCmdRestoreOrMinimize,
+              is_iconic ? L"还原窗口" : L"最小化");
+  AppendMenuW(menu, MF_STRING, kCmdMaximizeOrRestore,
+              is_zoomed ? L"向下还原" : L"最大化");
+  if (!exe_path.empty()) {
+    AppendMenuW(menu, MF_STRING, kCmdNewInstance, L"打开新窗口");
+    AppendMenuW(menu, MF_STRING, kCmdOpenLocation, L"打开文件所在位置");
+  }
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCmdClose, L"关闭窗口");
+
+  SetForegroundWindow(self_hwnd_);
+  const int popup_y = bar_top_y - static_cast<int>(6.0 * dpr);
+  UINT cmd = static_cast<UINT>(TrackPopupMenuEx(
+      menu, TPM_BOTTOMALIGN | TPM_CENTERALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+      screen_x, popup_y, self_hwnd_, nullptr));
+  DestroyMenu(menu);
+  PostMessageW(self_hwnd_, WM_NULL, 0, 0);
+
+  if (!IsWindow(target)) {
+    return;
+  }
+
+  switch (cmd) {
+    case kCmdRestoreOrMinimize:
+      if (is_iconic) {
+        ShowWindowAsync(target, SW_RESTORE);
+        SetForegroundWindow(target);
+        last_foreground_hwnd_ = target;
+      } else {
+        ShowWindowAsync(target, SW_MINIMIZE);
+      }
+      break;
+    case kCmdMaximizeOrRestore:
+      ShowWindowAsync(target, is_zoomed ? SW_RESTORE : SW_MAXIMIZE);
+      SetForegroundWindow(target);
+      last_foreground_hwnd_ = target;
+      break;
+    case kCmdNewInstance:
+      if (!exe_path.empty()) {
+        ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, nullptr,
+                      SW_SHOWNORMAL);
+      }
+      break;
+    case kCmdOpenLocation:
+      if (!exe_path.empty()) {
+        std::wstring params = L"/select,\"" + exe_path + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(),
+                      nullptr, SW_SHOWNORMAL);
+      }
+      break;
+    case kCmdClose:
+      PostMessageW(target, WM_CLOSE, 0, 0);
+      break;
+    default:
+      break;
+  }
+}
+
+void TaskbarShell::ShowTaskbarContextMenu(double anchor_x_logical) {
+  if (!self_hwnd_) {
+    return;
+  }
+
+  int screen_x = 0;
+  int bar_top_y = 0;
+  double dpr = 1.0;
+  if (!ClientLogicalToScreen(anchor_x_logical, &screen_x, &bar_top_y, &dpr)) {
+    return;
+  }
+
+  enum CmdId : UINT {
+    kCmdTaskManager = 2001,
+    kCmdWinTaskbarSettings = 2002,
+    kCmdShowDesktop = 2003,
+    kCmdRecenter = 2004,
+    kCmdGlassSettings = 2005,
+  };
+
+  HMENU menu = CreatePopupMenu();
+  if (!menu) {
+    return;
+  }
+
+  AppendMenuW(menu, MF_STRING, kCmdTaskManager, L"任务管理器");
+  AppendMenuW(menu, MF_STRING, kCmdWinTaskbarSettings, L"Windows 任务栏设置");
+  AppendMenuW(menu, MF_STRING, kCmdShowDesktop, L"显示桌面");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kCmdRecenter, L"居中悬浮任务栏");
+  AppendMenuW(menu, MF_STRING, kCmdGlassSettings, L"Liquid Glass设置");
+
+  SetForegroundWindow(self_hwnd_);
+  const int popup_y = bar_top_y - static_cast<int>(6.0 * dpr);
+  UINT cmd = static_cast<UINT>(TrackPopupMenuEx(
+      menu, TPM_BOTTOMALIGN | TPM_CENTERALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+      screen_x, popup_y, self_hwnd_, nullptr));
+  DestroyMenu(menu);
+  PostMessageW(self_hwnd_, WM_NULL, 0, 0);
+
+  switch (cmd) {
+    case kCmdTaskManager:
+      ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+      break;
+    case kCmdWinTaskbarSettings:
+      ShellExecuteW(nullptr, L"open", L"ms-settings:taskbar", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+      break;
+    case kCmdShowDesktop:
+      SendWinCombo('D');
+      break;
+    case kCmdRecenter:
+      LayoutFloatingWindow(true);
+      if (channel_) {
+        channel_->InvokeMethod(
+            "onBackdropChanged",
+            std::make_unique<flutter::EncodableValue>(
+                BuildBackdropMetricsMap()));
+      }
+      break;
+    case kCmdGlassSettings:
+      OpenSettingsWindow();
+      break;
+    default:
+      break;
+  }
+}
+
+void TaskbarShell::ShowTrayContextMenu(const std::string& area,
+                                       double anchor_x_logical) {
+  if (!self_hwnd_) {
+    return;
+  }
+
+  int screen_x = 0;
+  int bar_top_y = 0;
+  double dpr = 1.0;
+  if (!ClientLogicalToScreen(anchor_x_logical, &screen_x, &bar_top_y, &dpr)) {
+    return;
+  }
+
+  enum CmdId : UINT {
+    kCmdToggleMute = 3001,
+    kCmdSoundSettings = 3002,
+    kCmdVolumeMixer = 3003,
+    kCmdNetworkSettings = 3004,
+    kCmdDateTimeSettings = 3005,
+    kCmdNotificationSettings = 3006,
+  };
+
+  HMENU menu = CreatePopupMenu();
+  if (!menu) {
+    return;
+  }
+
+  if (area == "audioNetwork") {
+    bool is_muted = false;
+    {
+      std::lock_guard<std::mutex> lock(status_mutex_);
+      is_muted = cached_status_.muted;
+    }
+    AppendMenuW(menu, MF_STRING, kCmdToggleMute,
+                is_muted ? L"取消静音" : L"静音");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdSoundSettings, L"声音设置");
+    AppendMenuW(menu, MF_STRING, kCmdVolumeMixer, L"打开音量合成器");
+    AppendMenuW(menu, MF_STRING, kCmdNetworkSettings, L"网络和 Internet 设置");
+  } else if (area == "clock") {
+    AppendMenuW(menu, MF_STRING, kCmdDateTimeSettings, L"调整日期和时间");
+    AppendMenuW(menu, MF_STRING, kCmdNotificationSettings, L"通知设置");
+  } else {
+    DestroyMenu(menu);
+    ShowTaskbarContextMenu(anchor_x_logical);
+    return;
+  }
+
+  SetForegroundWindow(self_hwnd_);
+  const int popup_y = bar_top_y - static_cast<int>(6.0 * dpr);
+  UINT cmd = static_cast<UINT>(TrackPopupMenuEx(
+      menu, TPM_BOTTOMALIGN | TPM_CENTERALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+      screen_x, popup_y, self_hwnd_, nullptr));
+  DestroyMenu(menu);
+  PostMessageW(self_hwnd_, WM_NULL, 0, 0);
+
+  switch (cmd) {
+    case kCmdToggleMute:
+      QueueMuteToggle();
+      break;
+    case kCmdSoundSettings:
+      ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+      break;
+    case kCmdVolumeMixer:
+      ShellExecuteW(nullptr, L"open", L"ms-settings:apps-volume", nullptr,
+                    nullptr, SW_SHOWNORMAL);
+      break;
+    case kCmdNetworkSettings:
+      ShellExecuteW(nullptr, L"open", L"ms-settings:network", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+      break;
+    case kCmdDateTimeSettings:
+      ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime", nullptr,
+                    nullptr, SW_SHOWNORMAL);
+      break;
+    case kCmdNotificationSettings:
+      ShellExecuteW(nullptr, L"open", L"ms-settings:notifications", nullptr,
+                    nullptr, SW_SHOWNORMAL);
+      break;
+    default:
+      break;
+  }
+}
+
+void TaskbarShell::SendSystemShortcut(const std::string& action,
+                                      bool has_anchor,
+                                      double anchor_x_logical) {
+  int anchor_screen_x = 0;
+  int bar_top_y = 0;
+  bool anchor_valid =
+      has_anchor && ClientLogicalToScreen(anchor_x_logical, &anchor_screen_x,
+                                          &bar_top_y, nullptr);
+
+  if (action == "trayOverflow") {
+    ToggleNativeTrayOverflow(anchor_valid, anchor_screen_x, bar_top_y);
+    return;
+  }
+
+  if (action == "toggleIme") {
+    if (last_foreground_hwnd_ && IsWindow(last_foreground_hwnd_)) {
+      SetForegroundWindow(last_foreground_hwnd_);
+    }
+    SendWinCombo(VK_SPACE);
+    return;
+  }
+
+  if (action == "showDesktop") {
+    SendWinCombo('D');
+    return;
+  }
+
+  if (action == "notifications") {
+    // Keep Notification Center & Calendar sliding naturally from the right edge.
+    SendWinCombo('N');
+    return;
+  }
+
+  if (align_system_flyouts_ && anchor_valid) {
+    SnapshotVisibleFlyouts();
+  }
+
+  if (action == "start") {
+    winx_locked_hwnd_ = nullptr;
+    SendKeyStroke(VK_LWIN, false);
+    SendKeyStroke(VK_LWIN, true);
+  } else if (action == "search") {
+    winx_locked_hwnd_ = nullptr;
+    SendWinCombo('S');
+  } else if (action == "quickSettings") {
+    winx_locked_hwnd_ = nullptr;
+    SendWinCombo('A');
+  } else if (action == "winX") {
+    winx_locked_hwnd_ = nullptr;
+    winx_anchor_screen_x_ = anchor_screen_x;
+    winx_bar_top_screen_y_ = bar_top_y;
+    SendWinCombo('X');
+  } else {
+    return;
+  }
+
+  if (align_system_flyouts_ && anchor_valid) {
+    ScheduleFlyoutReposition(action, anchor_screen_x, bar_top_y);
+  }
+}
+
+flutter::EncodableMap TaskbarShell::QuerySystemStatus() {
+  CachedSystemStatus snap{};
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    snap = cached_status_;
+  }
+
+  const bool overflow_open = IsTrayOverflowVisible();
+  last_tray_overflow_open_ = overflow_open;
+
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("volume")] = flutter::EncodableValue(snap.volume);
+  map[flutter::EncodableValue("muted")] = flutter::EncodableValue(snap.muted);
+  map[flutter::EncodableValue("networkConnected")] =
+      flutter::EncodableValue(snap.network_connected);
+  map[flutter::EncodableValue("networkType")] =
+      flutter::EncodableValue(snap.network_type);
+  map[flutter::EncodableValue("trayOverflowOpen")] =
+      flutter::EncodableValue(overflow_open);
+  map[flutter::EncodableValue("updatePending")] =
+      flutter::EncodableValue(snap.update_pending);
+  map[flutter::EncodableValue("imeLabel")] = flutter::EncodableValue("");
+  return map;
+}
+
+#ifndef NOTIFY_FOR_THIS_SESSION
+#define NOTIFY_FOR_THIS_SESSION 0
+#endif
+
+// GUID_CONSOLE_DISPLAY_STATE ({6FE69556-704A-47A0-8F24-C28D936FDA47})
+constexpr GUID kGuidConsoleDisplayState = {
+    0x6FE69556,
+    0x704A,
+    0x47A0,
+    {0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47}};
+
+void TaskbarShell::RegisterPowerAndSessionNotifications() {
+  if (!self_hwnd_) return;
+  if (!power_notify_handle_) {
+    power_notify_handle_ = RegisterPowerSettingNotification(
+        self_hwnd_, &kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
+  }
+  if (!wts_registered_) {
+    using WtsRegFn = BOOL(WINAPI*)(HWND, DWORD);
+    if (HMODULE wts = LoadLibraryW(L"wtsapi32.dll")) {
+      auto fn = reinterpret_cast<WtsRegFn>(
+          GetProcAddress(wts, "WTSRegisterSessionNotification"));
+      if (fn && fn(self_hwnd_, NOTIFY_FOR_THIS_SESSION)) {
+        wts_registered_ = true;
+      }
+    }
+  }
+}
+
+void TaskbarShell::UnregisterPowerAndSessionNotifications() {
+  if (power_notify_handle_) {
+    UnregisterPowerSettingNotification(power_notify_handle_);
+    power_notify_handle_ = nullptr;
+  }
+  if (wts_registered_ && self_hwnd_) {
+    using WtsUnregFn = BOOL(WINAPI*)(HWND);
+    if (HMODULE wts = GetModuleHandleW(L"wtsapi32.dll")) {
+      auto fn = reinterpret_cast<WtsUnregFn>(
+          GetProcAddress(wts, "WTSUnRegisterSessionNotification"));
+      if (fn) {
+        fn(self_hwnd_);
+      }
+    }
+    wts_registered_ = false;
+  }
+}
+
+void TaskbarShell::UpdatePowerPauseState() {
+  const bool paused = session_locked_ || display_off_;
+  const bool prev = power_paused_.exchange(paused, std::memory_order_acq_rel);
+  if (capture_) {
+    capture_->SetPowerPaused(paused);
+  }
+  if (!paused && prev) {
+    status_cv_.notify_one();
+  }
+}
+
+void TaskbarShell::OnSessionLockChanged(bool locked) {
+  session_locked_ = locked;
+  UpdatePowerPauseState();
+  if (!locked && tray_proxy_.IsRunning()) {
+    tray_proxy_.EnsureFront();
+  }
+}
+
+void TaskbarShell::OnDisplayStateChanged(bool display_on) {
+  display_off_ = !display_on;
+  UpdatePowerPauseState();
+  if (display_on && tray_proxy_.IsRunning()) {
+    tray_proxy_.EnsureFront();
+  }
+}
+
+void TaskbarShell::InstallWinEventHooks() {
+  UninstallWinEventHooks();
+  auto hook_range = [this](DWORD ev_min, DWORD ev_max) {
+    HWINEVENTHOOK h = SetWinEventHook(
+        ev_min, ev_max, nullptr, &TaskbarShell::WinEventProc, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (h) {
+      win_event_hooks_.push_back(h);
+    }
+  };
+  hook_range(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
+  hook_range(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART);
+  hook_range(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
+  hook_range(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
+  hook_range(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE);
+}
+
+void TaskbarShell::UninstallWinEventHooks() {
+  for (HWINEVENTHOOK h : win_event_hooks_) {
+    if (h) {
+      UnhookWinEvent(h);
+    }
+  }
+  win_event_hooks_.clear();
+}
+
+void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
+                                         DWORD event,
+                                         HWND hwnd,
+                                         LONG id_object,
+                                         LONG id_child,
+                                         DWORD /*event_thread*/,
+                                         DWORD /*event_time*/) {
+  TaskbarShell* self = active_instance_;
+  if (!self || !self->self_hwnd_ ||
+      self->shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF || !hwnd) {
+    return;
+  }
+  if (hwnd == self->self_hwnd_) {
+    return;
+  }
+  if (event == EVENT_OBJECT_HIDE && self->winx_locked_hwnd_ &&
+      hwnd == self->winx_locked_hwnd_) {
+    self->winx_locked_hwnd_ = nullptr;
+    if (self->pending_flyout_action_.empty()) {
+      self->UninstallFlyoutLocationHook();
+    }
+  }
+
+  if (event == EVENT_OBJECT_LOCATIONCHANGE && self->winx_locked_hwnd_ &&
+      hwnd == self->winx_locked_hwnd_ && IsWindowVisible(hwnd)) {
+    self->AlignFlyoutWindowNow(hwnd, "winX");
+    return;
+  }
+
+  if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_LOCATIONCHANGE ||
+      event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MENUPOPUPSTART) {
+    if (!self->pending_flyout_action_.empty()) {
+      const std::wstring cls = GetWindowClassNameStr(hwnd);
+      if (self->pending_flyout_action_ == "trayOverflow" &&
+          (cls == L"TopLevelWindowForOverflowXamlIsland" ||
+           cls == L"NotifyIconOverflowWindow")) {
+        self->AlignFlyoutWindowNow(hwnd, "trayOverflow");
+      } else if (self->pending_flyout_action_ == "start" ||
+                 self->pending_flyout_action_ == "search") {
+        const std::wstring exe = GetProcessExeLower(hwnd);
+        if ((self->pending_flyout_action_ == "start" &&
+             exe == L"startmenuexperiencehost.exe") ||
+            (self->pending_flyout_action_ == "search" &&
+             (exe == L"searchhost.exe" || exe == L"searchapp.exe"))) {
+          self->AlignFlyoutWindowNow(hwnd, self->pending_flyout_action_);
+        }
+      } else if (self->pending_flyout_action_ == "winX") {
+        const std::wstring exe = GetProcessExeLower(hwnd);
+        RECT wr{};
+        if (GetWindowRect(hwnd, &wr)) {
+          const int ww = wr.right - wr.left;
+          const int wh = wr.bottom - wr.top;
+          const bool excluded_cls =
+              (cls == L"SysShadow" || cls == L"Shell_TrayWnd" ||
+               cls == L"Shell_SecondaryTrayWnd" || cls == L"Progman" ||
+               cls == L"WorkerW" || cls == L"CabinetWClass" ||
+               cls == L"ExploreWClass" ||
+               cls == L"TopLevelWindowForOverflowXamlIsland" ||
+               cls == L"NotifyIconOverflowWindow" ||
+               cls == L"LIQUID_GLASS_TASKBAR_TOOLTIP");
+          const bool shell_exe =
+              (exe == L"explorer.exe" || exe == L"shellhost.exe" ||
+               exe == L"shellexperiencehost.exe" ||
+               exe == L"startmenuexperiencehost.exe");
+          if (!excluded_cls && shell_exe && ww >= 100 && wh >= 150 &&
+              (cls == L"Xaml_WindowedPopupClass" || cls == L"#32768" ||
+               cls == L"LauncherTipWnd" ||
+               cls == L"Windows.UI.Core.CoreWindow")) {
+            self->AlignFlyoutWindowNow(hwnd, "winX");
+          }
+        }
+      } else if (self->pending_flyout_action_ == "quickSettings") {
+        const std::wstring exe = GetProcessExeLower(hwnd);
+        if (cls != L"TopLevelWindowForOverflowXamlIsland" &&
+            (cls == L"ControlCenterWindow" || exe == L"shellhost.exe" ||
+             exe == L"shellexperiencehost.exe")) {
+          self->AlignFlyoutWindowNow(hwnd, "quickSettings");
+        }
+      }
+    }
+    if (event == EVENT_OBJECT_LOCATIONCHANGE ||
+        event == EVENT_SYSTEM_MENUPOPUPSTART) {
+      return;
+    }
+  }
+
+  if (event == EVENT_SYSTEM_FOREGROUND) {
+    if (hwnd && hwnd != self->self_hwnd_) {
+      self->last_foreground_hwnd_ = hwnd;
+    }
+    // Also lift Start Menu above our floating taskbar when triggered via the
+    // physical Windows key on the keyboard.
+    if (self->align_system_flyouts_ && self->pending_flyout_action_.empty()) {
+      const std::wstring exe = GetProcessExeLower(hwnd);
+      if (exe == L"startmenuexperiencehost.exe") {
+        int center_x = 0;
+        int bar_top_y = 0;
+        if (self->ClientLogicalToScreen(self->base_bar_width_logical_ * 0.5,
+                                        &center_x, &bar_top_y, nullptr)) {
+          self->ScheduleFlyoutReposition("start", center_x, bar_top_y);
+          self->AlignFlyoutWindowNow(hwnd, "start");
+        }
+      }
+    }
+  }
+  SetTimer(self->self_hwnd_, kWinEventTimerId, 55, nullptr);
+}
+
+void TaskbarShell::OnWinEventDebounceTimer() {
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kWinEventTimerId);
+  }
+  if (capture_) {
+    capture_->NotifyActivity();
+  }
+  UpdateFullscreenAutoHide();
+  if (tray_proxy_.IsRunning()) {
+    tray_proxy_.EnsureFront();
+  }
+  if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+    const bool overflow_open = IsTrayOverflowVisible();
+    if (overflow_open != last_tray_overflow_open_) {
+      last_tray_overflow_open_ = overflow_open;
+      OnStatusUpdatedMessage();
+    }
+    channel_->InvokeMethod("onWindowsChanged", nullptr);
+  }
+}

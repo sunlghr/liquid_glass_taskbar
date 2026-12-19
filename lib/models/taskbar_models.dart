@@ -1,0 +1,903 @@
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui';
+
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+
+class AppWindowInstance {
+  const AppWindowInstance({
+    required this.hwnd,
+    required this.title,
+    required this.isActive,
+    required this.isMinimized,
+    this.iconSlot = -1,
+  });
+
+  factory AppWindowInstance.fromMap(Map<Object?, Object?> map) {
+    return AppWindowInstance(
+      hwnd: (map['hwnd'] as num?)?.toInt() ?? 0,
+      title: (map['title'] as String?) ?? '',
+      isActive: (map['isActive'] as bool?) ?? false,
+      isMinimized: (map['isMinimized'] as bool?) ?? false,
+      iconSlot: (map['iconSlot'] as num?)?.toInt() ?? -1,
+    );
+  }
+
+  final int hwnd;
+  final String title;
+  final bool isActive;
+  final bool isMinimized;
+  final int iconSlot;
+
+  bool sameStateAs(AppWindowInstance other) =>
+      hwnd == other.hwnd &&
+      title == other.title &&
+      isActive == other.isActive &&
+      isMinimized == other.isMinimized &&
+      iconSlot == other.iconSlot;
+}
+
+class AppWindowItem {
+  const AppWindowItem({
+    required this.hwnd,
+    required this.title,
+    required this.isActive,
+    required this.isMinimized,
+    required this.iconPng,
+    this.groupKey = '',
+    this.appName = '',
+    this.exePath = '',
+    this.isPinned = false,
+    bool? isRunning,
+    this.iconSlot = -1,
+    this.subWindows = const [],
+  }) : isRunning = isRunning ?? (hwnd != 0);
+
+  factory AppWindowItem.fromMap(Map<Object?, Object?> map) {
+    final rawPng = map['iconPng'];
+    final hwnd = (map['hwnd'] as num?)?.toInt() ?? 0;
+    final rawSubs = map['subWindows'];
+    final subWindows = rawSubs is List<Object?>
+        ? rawSubs
+            .whereType<Map<Object?, Object?>>()
+            .map(AppWindowInstance.fromMap)
+            .where((w) => w.hwnd != 0)
+            .toList(growable: false)
+        : const <AppWindowInstance>[];
+    return AppWindowItem(
+      hwnd: hwnd,
+      title: (map['title'] as String?) ?? '',
+      groupKey: (map['groupKey'] as String?) ?? '',
+      appName: (map['appName'] as String?) ?? '',
+      exePath: (map['exePath'] as String?) ?? '',
+      isActive: (map['isActive'] as bool?) ?? false,
+      isMinimized: (map['isMinimized'] as bool?) ?? false,
+      isPinned: (map['isPinned'] as bool?) ?? false,
+      isRunning: (map['isRunning'] as bool?) ??
+          (hwnd != 0 || subWindows.isNotEmpty),
+      iconPng: rawPng is Uint8List ? rawPng : Uint8List(0),
+      iconSlot: (map['iconSlot'] as num?)?.toInt() ?? -1,
+      subWindows: subWindows,
+    );
+  }
+
+  final int hwnd;
+  final String title;
+  final String groupKey;
+  final String appName;
+  final String exePath;
+  final bool isActive;
+  final bool isMinimized;
+  final bool isPinned;
+  final bool isRunning;
+  final Uint8List iconPng;
+  final int iconSlot;
+  final List<AppWindowInstance> subWindows;
+
+  /// Friendly application name (independent of the live window/tab title).
+  String get displayAppName => appName.isNotEmpty ? appName : title;
+
+  /// Stable grouping identifier across refreshes.
+  String get effectiveGroupKey {
+    if (groupKey.isNotEmpty) return groupKey;
+    if (exePath.isNotEmpty) return 'exe:${exePath.toLowerCase()}';
+    return 'hwnd:$hwnd';
+  }
+
+  /// Normalized list of running top-level windows belonging to this group.
+  List<AppWindowInstance> get effectiveSubWindows {
+    if (subWindows.isNotEmpty) return subWindows;
+    if (isRunning && hwnd != 0) {
+      return [
+        AppWindowInstance(
+          hwnd: hwnd,
+          title: title,
+          isActive: isActive,
+          isMinimized: isMinimized,
+          iconSlot: iconSlot,
+        ),
+      ];
+    }
+    return const [];
+  }
+
+  int get windowCount => effectiveSubWindows.length;
+  bool get hasMultipleWindows => windowCount >= 2;
+
+  AppWindowItem copyWith({
+    int? hwnd,
+    String? title,
+    String? groupKey,
+    String? appName,
+    String? exePath,
+    bool? isActive,
+    bool? isMinimized,
+    bool? isPinned,
+    bool? isRunning,
+    Uint8List? iconPng,
+    int? iconSlot,
+    List<AppWindowInstance>? subWindows,
+  }) {
+    return AppWindowItem(
+      hwnd: hwnd ?? this.hwnd,
+      title: title ?? this.title,
+      groupKey: groupKey ?? this.groupKey,
+      appName: appName ?? this.appName,
+      exePath: exePath ?? this.exePath,
+      isActive: isActive ?? this.isActive,
+      isMinimized: isMinimized ?? this.isMinimized,
+      isPinned: isPinned ?? this.isPinned,
+      isRunning: isRunning ?? this.isRunning,
+      iconPng: iconPng ?? this.iconPng,
+      iconSlot: iconSlot ?? this.iconSlot,
+      subWindows: subWindows ?? this.subWindows,
+    );
+  }
+
+  bool sameStateAs(AppWindowItem other) {
+    if (hwnd != other.hwnd ||
+        title != other.title ||
+        groupKey != other.groupKey ||
+        appName != other.appName ||
+        exePath != other.exePath ||
+        isActive != other.isActive ||
+        isMinimized != other.isMinimized ||
+        isPinned != other.isPinned ||
+        isRunning != other.isRunning ||
+        iconSlot != other.iconSlot ||
+        subWindows.length != other.subWindows.length) {
+      return false;
+    }
+    for (var i = 0; i < subWindows.length; i++) {
+      if (!subWindows[i].sameStateAs(other.subWindows[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+class SystemStatus {
+  const SystemStatus({
+    this.volume = 0.7,
+    this.muted = false,
+    this.networkConnected = true,
+    this.networkType = 'wifi',
+    this.trayOverflowOpen = false,
+    this.updatePending = false,
+    this.imeLabel = '',
+  });
+
+  factory SystemStatus.fromMap(Map<Object?, Object?> map) {
+    return SystemStatus(
+      volume: (map['volume'] as num?)?.toDouble() ?? 0.7,
+      muted: (map['muted'] as bool?) ?? false,
+      networkConnected: (map['networkConnected'] as bool?) ?? true,
+      networkType: (map['networkType'] as String?) ?? 'wifi',
+      trayOverflowOpen: (map['trayOverflowOpen'] as bool?) ?? false,
+      updatePending: (map['updatePending'] as bool?) ?? false,
+      imeLabel: (map['imeLabel'] as String?) ?? '',
+    );
+  }
+
+  final double volume;
+  final bool muted;
+  final bool networkConnected;
+  final String networkType;
+  final bool trayOverflowOpen;
+  final bool updatePending;
+  final String imeLabel;
+
+  SystemStatus copyWith({
+    double? volume,
+    bool? muted,
+    bool? networkConnected,
+    String? networkType,
+    bool? trayOverflowOpen,
+    bool? updatePending,
+    String? imeLabel,
+  }) {
+    return SystemStatus(
+      volume: volume ?? this.volume,
+      muted: muted ?? this.muted,
+      networkConnected: networkConnected ?? this.networkConnected,
+      networkType: networkType ?? this.networkType,
+      trayOverflowOpen: trayOverflowOpen ?? this.trayOverflowOpen,
+      updatePending: updatePending ?? this.updatePending,
+      imeLabel: imeLabel ?? this.imeLabel,
+    );
+  }
+
+  bool sameStateAs(SystemStatus other) =>
+      (volume - other.volume).abs() < 0.005 &&
+      muted == other.muted &&
+      networkConnected == other.networkConnected &&
+      networkType == other.networkType &&
+      trayOverflowOpen == other.trayOverflowOpen &&
+      updatePending == other.updatePending;
+}
+
+class StartupStatus {
+  const StartupStatus({
+    this.enabled = false,
+    this.useScheduledTask = false,
+    this.ok = true,
+  });
+
+  factory StartupStatus.fromMap(Map<Object?, Object?> map) {
+    return StartupStatus(
+      enabled: (map['enabled'] as bool?) ?? false,
+      useScheduledTask: (map['useScheduledTask'] as bool?) ?? false,
+      ok: (map['ok'] as bool?) ?? true,
+    );
+  }
+
+  final bool enabled;
+  final bool useScheduledTask;
+  final bool ok;
+}
+
+class AudioOutputDevice {
+  const AudioOutputDevice({
+    required this.id,
+    required this.name,
+    required this.isDefault,
+  });
+
+  factory AudioOutputDevice.fromMap(Map<Object?, Object?> map) {
+    return AudioOutputDevice(
+      id: (map['id'] as String?) ?? '',
+      name: (map['name'] as String?) ?? '',
+      isDefault: (map['isDefault'] as bool?) ?? false,
+    );
+  }
+
+  final String id;
+  final String name;
+  final bool isDefault;
+}
+
+class TrayIconItem {
+  const TrayIconItem({
+    required this.id,
+    required this.hwnd,
+    required this.uid,
+    required this.tooltip,
+    this.exePath = '',
+    this.iconSlot = -1,
+  });
+
+  factory TrayIconItem.fromMap(Map<Object?, Object?> map) {
+    return TrayIconItem(
+      id: (map['id'] as num?)?.toInt() ?? 0,
+      hwnd: (map['hwnd'] as num?)?.toInt() ?? 0,
+      uid: (map['uid'] as num?)?.toInt() ?? 0,
+      tooltip: (map['tooltip'] as String?) ?? '',
+      exePath: (map['exePath'] as String?) ?? '',
+      iconSlot: (map['iconSlot'] as num?)?.toInt() ?? -1,
+    );
+  }
+
+  final int id;
+  final int hwnd;
+  final int uid;
+  final String tooltip;
+  final String exePath;
+  final int iconSlot;
+}
+
+class ControlCenterState {
+  const ControlCenterState({
+    this.audioDevices = const [],
+    this.ethernetConnected = false,
+    this.wifiAvailable = false,
+    this.wifiRadioOn = false,
+    this.wifiConnected = false,
+    this.wifiSsid = '',
+    this.wifiSignal = 0,
+    this.bluetoothAvailable = false,
+    this.bluetoothOn = false,
+    this.clashConnected = false,
+    this.clashMode = '',
+    this.hasBattery = false,
+    this.batteryPercent = 100,
+    this.acOnline = true,
+  });
+
+  factory ControlCenterState.fromMap(Map<Object?, Object?> map) {
+    final rawDevices = map['audioDevices'];
+    final devices = rawDevices is List<Object?>
+        ? rawDevices
+            .whereType<Map<Object?, Object?>>()
+            .map(AudioOutputDevice.fromMap)
+            .where((d) => d.id.isNotEmpty)
+            .toList(growable: false)
+        : const <AudioOutputDevice>[];
+    final wifiConn = (map['wifiConnected'] as bool?) ?? false;
+    return ControlCenterState(
+      audioDevices: devices,
+      ethernetConnected: (map['ethernetConnected'] as bool?) ?? false,
+      wifiAvailable: (map['wifiAvailable'] as bool?) ?? false,
+      wifiRadioOn: (map['wifiRadioOn'] as bool?) ?? wifiConn,
+      wifiConnected: wifiConn,
+      wifiSsid: (map['wifiSsid'] as String?) ?? '',
+      wifiSignal: (map['wifiSignal'] as num?)?.toInt() ?? 0,
+      bluetoothAvailable: (map['bluetoothAvailable'] as bool?) ?? false,
+      bluetoothOn: (map['bluetoothOn'] as bool?) ?? false,
+      clashConnected: (map['clashConnected'] as bool?) ?? false,
+      clashMode: (map['clashMode'] as String?) ?? '',
+      hasBattery: (map['hasBattery'] as bool?) ?? false,
+      batteryPercent: (map['batteryPercent'] as num?)?.toInt() ?? 100,
+      acOnline: (map['acOnline'] as bool?) ?? true,
+    );
+  }
+
+  final List<AudioOutputDevice> audioDevices;
+  final bool ethernetConnected;
+  final bool wifiAvailable;
+  final bool wifiRadioOn;
+  final bool wifiConnected;
+  final String wifiSsid;
+  final int wifiSignal;
+  final bool bluetoothAvailable;
+  final bool bluetoothOn;
+  final bool clashConnected;
+  final String clashMode;
+  final bool hasBattery;
+  final int batteryPercent;
+  final bool acOnline;
+
+  ControlCenterState copyWith({
+    List<AudioOutputDevice>? audioDevices,
+    bool? ethernetConnected,
+    bool? wifiAvailable,
+    bool? wifiRadioOn,
+    bool? wifiConnected,
+    String? wifiSsid,
+    int? wifiSignal,
+    bool? bluetoothAvailable,
+    bool? bluetoothOn,
+    bool? clashConnected,
+    String? clashMode,
+    bool? hasBattery,
+    int? batteryPercent,
+    bool? acOnline,
+  }) {
+    return ControlCenterState(
+      audioDevices: audioDevices ?? this.audioDevices,
+      ethernetConnected: ethernetConnected ?? this.ethernetConnected,
+      wifiAvailable: wifiAvailable ?? this.wifiAvailable,
+      wifiRadioOn: wifiRadioOn ?? this.wifiRadioOn,
+      wifiConnected: wifiConnected ?? this.wifiConnected,
+      wifiSsid: wifiSsid ?? this.wifiSsid,
+      wifiSignal: wifiSignal ?? this.wifiSignal,
+      bluetoothAvailable: bluetoothAvailable ?? this.bluetoothAvailable,
+      bluetoothOn: bluetoothOn ?? this.bluetoothOn,
+      clashConnected: clashConnected ?? this.clashConnected,
+      clashMode: clashMode ?? this.clashMode,
+      hasBattery: hasBattery ?? this.hasBattery,
+      batteryPercent: batteryPercent ?? this.batteryPercent,
+      acOnline: acOnline ?? this.acOnline,
+    );
+  }
+}
+
+class StartMenuAppItem {
+  const StartMenuAppItem({
+    required this.name,
+    required this.shortcutPath,
+    this.targetPath = '',
+    this.iconSlot = -1,
+    this.installedTime = 0,
+  });
+
+  factory StartMenuAppItem.fromMap(Map<Object?, Object?> map) {
+    return StartMenuAppItem(
+      name: (map['name'] as String?) ?? '',
+      shortcutPath: (map['shortcutPath'] as String?) ?? '',
+      targetPath: (map['targetPath'] as String?) ?? '',
+      iconSlot: (map['iconSlot'] as num?)?.toInt() ?? -1,
+      installedTime: (map['installedTime'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final String name;
+  final String shortcutPath;
+  final String targetPath;
+  final int iconSlot;
+
+  /// Unix timestamp (seconds) when the app shortcut / binary was installed.
+  final int installedTime;
+}
+
+class StartMenuData {
+  const StartMenuData({
+    this.userName = 'Windows',
+    this.apps = const [],
+  });
+
+  factory StartMenuData.fromMap(Map<Object?, Object?> map) {
+    final rawApps = map['apps'];
+    final apps = rawApps is List<Object?>
+        ? rawApps
+            .whereType<Map<Object?, Object?>>()
+            .map(StartMenuAppItem.fromMap)
+            .where((a) => a.name.isNotEmpty)
+            .toList(growable: false)
+        : const <StartMenuAppItem>[];
+    return StartMenuData(
+      userName: (map['userName'] as String?) ?? 'Windows',
+      apps: apps,
+    );
+  }
+
+  final String userName;
+  final List<StartMenuAppItem> apps;
+}
+
+class BackdropInfo {
+  const BackdropInfo({
+    this.textureId = -1,
+    this.captureWidth = 0,
+    this.captureHeight = 0,
+    this.marginLeft = 0,
+    this.marginTop = 0,
+    this.marginRight = 0,
+    this.marginBottom = 0,
+    this.overlayTextureId = -1,
+    this.overlayOriginX = 0,
+    this.overlayOriginY = 0,
+    this.overlayWidth = 0,
+    this.overlayHeight = 0,
+    this.nativeTaskbarHidden = false,
+    this.excludeFromCapture = true,
+    this.iconAtlasTextureId = -1,
+    this.iconAtlasCols = 16,
+    this.iconAtlasRows = 16,
+  });
+
+  factory BackdropInfo.fromMap(Map<Object?, Object?> map) {
+    return BackdropInfo(
+      textureId: (map['textureId'] as num?)?.toInt() ?? -1,
+      captureWidth: (map['captureWidth'] as num?)?.toInt() ?? 0,
+      captureHeight: (map['captureHeight'] as num?)?.toInt() ?? 0,
+      marginLeft: (map['marginLeft'] as num?)?.toInt() ?? 0,
+      marginTop: (map['marginTop'] as num?)?.toInt() ?? 0,
+      marginRight: (map['marginRight'] as num?)?.toInt() ?? 0,
+      marginBottom: (map['marginBottom'] as num?)?.toInt() ?? 0,
+      overlayTextureId: (map['overlayTextureId'] as num?)?.toInt() ?? -1,
+      overlayOriginX: (map['overlayOriginX'] as num?)?.toInt() ?? 0,
+      overlayOriginY: (map['overlayOriginY'] as num?)?.toInt() ?? 0,
+      overlayWidth: (map['overlayWidth'] as num?)?.toInt() ?? 0,
+      overlayHeight: (map['overlayHeight'] as num?)?.toInt() ?? 0,
+      nativeTaskbarHidden: (map['nativeTaskbarHidden'] as bool?) ?? false,
+      excludeFromCapture: (map['excludeFromCapture'] as bool?) ?? true,
+      iconAtlasTextureId: (map['iconAtlasTextureId'] as num?)?.toInt() ?? -1,
+      iconAtlasCols: (map['iconAtlasCols'] as num?)?.toInt() ?? 16,
+      iconAtlasRows: (map['iconAtlasRows'] as num?)?.toInt() ?? 16,
+    );
+  }
+
+  final int textureId;
+  final int captureWidth;
+  final int captureHeight;
+  final int marginLeft;
+  final int marginTop;
+  final int marginRight;
+  final int marginBottom;
+  final int overlayTextureId;
+  final int overlayOriginX;
+  final int overlayOriginY;
+  final int overlayWidth;
+  final int overlayHeight;
+  final bool nativeTaskbarHidden;
+  final bool excludeFromCapture;
+  final int iconAtlasTextureId;
+  final int iconAtlasCols;
+  final int iconAtlasRows;
+}
+
+enum GlassTuningPreset {
+  crystal('通透水晶', '极低模糊，高亮棱镜折射动态壁纸'),
+  ios27('iOS 27 原生', '均衡霜雾与清晰弯曲高光'),
+  frosted('柔焦磨砂', '柔和背景漫反射，图标阅读更稳'),
+  obsidian('深邃曜石', '暗色液态玻璃质感，适合深色桌面');
+
+  const GlassTuningPreset(this.label, this.subtitle);
+
+  final String label;
+  final String subtitle;
+}
+
+class GlassTuningConfig {
+  const GlassTuningConfig({
+    // Basic layout parameters
+    this.autoWidth = true,
+    this.capsuleWidth = 1180.0,
+    this.capsuleHeight = 58.0,
+    this.cornerRadius = 22.0,
+    this.bottomMargin = 10.0,
+    this.iconSize = 24.0,
+    this.iconSpacing = 6.0,
+    this.popupScale = 1.0,
+    // Liquid glass optical parameters
+    this.blur = 1.6,
+    this.frost = 7.0,
+    this.frostOpacity = 0.28,
+    this.thickness = 32.0,
+    this.refractiveIndex = 1.28,
+    this.chromaticAberration = 0.16,
+    this.lightIntensity = 0.30,
+    this.saturation = 1.30,
+    this.tintAlpha = 0.16,
+    this.isDarkGlass = false,
+    // Interactive lens physics
+    this.hoverMagnification = 1.16,
+    this.lensPinchStrength = 0.45,
+    this.enableJellyPhysics = true,
+    // System & window behavior
+    this.hideNativeTaskbar = false,
+    this.excludeFromCapture = true,
+    this.alignSystemFlyouts = true,
+    this.enableHoverTooltip = true,
+    this.useLiquidTray = true,
+    this.clashApiUrl = '127.0.0.1:9097',
+    this.clashSecret = 'set-your-secret',
+  });
+
+  // Basic layout
+  final bool autoWidth;
+  final double capsuleWidth;
+  final double capsuleHeight;
+  final double cornerRadius;
+  final double bottomMargin;
+  final double iconSize;
+  final double iconSpacing;
+  final double popupScale;
+
+  // Optics
+  final double blur;
+  final double frost;
+  final double frostOpacity;
+  final double thickness;
+  final double refractiveIndex;
+  final double chromaticAberration;
+  final double lightIntensity;
+  final double saturation;
+  final double tintAlpha;
+  final bool isDarkGlass;
+
+  // Motion & lens
+  final double hoverMagnification;
+  final double lensPinchStrength;
+  final bool enableJellyPhysics;
+
+  // System & behavior
+  final bool hideNativeTaskbar;
+  final bool excludeFromCapture;
+  final bool alignSystemFlyouts;
+  final bool enableHoverTooltip;
+  final bool useLiquidTray;
+  final String clashApiUrl;
+  final String clashSecret;
+
+  double get slotWidth => (iconSize + 18.0 + iconSpacing).clamp(40.0, 72.0);
+
+  GlassTuningConfig copyWith({
+    bool? autoWidth,
+    double? capsuleWidth,
+    double? capsuleHeight,
+    double? cornerRadius,
+    double? bottomMargin,
+    double? iconSize,
+    double? iconSpacing,
+    double? popupScale,
+    double? blur,
+    double? frost,
+    double? frostOpacity,
+    double? thickness,
+    double? refractiveIndex,
+    double? chromaticAberration,
+    double? lightIntensity,
+    double? saturation,
+    double? tintAlpha,
+    bool? isDarkGlass,
+    double? hoverMagnification,
+    double? lensPinchStrength,
+    bool? enableJellyPhysics,
+    bool? hideNativeTaskbar,
+    bool? excludeFromCapture,
+    bool? alignSystemFlyouts,
+    bool? enableHoverTooltip,
+    bool? useLiquidTray,
+    String? clashApiUrl,
+    String? clashSecret,
+  }) {
+    return GlassTuningConfig(
+      autoWidth: autoWidth ?? this.autoWidth,
+      capsuleWidth: capsuleWidth ?? this.capsuleWidth,
+      capsuleHeight: capsuleHeight ?? this.capsuleHeight,
+      cornerRadius: cornerRadius ?? this.cornerRadius,
+      bottomMargin: bottomMargin ?? this.bottomMargin,
+      iconSize: iconSize ?? this.iconSize,
+      iconSpacing: iconSpacing ?? this.iconSpacing,
+      popupScale: popupScale ?? this.popupScale,
+      blur: blur ?? this.blur,
+      frost: frost ?? this.frost,
+      frostOpacity: frostOpacity ?? this.frostOpacity,
+      thickness: thickness ?? this.thickness,
+      refractiveIndex: refractiveIndex ?? this.refractiveIndex,
+      chromaticAberration: chromaticAberration ?? this.chromaticAberration,
+      lightIntensity: lightIntensity ?? this.lightIntensity,
+      saturation: saturation ?? this.saturation,
+      tintAlpha: tintAlpha ?? this.tintAlpha,
+      isDarkGlass: isDarkGlass ?? this.isDarkGlass,
+      hoverMagnification: hoverMagnification ?? this.hoverMagnification,
+      lensPinchStrength: lensPinchStrength ?? this.lensPinchStrength,
+      enableJellyPhysics: enableJellyPhysics ?? this.enableJellyPhysics,
+      hideNativeTaskbar: hideNativeTaskbar ?? this.hideNativeTaskbar,
+      excludeFromCapture: excludeFromCapture ?? this.excludeFromCapture,
+      alignSystemFlyouts: alignSystemFlyouts ?? this.alignSystemFlyouts,
+      enableHoverTooltip: enableHoverTooltip ?? this.enableHoverTooltip,
+      useLiquidTray: useLiquidTray ?? this.useLiquidTray,
+      clashApiUrl: clashApiUrl ?? this.clashApiUrl,
+      clashSecret: clashSecret ?? this.clashSecret,
+    );
+  }
+
+  static GlassTuningConfig fromPreset(
+    GlassTuningPreset preset, {
+    GlassTuningConfig? base,
+  }) {
+    final anchor = base ?? const GlassTuningConfig();
+    return switch (preset) {
+      GlassTuningPreset.crystal => anchor.copyWith(
+          blur: 0.6,
+          frost: 2.5,
+          frostOpacity: 0.14,
+          thickness: 36.0,
+          refractiveIndex: 1.36,
+          chromaticAberration: 0.24,
+          lightIntensity: 0.36,
+          saturation: 1.42,
+          tintAlpha: 0.10,
+          isDarkGlass: false,
+        ),
+      GlassTuningPreset.ios27 => anchor.copyWith(
+          blur: 1.6,
+          frost: 7.0,
+          frostOpacity: 0.28,
+          thickness: 32.0,
+          refractiveIndex: 1.28,
+          chromaticAberration: 0.16,
+          lightIntensity: 0.30,
+          saturation: 1.30,
+          tintAlpha: 0.16,
+          isDarkGlass: false,
+        ),
+      GlassTuningPreset.frosted => anchor.copyWith(
+          blur: 4.5,
+          frost: 14.0,
+          frostOpacity: 0.52,
+          thickness: 26.0,
+          refractiveIndex: 1.20,
+          chromaticAberration: 0.10,
+          lightIntensity: 0.26,
+          saturation: 1.22,
+          tintAlpha: 0.30,
+          isDarkGlass: false,
+        ),
+      GlassTuningPreset.obsidian => anchor.copyWith(
+          blur: 2.2,
+          frost: 8.5,
+          frostOpacity: 0.32,
+          thickness: 34.0,
+          refractiveIndex: 1.32,
+          chromaticAberration: 0.20,
+          lightIntensity: 0.34,
+          saturation: 1.35,
+          tintAlpha: 0.36,
+          isDarkGlass: true,
+        ),
+    };
+  }
+
+  Map<String, dynamic> toJson() => {
+        'autoWidth': autoWidth,
+        'capsuleWidth': capsuleWidth,
+        'capsuleHeight': capsuleHeight,
+        'cornerRadius': cornerRadius,
+        'bottomMargin': bottomMargin,
+        'iconSize': iconSize,
+        'iconSpacing': iconSpacing,
+        'popupScale': popupScale,
+        'blur': blur,
+        'frost': frost,
+        'frostOpacity': frostOpacity,
+        'thickness': thickness,
+        'refractiveIndex': refractiveIndex,
+        'chromaticAberration': chromaticAberration,
+        'lightIntensity': lightIntensity,
+        'saturation': saturation,
+        'tintAlpha': tintAlpha,
+        'isDarkGlass': isDarkGlass,
+        'hoverMagnification': hoverMagnification,
+        'lensPinchStrength': lensPinchStrength,
+        'enableJellyPhysics': enableJellyPhysics,
+        'hideNativeTaskbar': hideNativeTaskbar,
+        'excludeFromCapture': excludeFromCapture,
+        'alignSystemFlyouts': alignSystemFlyouts,
+        'enableHoverTooltip': enableHoverTooltip,
+        'useLiquidTray': useLiquidTray,
+        'clashApiUrl': clashApiUrl,
+        'clashSecret': clashSecret,
+      };
+
+  String toJsonString() => jsonEncode(toJson());
+
+  factory GlassTuningConfig.fromJson(Map<String, dynamic> map) {
+    bool readBool(String key, bool fallback) {
+      final v = map[key];
+      return v is bool ? v : fallback;
+    }
+
+    double readDouble(String key, double fallback, double min, double max) {
+      final v = map[key];
+      if (v is num && v.isFinite) {
+        return v.toDouble().clamp(min, max);
+      }
+      return fallback;
+    }
+
+    return GlassTuningConfig(
+      autoWidth: readBool('autoWidth', true),
+      capsuleWidth: readDouble('capsuleWidth', 1180.0, 680.0, 2400.0),
+      capsuleHeight: readDouble('capsuleHeight', 58.0, 48.0, 74.0),
+      cornerRadius: readDouble('cornerRadius', 22.0, 12.0, 32.0),
+      bottomMargin: readDouble('bottomMargin', 10.0, 4.0, 36.0),
+      iconSize: readDouble('iconSize', 24.0, 18.0, 32.0),
+      iconSpacing: readDouble('iconSpacing', 6.0, 0.0, 24.0),
+      popupScale: readDouble('popupScale', 1.0, 0.75, 1.25),
+      blur: readDouble('blur', 1.6, 0.0, 10.0),
+      frost: readDouble('frost', 7.0, 0.0, 24.0),
+      frostOpacity: readDouble('frostOpacity', 0.28, 0.0, 0.90),
+      thickness: readDouble('thickness', 32.0, 6.0, 56.0),
+      refractiveIndex: readDouble('refractiveIndex', 1.28, 1.0, 1.55),
+      chromaticAberration: readDouble('chromaticAberration', 0.16, 0.0, 0.60),
+      lightIntensity: readDouble('lightIntensity', 0.30, 0.0, 0.80),
+      saturation: readDouble('saturation', 1.30, 0.80, 1.80),
+      tintAlpha: readDouble('tintAlpha', 0.16, 0.0, 0.65),
+      isDarkGlass: readBool('isDarkGlass', false),
+      hoverMagnification: readDouble('hoverMagnification', 1.16, 1.0, 1.35),
+      lensPinchStrength: readDouble('lensPinchStrength', 0.45, 0.0, 1.0),
+      enableJellyPhysics: readBool('enableJellyPhysics', true),
+      hideNativeTaskbar: readBool('hideNativeTaskbar', false),
+      excludeFromCapture: readBool('excludeFromCapture', true),
+      alignSystemFlyouts: readBool('alignSystemFlyouts', true),
+      enableHoverTooltip: readBool('enableHoverTooltip', true),
+      useLiquidTray: readBool('useLiquidTray', true),
+      clashApiUrl: (map['clashApiUrl'] as String?)?.trim().isNotEmpty == true
+          ? (map['clashApiUrl'] as String).trim()
+          : '127.0.0.1:9097',
+      clashSecret: (map['clashSecret'] as String?) ?? 'set-your-secret',
+    );
+  }
+
+  static GlassTuningConfig tryParseJson(String raw) {
+    if (raw.trim().isEmpty) {
+      return const GlassTuningConfig();
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return GlassTuningConfig.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return GlassTuningConfig.fromJson(
+          decoded.map((k, v) => MapEntry(k.toString(), v)),
+        );
+      }
+    } catch (_) {}
+    return const GlassTuningConfig();
+  }
+
+  LiquidGlassSettings toBarSettings() {
+    final tint = isDarkGlass
+        ? Color.fromRGBO(22, 24, 30, tintAlpha)
+        : Color.fromRGBO(250, 250, 255, tintAlpha);
+
+    return LiquidGlassSettings(
+      visibility: 1.0,
+      glassColor: tint,
+      thickness: thickness,
+      blur: blur,
+      frost: frost,
+      frostOpacity: frost > 0 ? frostOpacity : 0.0,
+      frostClamp: isDarkGlass ? -0.42 : 0.36,
+      frostWeight: isDarkGlass ? 0.65 : 1.5,
+      blurWeight: isDarkGlass ? 2.0 : 0.9,
+      chromaticAberration: chromaticAberration,
+      lightAngle: math.pi * 0.5,
+      lightIntensity: lightIntensity,
+      ambientStrength: 0.06,
+      fresnelStrength: 0.75,
+      refractiveIndex: refractiveIndex,
+      saturation: saturation,
+      edgeAbsorption: 0.03,
+      rimShade: 0.55,
+      rimShadeEnds: 0.25,
+      rimLight: 1.0,
+      bodyShade: isDarkGlass ? 0.16 : 0.0,
+      lensModel: GlassLensModel.paraxial,
+      shadowElevation: 0.0,
+    );
+  }
+
+  LiquidGlassSettings toPopoverSettings() {
+    final tint = isDarkGlass
+        ? const Color.fromRGBO(24, 26, 34, 0.52)
+        : const Color.fromRGBO(250, 251, 255, 0.55);
+
+    return LiquidGlassSettings(
+      visibility: 1.0,
+      glassColor: tint,
+      thickness: math.max(thickness, 26.0),
+      blur: math.max(blur, 3.0),
+      frost: 12.0,
+      frostOpacity: 0.58,
+      frostClamp: isDarkGlass ? -0.45 : 0.40,
+      frostWeight: isDarkGlass ? 0.6 : 1.7,
+      blurWeight: isDarkGlass ? 2.2 : 0.85,
+      chromaticAberration: chromaticAberration,
+      lightAngle: math.pi * 0.5,
+      lightIntensity: lightIntensity,
+      ambientStrength: 0.08,
+      fresnelStrength: 0.85,
+      refractiveIndex: refractiveIndex,
+      saturation: 1.4,
+      edgeAbsorption: 0.035,
+      rimShade: 0.75,
+      rimShadeEnds: 0.25,
+      rimLight: 1.0,
+      bodyShade: isDarkGlass ? 0.22 : 0.0,
+      lensModel: GlassLensModel.paraxial,
+      shadowElevation: 0.0,
+    );
+  }
+
+  /// Lifted paraxial refractive lens settings for [LiquidTaskbarLensIndicator],
+  /// matching the iOS 27 `hero_row1.webp` `GlassTabBar.bottom` indicator look.
+  LiquidGlassSettings toIndicatorSettings() {
+    return LiquidGlassSettings.ios27Indicator.copyWith(
+      thickness: thickness.clamp(20.0, 42.0),
+      refractiveIndex:
+          (1.0 + (refractiveIndex - 1.0) * 0.85).clamp(1.16, 1.38),
+      chromaticAberration: chromaticAberration <= 0.001
+          ? 0.0
+          : math.max(0.12, chromaticAberration * 0.95),
+      lightIntensity: lightIntensity.clamp(0.0, 0.80),
+      saturation: (1.0 + (saturation - 1.0) * 0.55).clamp(1.0, 1.35),
+    );
+  }
+}
