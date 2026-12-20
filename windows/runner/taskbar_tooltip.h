@@ -20,6 +20,9 @@ class TaskbarTooltip {
   bool Initialize();
   void Shutdown();
 
+  HWND GetHandle() const { return hwnd_; }
+  void SetExcludeFromCapture(bool exclude);
+
   void Show(const std::wstring& text,
             int anchor_screen_x,
             int bar_top_screen_y,

@@ -1301,6 +1301,14 @@ bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
   LoadPinnedApps();
   tooltip_.Initialize();
 
+  if (capture_) {
+    capture_->SetBackendFallbackNotify(self_hwnd_, kWmCaptureBackendChanged);
+    std::vector<HWND> excluded;
+    if (self_hwnd_) excluded.push_back(self_hwnd_);
+    if (tooltip_.GetHandle()) excluded.push_back(tooltip_.GetHandle());
+    capture_->SetExcludedWindows(excluded);
+  }
+
   if (!engine->messenger()) {
     return false;
   }
@@ -1733,7 +1741,11 @@ void TaskbarShell::ApplyLayoutConfigFromJson(const std::string& json,
     QueueControlCenterRefresh();
   }
   if (root.GetBool("excludeFromCapture", &b_val)) {
-    SetExcludeFromCapture(b_val);
+    // Keep Magnification mode always screenshot-friendly with live refraction.
+    // Only honor legacy GDI toggle if Magnification is unavailable.
+    if (!capture_ || !capture_->IsUsingMagnification()) {
+      SetExcludeFromCapture(b_val);
+    }
   }
   if (apply_native_taskbar_toggle && !native_taskbar_hidden_) {
     SetNativeTaskbarHidden(true);
@@ -3722,22 +3734,45 @@ void TaskbarShell::SetNativeTaskbarHidden(bool hidden) {
   LayoutFloatingWindow(true);
 }
 
+void TaskbarShell::OnCaptureBackendChanged() {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  // Magnification degraded to GDI BitBlt at runtime: immediately apply
+  // WDA_EXCLUDEFROMCAPTURE to prevent self-capture glass mirror echo.
+  if (!capture_ || !capture_->IsUsingMagnification()) {
+    SetExcludeFromCapture(true);
+  }
+}
+
 void TaskbarShell::SetExcludeFromCapture(bool exclude) {
   exclude_from_capture_ = exclude;
   if (!self_hwnd_) {
     return;
   }
+  if (capture_ && capture_->IsUsingMagnification()) {
+    // Magnification excludes self_hwnd_ & tooltip_hwnd_ purely inside DWM for
+    // our own capture control, so both windows stay WDA_NONE (always visible
+    // to third-party screenshot/recording tools) while keeping live refraction.
+    SetWindowDisplayAffinity(self_hwnd_, WDA_NONE);
+    tooltip_.SetExcludeFromCapture(false);
+    capture_->SetScreenshotFrozen(false);
+    return;
+  }
   if (!exclude) {
-    // Capture ONE clean snapshot while WDA_EXCLUDEFROMCAPTURE is still active
-    // and freeze background capture BEFORE exposing the taskbar to screenshots,
-    // so screenshots capture the taskbar cleanly with zero glass mirror echo.
+    // Legacy GDI fallback screenshot-friendly mode: capture ONE clean snapshot
+    // while WDA_EXCLUDEFROMCAPTURE is still active and freeze background
+    // capture BEFORE exposing the taskbar to screenshots.
     SetWindowDisplayAffinity(self_hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    tooltip_.SetExcludeFromCapture(true);
     if (capture_) {
       capture_->CaptureFullSnapshotAndScreenshotFreeze();
     }
     SetWindowDisplayAffinity(self_hwnd_, WDA_NONE);
+    tooltip_.SetExcludeFromCapture(false);
   } else {
     SetWindowDisplayAffinity(self_hwnd_, WDA_EXCLUDEFROMCAPTURE);
+    tooltip_.SetExcludeFromCapture(true);
     if (capture_) {
       capture_->SetScreenshotFrozen(false);
     }
@@ -4020,20 +4055,22 @@ void TaskbarShell::UpdateFullscreenAutoHide() {
     }
   } else if (!fullscreen && hidden_for_fullscreen_) {
     hidden_for_fullscreen_ = false;
-    if (capture_) {
-      capture_->SetEnabled(true);
-    }
     ShowWindow(self_hwnd_, SW_SHOWNOACTIVATE);
     LayoutFloatingWindow(false);
+    if (capture_) {
+      capture_->SetEnabled(true);
+      capture_->NotifyTargetWindowShown();
+    }
   } else if (!fullscreen && !hidden_for_fullscreen_ &&
              !power_paused_.load(std::memory_order_acquire) &&
              !IsWindowVisible(self_hwnd_)) {
     // Self-heal if an external fullscreen mode switch hid our HWND.
-    if (capture_) {
-      capture_->SetEnabled(true);
-    }
     ShowWindow(self_hwnd_, SW_SHOWNOACTIVATE);
     LayoutFloatingWindow(false);
+    if (capture_) {
+      capture_->SetEnabled(true);
+      capture_->NotifyTargetWindowShown();
+    }
   }
 }
 

@@ -170,10 +170,10 @@ bool Win32Window::Create(const std::wstring& title,
   }
 
   if (is_frameless_overlay_) {
-    // Exclude from capture before showing so desktop capture never captures
-    // our own glass window (preventing feedback loops).
-    SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
-
+    // Keep WDA_NONE by default so external screenshot/recording tools can
+    // capture the taskbar when DesktopCapture uses the Magnification per-window
+    // filter backend. TaskbarShell applies WDA_EXCLUDEFROMCAPTURE automatically
+    // only if DesktopCapture degrades to GDI BitBlt.
     MARGINS margins = {-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(window, &margins);
     DWORD no_border = DWMWA_COLOR_NONE;

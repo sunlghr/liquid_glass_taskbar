@@ -50,6 +50,7 @@ class TaskbarShell {
   static constexpr UINT kWmSearchResultsUpdated = WM_APP + 20;
   static constexpr UINT kWmQueryElevated = WM_APP + 21;
   static constexpr UINT kWmFirstFrameReady = WM_APP + 22;
+  static constexpr UINT kWmCaptureBackendChanged = WM_APP + 23;
 
   static constexpr WPARAM kHotkeyWinX = 1;
   static constexpr WPARAM kHotkeyQuickSettings = 2;
@@ -103,6 +104,7 @@ class TaskbarShell {
   void OnTrayIconsUpdatedMessage();
   void OnRevealFrameReadyMessage();
   void OnSearchResultsUpdatedMessage();
+  void OnCaptureBackendChanged();
   void OnSessionLockChanged(bool locked);
   void OnDisplayStateChanged(bool display_on);
   bool AllowWindowActivation() const { return overlay_allows_focus_; }

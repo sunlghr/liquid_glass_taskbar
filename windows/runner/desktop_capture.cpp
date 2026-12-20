@@ -1,8 +1,18 @@
 #include "desktop_capture.h"
 
+#include <objbase.h>
+
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
+
+#include "process_elevation.h"
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
 
 namespace {
 
@@ -17,6 +27,11 @@ constexpr auto kSlowStaticInterval = std::chrono::milliseconds(150);
 constexpr auto kDeepIdleInterval = std::chrono::milliseconds(250);
 constexpr auto kPausedSleepInterval = std::chrono::milliseconds(160);
 constexpr uint64_t kActiveInteractionWindowMs = 5000;
+
+constexpr wchar_t kMagHostWindowClass[] = L"LiquidGlassMagHostWindow";
+constexpr int kMagMaxFilterWindows = 25;
+
+thread_local DesktopCapture* tls_mag_capture = nullptr;
 
 // Fast single-pass BGRA -> opaque RGBA conversion that simultaneously detects
 // whether any pixel differs from |prev| (optional), avoiding separate scratch
@@ -75,7 +90,87 @@ bool SwizzleBgraToRgbaAndDiff(const uint32_t* src,
   return changed;
 }
 
+bool SwizzleBgraToRgbaAndDiffStrided(const uint8_t* src,
+                                     size_t src_stride,
+                                     uint32_t* dst,
+                                     const uint32_t* prev,
+                                     int width,
+                                     int height) {
+  const size_t row_bytes = static_cast<size_t>(width) * 4u;
+  if (src_stride == row_bytes) {
+    return SwizzleBgraToRgbaAndDiff(
+        reinterpret_cast<const uint32_t*>(src), dst, prev,
+        static_cast<size_t>(width) * static_cast<size_t>(height));
+  }
+
+  bool changed = (prev == nullptr);
+  for (int y = 0; y < height; ++y) {
+    const auto* src_row =
+        reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(y) * src_stride);
+    uint32_t* dst_row = dst + static_cast<size_t>(y) * static_cast<size_t>(width);
+    const uint32_t* prev_row =
+        changed ? nullptr
+                : (prev + static_cast<size_t>(y) * static_cast<size_t>(width));
+    if (SwizzleBgraToRgbaAndDiff(src_row, dst_row, prev_row,
+                                 static_cast<size_t>(width))) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+RECT GetMonitorRectForWindow(HWND hwnd) {
+  HMONITOR mon =
+      hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+           : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (mon && GetMonitorInfoW(mon, &mi)) {
+    return mi.rcMonitor;
+  }
+  return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+}
+
 }  // namespace
+
+bool DesktopCapture::MagApi::Load() {
+  if (module) {
+    return init && uninit && set_window_source && set_window_filter_list &&
+           set_image_scaling_callback;
+  }
+  module = LoadLibraryW(L"Magnification.dll");
+  if (!module) {
+    return false;
+  }
+  init = reinterpret_cast<MagInitFn>(GetProcAddress(module, "MagInitialize"));
+  uninit =
+      reinterpret_cast<MagUninitFn>(GetProcAddress(module, "MagUninitialize"));
+  set_window_source = reinterpret_cast<MagSetWindowSourceFn>(
+      GetProcAddress(module, "MagSetWindowSource"));
+  set_window_filter_list = reinterpret_cast<MagSetWindowFilterListFn>(
+      GetProcAddress(module, "MagSetWindowFilterList"));
+  set_image_scaling_callback = reinterpret_cast<MagSetImageScalingCallbackFn>(
+      GetProcAddress(module, "MagSetImageScalingCallback"));
+
+  if (!init || !uninit || !set_window_source || !set_window_filter_list ||
+      !set_image_scaling_callback) {
+    Unload();
+    return false;
+  }
+  return true;
+}
+
+void DesktopCapture::MagApi::Unload() {
+  init = nullptr;
+  uninit = nullptr;
+  set_window_source = nullptr;
+  set_window_filter_list = nullptr;
+  set_image_scaling_callback = nullptr;
+  if (module) {
+    FreeLibrary(module);
+    module = nullptr;
+  }
+}
 
 bool DesktopCapture::DibSurface::Ensure(int w, int h) {
   if (w <= 0 || h <= 0) {
@@ -137,6 +232,44 @@ void DesktopCapture::DibSurface::Release() {
 
 DesktopCapture::~DesktopCapture() {
   Stop();
+}
+
+BOOL CALLBACK DesktopCapture::MagImageScalingThunk(
+    HWND /*hwnd*/,
+    void* srcdata,
+    MAGIMAGEHEADER srcheader,
+    void* /*destdata*/,
+    MAGIMAGEHEADER /*destheader*/,
+    RECT /*unclipped*/,
+    RECT /*clipped*/,
+    HRGN /*dirty*/) {
+  DesktopCapture* self = tls_mag_capture;
+  if (!self || !self->active_mag_sink_) {
+    return TRUE;
+  }
+  MagCaptureSink* sink = self->active_mag_sink_;
+  sink->callback_received = true;
+
+  if (!srcdata || !sink->dst || sink->expected_width <= 0 ||
+      sink->expected_height <= 0) {
+    return TRUE;
+  }
+  const int w = static_cast<int>(srcheader.width);
+  const int h = static_cast<int>(srcheader.height);
+  const size_t min_row_bytes = static_cast<size_t>(w) * 4u;
+  if (w != sink->expected_width || h != sink->expected_height ||
+      srcheader.stride < min_row_bytes ||
+      srcheader.cbSize <
+          static_cast<size_t>(srcheader.stride) * static_cast<size_t>(h)) {
+    return TRUE;
+  }
+
+  // Magnification.dll reports 32bpp BGRA pixel order on Windows DWM surfaces.
+  sink->changed = SwizzleBgraToRgbaAndDiffStrided(
+      static_cast<const uint8_t*>(srcdata),
+      static_cast<size_t>(srcheader.stride), sink->dst, sink->prev, w, h);
+  sink->format_valid = true;
+  return TRUE;
 }
 
 void DesktopCapture::ReleasePixelBufferCallback(void* context) {
@@ -263,6 +396,61 @@ void DesktopCapture::ClearOverlayConsumeNotify() {
   overlay_state_->notify_msg.store(0, std::memory_order_release);
 }
 
+void DesktopCapture::SetBackendFallbackNotify(HWND hwnd, UINT msg) {
+  fallback_notify_hwnd_.store(hwnd, std::memory_order_release);
+  fallback_notify_msg_.store(msg, std::memory_order_release);
+}
+
+void DesktopCapture::SetExcludedWindows(const std::vector<HWND>& hwnds) {
+  uint64_t target_epoch = 0;
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    excluded_hwnds_.clear();
+    for (HWND h : hwnds) {
+      if (h && std::find(excluded_hwnds_.begin(), excluded_hwnds_.end(), h) ==
+                   excluded_hwnds_.end()) {
+        excluded_hwnds_.push_back(h);
+      }
+    }
+    if (target_hwnd_ &&
+        std::find(excluded_hwnds_.begin(), excluded_hwnds_.end(),
+                  target_hwnd_) == excluded_hwnds_.end()) {
+      excluded_hwnds_.push_back(target_hwnd_);
+    }
+    target_epoch = ++filter_requested_epoch_;
+  }
+  wake_cv_.notify_one();
+
+  if (running_.load(std::memory_order_acquire) &&
+      using_magnification_.load(std::memory_order_acquire) &&
+      !shutting_down_.load(std::memory_order_acquire) &&
+      std::this_thread::get_id() != worker_thread_.get_id()) {
+    std::unique_lock<std::mutex> lock(geom_mutex_);
+    filter_applied_cv_.wait_for(
+        lock, std::chrono::milliseconds(150), [this, target_epoch]() {
+          return filter_applied_epoch_ >= target_epoch ||
+                 !running_.load(std::memory_order_acquire) ||
+                 shutting_down_.load(std::memory_order_acquire) ||
+                 !using_magnification_.load(std::memory_order_acquire);
+        });
+  }
+}
+
+void DesktopCapture::NotifyTargetWindowShown() {
+  if (!using_magnification_.load(std::memory_order_acquire) ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    ++filter_requested_epoch_;
+    geometry_dirty_ = true;
+  }
+  mag_verify_after_ms_.store(GetTickCount64() + 350, std::memory_order_release);
+  unchanged_streak_.store(0, std::memory_order_release);
+  wake_cv_.notify_one();
+}
+
 void DesktopCapture::UnregisterTextureCallback(void* user_data) {
   delete static_cast<std::weak_ptr<SharedState>*>(user_data);
 }
@@ -279,6 +467,20 @@ bool DesktopCapture::Start(FlutterDesktopTextureRegistrarRef registrar,
   target_hwnd_ = target_hwnd;
   margin_px_ = std::max(0, margin_px);
   shutting_down_.store(false, std::memory_order_release);
+  using_magnification_.store(false, std::memory_order_release);
+
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    excluded_hwnds_.clear();
+    excluded_hwnds_.push_back(target_hwnd_);
+    filter_requested_epoch_ = 0;
+    filter_applied_epoch_ = 0;
+    overlay_req_ = {};
+  }
+  {
+    std::lock_guard<std::mutex> lock(init_mutex_);
+    worker_initialized_ = false;
+  }
 
   bar_state_ = std::make_shared<SharedState>();
   overlay_state_ = std::make_shared<SharedState>();
@@ -339,12 +541,22 @@ bool DesktopCapture::Start(FlutterDesktopTextureRegistrarRef registrar,
 
   running_.store(true, std::memory_order_release);
   worker_thread_ = std::thread(&DesktopCapture::WorkerLoop, this);
+
+  // Wait briefly (~10-30 ms typical) for worker_thread_ to probe Magnification
+  // so callers know immediately whether per-window exclusion is active.
+  {
+    std::unique_lock<std::mutex> lock(init_mutex_);
+    init_cv_.wait_for(lock, std::chrono::milliseconds(1500),
+                      [this]() { return worker_initialized_; });
+  }
   return true;
 }
 
 void DesktopCapture::Stop() {
   shutting_down_.store(true, std::memory_order_release);
   running_.store(false, std::memory_order_release);
+  fallback_notify_hwnd_.store(nullptr, std::memory_order_release);
+  fallback_notify_msg_.store(0, std::memory_order_release);
   if (bar_state_) {
     bar_state_->shutting_down.store(true, std::memory_order_release);
   }
@@ -354,10 +566,19 @@ void DesktopCapture::Stop() {
     overlay_state_->notify_msg.store(0, std::memory_order_release);
     overlay_state_->shutting_down.store(true, std::memory_order_release);
   }
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    overlay_req_.pending = false;
+    overlay_req_.completed = true;
+    overlay_req_.result_generation = 0;
+  }
   wake_cv_.notify_all();
+  overlay_req_cv_.notify_all();
+  filter_applied_cv_.notify_all();
   if (worker_thread_.joinable()) {
     worker_thread_.join();
   }
+  using_magnification_.store(false, std::memory_order_release);
 
   {
     std::lock_guard<std::mutex> cap_lock(capture_mutex_);
@@ -474,6 +695,8 @@ void DesktopCapture::SetPowerPaused(bool paused) {
     }
     unchanged_streak_.store(0, std::memory_order_release);
     wake_cv_.notify_one();
+  } else if (paused && !prev) {
+    wake_cv_.notify_one();
   }
 }
 
@@ -580,94 +803,8 @@ void DesktopCapture::CaptureFullSnapshotAndScreenshotFreeze() {
   }
 }
 
-uint64_t DesktopCapture::CaptureOverlaySnapshotAndFreeze(
-    int exclude_bottom_px,
-    const RECT* overlay_client_rect) {
-  if (shutting_down_.load(std::memory_order_acquire) ||
-      !running_.load(std::memory_order_acquire) ||
-      overlay_texture_id_ < 0 || !overlay_state_) {
-    return 0;
-  }
-
-  // Freeze the background live bar loop while an overlay is open.
-  overlay_frozen_.store(true, std::memory_order_release);
-
-  RECT client_rect{};
-  {
-    std::lock_guard<std::mutex> lock(geom_mutex_);
-    client_rect = target_client_rect_;
-  }
-  if (client_rect.right <= client_rect.left ||
-      client_rect.bottom <= client_rect.top) {
-    return 0;
-  }
-
-  HMONITOR mon = MonitorFromRect(&client_rect, MONITOR_DEFAULTTONEAREST);
-  MONITORINFOEXW mi{};
-  mi.cbSize = sizeof(mi);
-  RECT mon_rect{};
-  if (mon && GetMonitorInfoW(mon, &mi)) {
-    mon_rect = mi.rcMonitor;
-  } else {
-    mon_rect = {0, 0, GetSystemMetrics(SM_CXSCREEN),
-                GetSystemMetrics(SM_CYSCREEN)};
-  }
-
-  // Compute tightly-cropped screen rect for the active overlay (+ small edge
-  // blur padding), staying strictly ABOVE the bottom taskbar capsule so BitBlt
-  // never hits self_hwnd_'s bottom HRGN (zero WDA exclusion pass / flicker).
-  const int safe_bottom_screen =
-      std::max<int>(client_rect.top, client_rect.bottom - std::max(0, exclude_bottom_px));
-  RECT screen_cap{};
-  if (overlay_client_rect != nullptr) {
-    const int pad = std::min(margin_px_, 16);
-    screen_cap.left = client_rect.left + overlay_client_rect->left - pad;
-    screen_cap.top = client_rect.top + overlay_client_rect->top - pad;
-    screen_cap.right = client_rect.left + overlay_client_rect->right + pad;
-    screen_cap.bottom = client_rect.top + overlay_client_rect->bottom + pad;
-  } else {
-    screen_cap = RECT{client_rect.left, client_rect.top, client_rect.right,
-                      safe_bottom_screen};
-  }
-
-  screen_cap.left = std::clamp(screen_cap.left, mon_rect.left, mon_rect.right);
-  screen_cap.right =
-      std::clamp(screen_cap.right, screen_cap.left, mon_rect.right);
-  screen_cap.top = std::clamp(screen_cap.top, mon_rect.top, mon_rect.bottom);
-  const LONG bottom_limit =
-      std::min<LONG>(mon_rect.bottom,
-                     std::max<LONG>(screen_cap.top, safe_bottom_screen));
-  screen_cap.bottom =
-      std::clamp<LONG>(screen_cap.bottom, screen_cap.top, bottom_limit);
-
-  // Align overlay snapshot dimensions up to 32px buckets (within monitor &
-  // above-bar bounds) so repeated hovers / popups reuse the same ANGLE D3D11
-  // texture dimensions instead of thrashing TextureD3D allocations on 1-3px diffs.
-  if (overlay_client_rect != nullptr) {
-    const LONG cur_w = screen_cap.right - screen_cap.left;
-    const LONG cur_h = screen_cap.bottom - screen_cap.top;
-    const LONG target_w = ((cur_w + 31) / 32) * 32;
-    const LONG target_h = ((cur_h + 31) / 32) * 32;
-    if (target_w > cur_w) {
-      const LONG extra_w = target_w - cur_w;
-      const LONG add_r = std::min<LONG>(extra_w, mon_rect.right - screen_cap.right);
-      screen_cap.right += add_r;
-      const LONG rem_w = extra_w - add_r;
-      if (rem_w > 0) {
-        screen_cap.left = std::max<LONG>(mon_rect.left, screen_cap.left - rem_w);
-      }
-    }
-    if (target_h > cur_h) {
-      const LONG extra_h = target_h - cur_h;
-      const LONG add_t = std::min<LONG>(extra_h, screen_cap.top - mon_rect.top);
-      screen_cap.top -= add_t;
-      const LONG rem_h = extra_h - add_t;
-      if (rem_h > 0) {
-        screen_cap.bottom = std::min<LONG>(bottom_limit, screen_cap.bottom + rem_h);
-      }
-    }
-  }
-
+uint64_t DesktopCapture::PublishOverlayViaGdi(const RECT& screen_cap,
+                                              const RECT& client_rect) {
   const int width = screen_cap.right - screen_cap.left;
   const int height = screen_cap.bottom - screen_cap.top;
   if (width <= 0 || height <= 0 || width > 8192 || height > 4096) {
@@ -726,6 +863,135 @@ uint64_t DesktopCapture::CaptureOverlaySnapshotAndFreeze(
         registrar_, overlay_texture_id_);
   }
   return gen;
+}
+
+uint64_t DesktopCapture::CaptureOverlaySnapshotAndFreeze(
+    int exclude_bottom_px,
+    const RECT* overlay_client_rect) {
+  if (shutting_down_.load(std::memory_order_acquire) ||
+      !running_.load(std::memory_order_acquire) ||
+      overlay_texture_id_ < 0 || !overlay_state_) {
+    return 0;
+  }
+
+  // Freeze the background live bar loop while an overlay is open.
+  overlay_frozen_.store(true, std::memory_order_release);
+
+  RECT client_rect{};
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    client_rect = target_client_rect_;
+  }
+  if (client_rect.right <= client_rect.left ||
+      client_rect.bottom <= client_rect.top) {
+    return 0;
+  }
+
+  HMONITOR mon = MonitorFromRect(&client_rect, MONITOR_DEFAULTTONEAREST);
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  RECT mon_rect{};
+  if (mon && GetMonitorInfoW(mon, &mi)) {
+    mon_rect = mi.rcMonitor;
+  } else {
+    mon_rect = {0, 0, GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN)};
+  }
+
+  // Compute tightly-cropped screen rect for the active overlay (+ small edge
+  // blur padding), staying strictly ABOVE the bottom taskbar capsule.
+  const int safe_bottom_screen = std::max<int>(
+      client_rect.top, client_rect.bottom - std::max(0, exclude_bottom_px));
+  RECT screen_cap{};
+  if (overlay_client_rect != nullptr) {
+    const int pad = std::min(margin_px_, 16);
+    screen_cap.left = client_rect.left + overlay_client_rect->left - pad;
+    screen_cap.top = client_rect.top + overlay_client_rect->top - pad;
+    screen_cap.right = client_rect.left + overlay_client_rect->right + pad;
+    screen_cap.bottom = client_rect.top + overlay_client_rect->bottom + pad;
+  } else {
+    screen_cap = RECT{client_rect.left, client_rect.top, client_rect.right,
+                      safe_bottom_screen};
+  }
+
+  screen_cap.left = std::clamp(screen_cap.left, mon_rect.left, mon_rect.right);
+  screen_cap.right =
+      std::clamp(screen_cap.right, screen_cap.left, mon_rect.right);
+  screen_cap.top = std::clamp(screen_cap.top, mon_rect.top, mon_rect.bottom);
+  const LONG bottom_limit = std::min<LONG>(
+      mon_rect.bottom, std::max<LONG>(screen_cap.top, safe_bottom_screen));
+  screen_cap.bottom =
+      std::clamp<LONG>(screen_cap.bottom, screen_cap.top, bottom_limit);
+
+  // Align overlay snapshot dimensions up to 32px buckets (within monitor &
+  // above-bar bounds) so repeated hovers / popups reuse the same ANGLE D3D11
+  // texture dimensions instead of thrashing TextureD3D allocations on 1-3px diffs.
+  if (overlay_client_rect != nullptr) {
+    const LONG cur_w = screen_cap.right - screen_cap.left;
+    const LONG cur_h = screen_cap.bottom - screen_cap.top;
+    const LONG target_w = ((cur_w + 31) / 32) * 32;
+    const LONG target_h = ((cur_h + 31) / 32) * 32;
+    if (target_w > cur_w) {
+      const LONG extra_w = target_w - cur_w;
+      const LONG add_r =
+          std::min<LONG>(extra_w, mon_rect.right - screen_cap.right);
+      screen_cap.right += add_r;
+      const LONG rem_w = extra_w - add_r;
+      if (rem_w > 0) {
+        screen_cap.left =
+            std::max<LONG>(mon_rect.left, screen_cap.left - rem_w);
+      }
+    }
+    if (target_h > cur_h) {
+      const LONG extra_h = target_h - cur_h;
+      const LONG add_t =
+          std::min<LONG>(extra_h, screen_cap.top - mon_rect.top);
+      screen_cap.top -= add_t;
+      const LONG rem_h = extra_h - add_t;
+      if (rem_h > 0) {
+        screen_cap.bottom =
+            std::min<LONG>(bottom_limit, screen_cap.bottom + rem_h);
+      }
+    }
+  }
+
+  const int width = screen_cap.right - screen_cap.left;
+  const int height = screen_cap.bottom - screen_cap.top;
+  if (width <= 0 || height <= 0 || width > 8192 || height > 4096) {
+    return 0;
+  }
+
+  // In Magnification mode, dispatch the snapshot to the Magnifier worker thread
+  // (~4 ms) so self_hwnd_ (WDA_NONE) is cleanly excluded by DWM without risking
+  // cross-thread Magnification API calls.
+  if (using_magnification_.load(std::memory_order_acquire) &&
+      std::this_thread::get_id() != worker_thread_.get_id()) {
+    std::unique_lock<std::mutex> lock(geom_mutex_);
+    overlay_req_.screen_cap = screen_cap;
+    overlay_req_.monitor_rect = mon_rect;
+    overlay_req_.client_rect = client_rect;
+    overlay_req_.pending = true;
+    overlay_req_.completed = false;
+    overlay_req_.result_generation = 0;
+    lock.unlock();
+
+    wake_cv_.notify_one();
+
+    lock.lock();
+    const bool done = overlay_req_cv_.wait_for(
+        lock, std::chrono::milliseconds(300), [this]() {
+          return overlay_req_.completed ||
+                 shutting_down_.load(std::memory_order_acquire) ||
+                 !running_.load(std::memory_order_acquire);
+        });
+    if (done && overlay_req_.completed && overlay_req_.result_generation > 0) {
+      return overlay_req_.result_generation;
+    }
+    // Clear stale pending flag before falling back.
+    overlay_req_.pending = false;
+  }
+
+  return PublishOverlayViaGdi(screen_cap, client_rect);
 }
 
 void DesktopCapture::PublishOverlayPlaceholder() {
@@ -839,24 +1105,536 @@ DesktopCapture::AcquireBarFrameBuffer(size_t byte_count) {
   return fresh;
 }
 
-bool DesktopCapture::CaptureBarBitBlt(const BarCaptureGeometry& geom,
-                                      bool force_publish,
-                                      bool* out_changed) {
-  if (out_changed) *out_changed = false;
+void DesktopCapture::PumpWorkerMessages() {
+  MSG msg{};
+  while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+}
+
+bool DesktopCapture::RecreateMagControlOnWorker(int width, int height) {
+  if (!mag_host_hwnd_ || !IsWindow(mag_host_hwnd_) || !mag_initialized_) {
+    return false;
+  }
+  if (mag_hwnd_) {
+    DestroyWindow(mag_hwnd_);
+    mag_hwnd_ = nullptr;
+  }
+  mag_has_captured_once_ = false;
+
+  HINSTANCE hinst = GetModuleHandleW(nullptr);
+  // Deliberately omit MS_SHOWMAGNIFIEDCURSOR so the mouse cursor is never baked
+  // into the taskbar's glass backdrop.
+  mag_hwnd_ = CreateWindowW(WC_MAGNIFIERW, L"LiquidGlassMag",
+                            WS_CHILD | WS_VISIBLE, 0, 0, std::max(1, width),
+                            std::max(1, height), mag_host_hwnd_, nullptr, hinst,
+                            nullptr);
+  if (!mag_hwnd_) {
+    return false;
+  }
+  if (!mag_api_.set_image_scaling_callback(
+          mag_hwnd_, &DesktopCapture::MagImageScalingThunk)) {
+    DestroyWindow(mag_hwnd_);
+    mag_hwnd_ = nullptr;
+    return false;
+  }
+  return true;
+}
+
+bool DesktopCapture::ApplyMagFilterListOnWorker(bool force_recreate_control,
+                                                bool include_target_children) {
+  std::vector<HWND> list_copy;
+  uint64_t epoch = 0;
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    list_copy = excluded_hwnds_;
+    epoch = filter_requested_epoch_;
+  }
+
+  bool ok = false;
+  DWORD filter_err = 0;
+  int applied_count = 0;
+  if (mag_initialized_ && mag_host_hwnd_ && IsWindow(mag_host_hwnd_)) {
+    // Recreating the lightweight WC_MAGNIFIER child when updating the filter
+    // list after frames have already been captured guarantees zero-frame lag
+    // for newly excluded HWNDs (e.g. TaskbarTooltip or newly-shown taskbar).
+    if (force_recreate_control && mag_has_captured_once_) {
+      if (!RecreateMagControlOnWorker(std::max(64, mag_host_w_),
+                                      std::max(64, mag_host_h_))) {
+        return false;
+      }
+    }
+    if (mag_hwnd_ && IsWindow(mag_hwnd_)) {
+      HWND hwnds[kMagMaxFilterWindows]{};
+      int count = 0;
+      auto push_unique = [&](HWND h) {
+        if (!h || !IsWindow(h) || h == mag_host_hwnd_ || h == mag_hwnd_ ||
+            count >= kMagMaxFilterWindows) {
+          return;
+        }
+        for (int i = 0; i < count; ++i) {
+          if (hwnds[i] == h) return;
+        }
+        hwnds[count++] = h;
+      };
+      push_unique(target_hwnd_);
+      for (HWND h : list_copy) {
+        push_unique(h);
+      }
+      if (include_target_children && target_hwnd_ && IsWindow(target_hwnd_)) {
+        std::vector<HWND> children;
+        EnumChildWindows(
+            target_hwnd_,
+            [](HWND child, LPARAM lp) -> BOOL {
+              auto* out = reinterpret_cast<std::vector<HWND>*>(lp);
+              if (out) out->push_back(child);
+              return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&children));
+        for (HWND child : children) {
+          push_unique(child);
+        }
+      }
+
+      applied_count = count;
+      if (count > 0) {
+        SetLastError(0);
+        ok = mag_api_.set_window_filter_list(mag_hwnd_, MW_FILTERMODE_EXCLUDE,
+                                             count, hwnds) != FALSE;
+        filter_err = GetLastError();
+      }
+    }
+  }
+
+  {
+    char buf[200] = {};
+    std::snprintf(buf, sizeof(buf),
+                  "[Mag] ApplyFilter count=%d ok=%d err=%lu targetVis=%d children=%d",
+                  applied_count, ok ? 1 : 0, filter_err,
+                  (target_hwnd_ && IsWindowVisible(target_hwnd_)) ? 1 : 0,
+                  include_target_children ? 1 : 0);
+    process_elevation::LogRelaunchEvent(buf);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    if (epoch > filter_applied_epoch_) {
+      filter_applied_epoch_ = epoch;
+    }
+  }
+  filter_applied_cv_.notify_all();
+  return ok;
+}
+
+bool DesktopCapture::EnsureMagHostPlacementOnWorker(const RECT& monitor_rect,
+                                                    int width,
+                                                    int height) {
+  if (!mag_host_hwnd_ || !IsWindow(mag_host_hwnd_) || !mag_hwnd_ ||
+      !IsWindow(mag_hwnd_)) {
+    return false;
+  }
+
+  const int target_x = monitor_rect.left;
+  const int target_y = monitor_rect.top;
+  const int target_w = std::max(1, width);
+  const int target_h = std::max(1, height);
+
+  if (!mag_host_visible_ || mag_host_x_ != target_x ||
+      mag_host_y_ != target_y || mag_host_w_ != target_w ||
+      mag_host_h_ != target_h) {
+    SetWindowPos(mag_host_hwnd_, HWND_BOTTOM, target_x, target_y, target_w,
+                 target_h, SWP_NOACTIVATE);
+    SetWindowPos(mag_hwnd_, nullptr, 0, 0, target_w, target_h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (!mag_host_visible_) {
+      ShowWindow(mag_host_hwnd_, SW_SHOWNOACTIVATE);
+      mag_host_visible_ = true;
+    }
+    mag_host_x_ = target_x;
+    mag_host_y_ = target_y;
+    mag_host_w_ = target_w;
+    mag_host_h_ = target_h;
+  }
+  return true;
+}
+
+bool DesktopCapture::VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
+                                                const uint32_t* mag_rgba) {
+  if (mag_exclusion_verified_ || !mag_rgba || !target_hwnd_ ||
+      !IsWindowVisible(target_hwnd_)) {
+    return true;
+  }
+  const uint64_t verify_after =
+      mag_verify_after_ms_.load(std::memory_order_acquire);
+  const uint64_t now = GetTickCount64();
+  if (verify_after == 0 || now < verify_after) {
+    return true;
+  }
+
   const int width = geom.capture_rect.right - geom.capture_rect.left;
   const int height = geom.capture_rect.bottom - geom.capture_rect.top;
+  if (width <= 0 || height <= 0 || !bar_dib_.Ensure(width, height)) {
+    return true;
+  }
+
+  HDC screen_dc = GetDC(nullptr);
+  if (!screen_dc) {
+    return true;
+  }
+  const BOOL blt_ok = BitBlt(bar_dib_.mem_dc, 0, 0, width, height, screen_dc,
+                             geom.capture_rect.left, geom.capture_rect.top,
+                             SRCCOPY);
+  ReleaseDC(nullptr, screen_dc);
+  if (!blt_ok || !bar_dib_.bits) {
+    return true;
+  }
+
+  // Compare Mag output against external BitBlt inside the capsule body (where
+  // the WDA_NONE taskbar glass + icons are visibly drawn). If Magnification is
+  // properly excluding self_hwnd_, Mag sees the clean backdrop while BitBlt
+  // sees the rendered taskbar, producing a substantial pixel difference.
+  const int x0 = std::clamp(geom.margin_left + 8, 0, width);
+  const int x1 = std::clamp(width - geom.margin_right - 8, x0, width);
+  const int y0 = std::clamp(geom.margin_top + 6, 0, height);
+  const int y1 = std::clamp(height - geom.margin_bottom - 6, y0, height);
+  const auto* blt_bgra = static_cast<const uint32_t*>(bar_dib_.bits);
+
+  int sampled = 0;
+  int differed = 0;
+  for (int y = y0; y < y1; y += 2) {
+    for (int x = x0; x < x1; x += 2) {
+      ++sampled;
+      const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(width) +
+                         static_cast<size_t>(x);
+      const uint32_t bpx = blt_bgra[idx];
+      const uint32_t mpx = mag_rgba[idx];
+      const int br = static_cast<int>((bpx >> 16) & 0xFFu);
+      const int bg = static_cast<int>((bpx >> 8) & 0xFFu);
+      const int bb = static_cast<int>(bpx & 0xFFu);
+      const int mr = static_cast<int>(mpx & 0xFFu);
+      const int mg = static_cast<int>((mpx >> 8) & 0xFFu);
+      const int mb = static_cast<int>((mpx >> 16) & 0xFFu);
+      if (std::abs(br - mr) > 12 || std::abs(bg - mg) > 12 ||
+          std::abs(bb - mb) > 12) {
+        ++differed;
+      }
+    }
+  }
+  bar_dib_.Release();
+
+  if (sampled == 0) {
+    return true;
+  }
+  const double diff_pct = (100.0 * differed) / sampled;
+  {
+    char buf[200] = {};
+    std::snprintf(buf, sizeof(buf),
+                  "[Mag] exclusion check: diff=%.2f%% (%d/%d) includeChildren=%d",
+                  diff_pct, differed, sampled, mag_include_children_ ? 1 : 0);
+    process_elevation::LogRelaunchEvent(buf);
+  }
+
+  if (diff_pct >= 1.0) {
+    mag_exclusion_verified_ = true;
+    mag_leak_suspect_count_ = 0;
+    mag_verify_after_ms_.store(0, std::memory_order_release);
+    return true;
+  }
+
+  // Self-capture leak detected (Mag output matches external BitBlt including
+  // the visible taskbar). First try also excluding child HWNDs (FLUTTERVIEW);
+  // if that still leaks, degrade safely to GDI + WDA_EXCLUDEFROMCAPTURE.
+  ++mag_leak_suspect_count_;
+  if (!mag_include_children_) {
+    mag_include_children_ = true;
+    ApplyMagFilterListOnWorker(true, true);
+    mag_verify_after_ms_.store(GetTickCount64() + 250,
+                               std::memory_order_release);
+    return false;
+  }
+  if (mag_leak_suspect_count_ >= 2) {
+    process_elevation::LogRelaunchEvent(
+        "[Mag] self-capture leak persisted after child exclusion; degrading to GDI");
+    DegradeToGdiOnWorker();
+    return false;
+  }
+  mag_verify_after_ms_.store(GetTickCount64() + 250, std::memory_order_release);
+  return false;
+}
+
+bool DesktopCapture::CaptureRectViaMagOnWorker(const RECT& monitor_rect,
+                                               const RECT& screen_rect,
+                                               uint32_t* dst_rgba,
+                                               const uint32_t* prev_rgba,
+                                               bool* out_changed) {
+  if (out_changed) *out_changed = false;
+  if (!mag_initialized_ || !mag_hwnd_ || !dst_rgba) {
+    return false;
+  }
+
+  const int width = screen_rect.right - screen_rect.left;
+  const int height = screen_rect.bottom - screen_rect.top;
   if (width <= 0 || height <= 0 || width > 8192 || height > 4096) {
     return false;
   }
 
-  std::lock_guard<std::mutex> cap_lock(capture_mutex_);
-  if (overlay_frozen_.load(std::memory_order_acquire) ||
-      screenshot_frozen_.load(std::memory_order_acquire) ||
-      power_paused_.load(std::memory_order_acquire) ||
-      shutting_down_.load(std::memory_order_acquire)) {
-    return true;
+  if (!EnsureMagHostPlacementOnWorker(monitor_rect, width, height)) {
+    return false;
   }
 
+  // Apply any pending excluded-window changes before capturing.
+  bool need_filter = false;
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    need_filter = (filter_requested_epoch_ > filter_applied_epoch_);
+  }
+  if (need_filter) {
+    if (!ApplyMagFilterListOnWorker(true, mag_include_children_)) {
+      return false;
+    }
+  }
+
+  MagCaptureSink sink{};
+  sink.dst = dst_rgba;
+  sink.prev = prev_rgba;
+  sink.expected_width = width;
+  sink.expected_height = height;
+
+  struct SinkGuard {
+    DesktopCapture* self;
+    DesktopCapture* prev_tls;
+    MagCaptureSink* prev_sink;
+    SinkGuard(DesktopCapture* s, MagCaptureSink* sk)
+        : self(s), prev_tls(tls_mag_capture), prev_sink(s->active_mag_sink_) {
+      tls_mag_capture = s;
+      s->active_mag_sink_ = sk;
+    }
+    ~SinkGuard() {
+      self->active_mag_sink_ = prev_sink;
+      tls_mag_capture = prev_tls;
+    }
+  } guard(this, &sink);
+
+  const BOOL src_ok = mag_api_.set_window_source(mag_hwnd_, screen_rect);
+  if (!src_ok || !sink.callback_received || !sink.format_valid) {
+    return false;
+  }
+
+  mag_has_captured_once_ = true;
+  mag_consecutive_failures_ = 0;
+  if (out_changed) {
+    *out_changed = sink.changed;
+  }
+  return true;
+}
+
+bool DesktopCapture::InitMagnificationOnWorker() {
+  ShutdownMagnificationOnWorker();
+  if (!mag_api_.Load()) {
+    return false;
+  }
+  if (!mag_api_.init()) {
+    mag_api_.Unload();
+    return false;
+  }
+  mag_initialized_ = true;
+
+  HINSTANCE hinst = GetModuleHandleW(nullptr);
+  WNDCLASSEXW existing{};
+  existing.cbSize = sizeof(existing);
+  if (!GetClassInfoExW(hinst, kMagHostWindowClass, &existing)) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = hinst;
+    wc.lpszClassName = kMagHostWindowClass;
+    RegisterClassExW(&wc);
+  }
+
+  const RECT mon_rect = GetMonitorRectForWindow(target_hwnd_);
+  constexpr int kInitSize = 64;
+  // Non-topmost, bottom-ordered, invisible (alpha=0), click-through tool window
+  // excluded from external capture. Only this invisible helper carries
+  // WDA_EXCLUDEFROMCAPTURE; the visible taskbar itself stays WDA_NONE.
+  mag_host_hwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      kMagHostWindowClass, L"", WS_POPUP, mon_rect.left, mon_rect.top,
+      kInitSize, kInitSize, nullptr, nullptr, hinst, nullptr);
+  if (!mag_host_hwnd_) {
+    ShutdownMagnificationOnWorker();
+    return false;
+  }
+
+  SetLayeredWindowAttributes(mag_host_hwnd_, 0, 0, LWA_ALPHA);
+  SetWindowDisplayAffinity(mag_host_hwnd_, WDA_EXCLUDEFROMCAPTURE);
+  SetWindowPos(mag_host_hwnd_, HWND_BOTTOM, mon_rect.left, mon_rect.top,
+               kInitSize, kInitSize, SWP_NOACTIVATE);
+  ShowWindow(mag_host_hwnd_, SW_SHOWNOACTIVATE);
+  mag_host_visible_ = true;
+  mag_host_x_ = mon_rect.left;
+  mag_host_y_ = mon_rect.top;
+  mag_host_w_ = kInitSize;
+  mag_host_h_ = kInitSize;
+
+  if (!RecreateMagControlOnWorker(kInitSize, kInitSize) ||
+      !ApplyMagFilterListOnWorker(false, false)) {
+    ShutdownMagnificationOnWorker();
+    return false;
+  }
+
+  // Self-test a tiny 64x64 capture to guarantee DWM actually invokes our
+  // scaling callback on this OS / display driver configuration.
+  std::vector<uint32_t> probe_rgba(static_cast<size_t>(kInitSize) * kInitSize);
+  RECT probe_rect{mon_rect.left, mon_rect.top, mon_rect.left + kInitSize,
+                  mon_rect.top + kInitSize};
+  bool probe_changed = false;
+  if (!CaptureRectViaMagOnWorker(mon_rect, probe_rect, probe_rgba.data(),
+                                 nullptr, &probe_changed)) {
+    ShutdownMagnificationOnWorker();
+    return false;
+  }
+
+  using_magnification_.store(true, std::memory_order_release);
+  return true;
+}
+
+void DesktopCapture::ShutdownMagnificationOnWorker() {
+  if (mag_hwnd_) {
+    DestroyWindow(mag_hwnd_);
+    mag_hwnd_ = nullptr;
+  }
+  if (mag_host_hwnd_) {
+    DestroyWindow(mag_host_hwnd_);
+    mag_host_hwnd_ = nullptr;
+  }
+  if (mag_initialized_ && mag_api_.uninit) {
+    mag_api_.uninit();
+  }
+  mag_initialized_ = false;
+  mag_has_captured_once_ = false;
+  mag_host_visible_ = false;
+  mag_include_children_ = false;
+  mag_exclusion_verified_ = false;
+  mag_leak_suspect_count_ = 0;
+  mag_verify_after_ms_.store(0, std::memory_order_release);
+  mag_host_x_ = 0;
+  mag_host_y_ = 0;
+  mag_host_w_ = 0;
+  mag_host_h_ = 0;
+  mag_consecutive_failures_ = 0;
+  mag_api_.Unload();
+}
+
+void DesktopCapture::DegradeToGdiOnWorker() {
+  const bool was_mag =
+      using_magnification_.exchange(false, std::memory_order_acq_rel);
+  ShutdownMagnificationOnWorker();
+  filter_applied_cv_.notify_all();
+  if (was_mag) {
+    HWND notify_hwnd = fallback_notify_hwnd_.load(std::memory_order_acquire);
+    UINT notify_msg = fallback_notify_msg_.load(std::memory_order_acquire);
+    if (notify_hwnd && notify_msg != 0 && IsWindow(notify_hwnd)) {
+      PostMessageW(notify_hwnd, notify_msg, 0, 0);
+    }
+  }
+}
+
+void DesktopCapture::HandleMagFailureOnWorker() {
+  ++mag_consecutive_failures_;
+  if (mag_consecutive_failures_ == 3) {
+    // Attempt one clean control recovery (handles DWM restarts / mode resets).
+    if (!RecreateMagControlOnWorker(std::max(64, mag_host_w_),
+                                    std::max(64, mag_host_h_)) ||
+        !ApplyMagFilterListOnWorker(false, mag_include_children_)) {
+      DegradeToGdiOnWorker();
+    }
+  } else if (mag_consecutive_failures_ >= 5) {
+    DegradeToGdiOnWorker();
+  }
+}
+
+void DesktopCapture::ProcessOverlayRequestOnWorker(OverlayCaptureRequest& req) {
+  const int width = req.screen_cap.right - req.screen_cap.left;
+  const int height = req.screen_cap.bottom - req.screen_cap.top;
+  uint64_t gen = 0;
+
+  if (width > 0 && height > 0 && width <= 8192 && height <= 4096 &&
+      overlay_state_ && overlay_texture_id_ >= 0 &&
+      !shutting_down_.load(std::memory_order_acquire)) {
+    if (using_magnification_.load(std::memory_order_acquire)) {
+      const size_t pixel_count =
+          static_cast<size_t>(width) * static_cast<size_t>(height);
+      auto frame = std::make_shared<FrameBuffer>();
+      frame->width = static_cast<size_t>(width);
+      frame->height = static_cast<size_t>(height);
+      frame->pixels.resize(pixel_count * 4u);
+
+      bool dummy_changed = false;
+      bool ok = CaptureRectViaMagOnWorker(
+          req.monitor_rect, req.screen_cap,
+          reinterpret_cast<uint32_t*>(frame->pixels.data()), nullptr,
+          &dummy_changed);
+      if (!ok) {
+        // Retry once after rebuilding the Magnifier control.
+        if (RecreateMagControlOnWorker(width, height) &&
+            ApplyMagFilterListOnWorker(false, mag_include_children_)) {
+          ok = CaptureRectViaMagOnWorker(
+              req.monitor_rect, req.screen_cap,
+              reinterpret_cast<uint32_t*>(frame->pixels.data()), nullptr,
+              &dummy_changed);
+        }
+      }
+      if (ok) {
+        gen = next_overlay_generation_.fetch_add(1, std::memory_order_acq_rel) +
+              1;
+        frame->generation = gen;
+        {
+          std::lock_guard<std::mutex> lock(geom_mutex_);
+          current_metrics_.overlay_texture_id = overlay_texture_id_;
+          current_metrics_.overlay_origin_x =
+              req.screen_cap.left - req.client_rect.left;
+          current_metrics_.overlay_origin_y =
+              req.screen_cap.top - req.client_rect.top;
+          current_metrics_.overlay_width = width;
+          current_metrics_.overlay_height = height;
+        }
+        {
+          std::lock_guard<std::mutex> lock(overlay_state_->mutex);
+          if (overlay_state_->alive &&
+              !overlay_state_->shutting_down.load(std::memory_order_acquire)) {
+            overlay_state_->latest_frame = std::move(frame);
+          }
+        }
+        if (registrar_ && overlay_texture_id_ >= 0 &&
+            !shutting_down_.load(std::memory_order_acquire)) {
+          FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+              registrar_, overlay_texture_id_);
+        }
+      } else {
+        DegradeToGdiOnWorker();
+      }
+    }
+
+    if (gen == 0 && !using_magnification_.load(std::memory_order_acquire)) {
+      gen = PublishOverlayViaGdi(req.screen_cap, req.client_rect);
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    overlay_req_.pending = false;
+    overlay_req_.completed = true;
+    overlay_req_.result_generation = gen;
+  }
+  overlay_req_cv_.notify_all();
+}
+
+bool DesktopCapture::CaptureBarBitBltLocked(const BarCaptureGeometry& geom,
+                                            bool force_publish,
+                                            bool* out_changed) {
+  const int width = geom.capture_rect.right - geom.capture_rect.left;
+  const int height = geom.capture_rect.bottom - geom.capture_rect.top;
   if (!bar_dib_.Ensure(width, height)) {
     return false;
   }
@@ -916,10 +1694,135 @@ bool DesktopCapture::CaptureBarBitBlt(const BarCaptureGeometry& geom,
   return true;
 }
 
+bool DesktopCapture::CaptureBarOnWorker(const BarCaptureGeometry& geom,
+                                        bool force_publish,
+                                        bool* out_changed) {
+  if (out_changed) *out_changed = false;
+  const int width = geom.capture_rect.right - geom.capture_rect.left;
+  const int height = geom.capture_rect.bottom - geom.capture_rect.top;
+  if (width <= 0 || height <= 0 || width > 8192 || height > 4096) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> cap_lock(capture_mutex_);
+  if (overlay_frozen_.load(std::memory_order_acquire) ||
+      screenshot_frozen_.load(std::memory_order_acquire) ||
+      power_paused_.load(std::memory_order_acquire) ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return true;
+  }
+
+  if (using_magnification_.load(std::memory_order_acquire)) {
+    const size_t pixel_count = static_cast<size_t>(width) * height;
+    const size_t byte_count = pixel_count * 4u;
+    auto frame = AcquireBarFrameBuffer(byte_count);
+
+    const uint32_t* prev_ptr = nullptr;
+    if (!force_publish && last_published_bar_frame_ &&
+        last_published_bar_frame_->width == static_cast<size_t>(width) &&
+        last_published_bar_frame_->height == static_cast<size_t>(height) &&
+        last_published_bar_frame_->pixels.size() == byte_count) {
+      prev_ptr = reinterpret_cast<const uint32_t*>(
+          last_published_bar_frame_->pixels.data());
+    }
+
+    bool changed = false;
+    if (CaptureRectViaMagOnWorker(
+            geom.monitor_rect, geom.capture_rect,
+            reinterpret_cast<uint32_t*>(frame->pixels.data()), prev_ptr,
+            &changed)) {
+      if (!mag_exclusion_verified_) {
+        if (!VerifyMagExclusionOnWorker(
+                geom,
+                reinterpret_cast<const uint32_t*>(frame->pixels.data()))) {
+          // Filter adjusted or degraded to GDI; skip publishing this leaked
+          // frame so the taskbar never flashes overexposed glass. If degraded,
+          // let the UI thread apply WDA_EXCLUDEFROMCAPTURE before the next tick.
+          return true;
+        }
+      }
+      if (!force_publish && !changed) {
+        return true;
+      }
+      if (out_changed) *out_changed = true;
+      frame->width = static_cast<size_t>(width);
+      frame->height = static_cast<size_t>(height);
+      frame->generation =
+          next_bar_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      last_published_bar_frame_ = frame;
+
+      if (bar_state_) {
+        std::lock_guard<std::mutex> lock(bar_state_->mutex);
+        if (bar_state_->alive &&
+            !bar_state_->shutting_down.load(std::memory_order_acquire)) {
+          bar_state_->latest_frame = std::move(frame);
+        }
+      }
+      if (registrar_ && texture_id_ >= 0 &&
+          !shutting_down_.load(std::memory_order_acquire)) {
+        FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+            registrar_, texture_id_);
+      }
+      return true;
+    }
+
+    HandleMagFailureOnWorker();
+    if (using_magnification_.load(std::memory_order_acquire)) {
+      // Transient DWM stall (e.g. mode transition); wait for next tick.
+      return false;
+    }
+    // Degraded to GDI; fall through to GDI capture below.
+  }
+
+  return CaptureBarBitBltLocked(geom, force_publish, out_changed);
+}
+
 void DesktopCapture::WorkerLoop() {
+  const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  InitMagnificationOnWorker();
+  {
+    std::lock_guard<std::mutex> lock(init_mutex_);
+    worker_initialized_ = true;
+  }
+  init_cv_.notify_all();
+
   bool trimmed_for_pause = false;
   while (running_.load(std::memory_order_acquire) &&
          !shutting_down_.load(std::memory_order_acquire)) {
+    PumpWorkerMessages();
+
+    // 1. Apply any pending excluded-window list updates promptly (even while
+    //    frozen/paused) so SetExcludedWindows() never stalls.
+    bool filter_pending = false;
+    {
+      std::lock_guard<std::mutex> lock(geom_mutex_);
+      filter_pending = (filter_requested_epoch_ > filter_applied_epoch_);
+    }
+    if (filter_pending) {
+      if (using_magnification_.load(std::memory_order_acquire)) {
+        ApplyMagFilterListOnWorker(true, mag_include_children_);
+      } else {
+        std::lock_guard<std::mutex> lock(geom_mutex_);
+        filter_applied_epoch_ = filter_requested_epoch_;
+        filter_applied_cv_.notify_all();
+      }
+    }
+
+    // 2. Service high-priority synchronous overlay snapshot requests before
+    //    checking overlay_frozen_.
+    OverlayCaptureRequest active_req{};
+    {
+      std::lock_guard<std::mutex> lock(geom_mutex_);
+      if (overlay_req_.pending) {
+        active_req = overlay_req_;
+        overlay_req_.pending = false;
+      }
+    }
+    if (active_req.pending) {
+      ProcessOverlayRequestOnWorker(active_req);
+      continue;
+    }
+
     const auto frame_start = std::chrono::steady_clock::now();
 
     const bool fully_paused =
@@ -928,6 +1831,9 @@ void DesktopCapture::WorkerLoop() {
     if (fully_paused ||
         overlay_frozen_.load(std::memory_order_acquire) ||
         screenshot_frozen_.load(std::memory_order_acquire)) {
+      // Never SW_HIDE mag_host_hwnd_: hiding a Magnification host can reset its
+      // DWM filter list on Windows 11, while leaving the alpha=0 bottom-ordered
+      // host idle (without calling MagSetWindowSource) consumes 0 CPU/GPU.
       // Release GDI DIB & spare ring buffers while hidden in fullscreen games
       // or during lock/screen-off so background footprint stays minimal.
       if (fully_paused && !trimmed_for_pause) {
@@ -946,6 +1852,8 @@ void DesktopCapture::WorkerLoop() {
       wake_cv_.wait_for(lock, kPausedSleepInterval, [this]() {
         return !running_.load(std::memory_order_acquire) ||
                shutting_down_.load(std::memory_order_acquire) ||
+               overlay_req_.pending ||
+               (filter_requested_epoch_ > filter_applied_epoch_) ||
                (enabled_.load(std::memory_order_acquire) &&
                 !power_paused_.load(std::memory_order_acquire) &&
                 !overlay_frozen_.load(std::memory_order_acquire) &&
@@ -969,7 +1877,7 @@ void DesktopCapture::WorkerLoop() {
         client_rect.bottom > client_rect.top) {
       const int bar_h = bar_height_px_.load(std::memory_order_acquire);
       BarCaptureGeometry geom = ComputeBarGeometry(client_rect, bar_h);
-      CaptureBarBitBlt(geom, force_publish, &changed);
+      CaptureBarOnWorker(geom, force_publish, &changed);
     }
 
     int streak = 0;
@@ -1003,8 +1911,15 @@ void DesktopCapture::WorkerLoop() {
     std::unique_lock<std::mutex> lock(geom_mutex_);
     wake_cv_.wait_for(lock, remaining, [this]() {
       return !running_.load(std::memory_order_acquire) ||
-             shutting_down_.load(std::memory_order_acquire) || geometry_dirty_;
+             shutting_down_.load(std::memory_order_acquire) ||
+             geometry_dirty_ || overlay_req_.pending ||
+             (filter_requested_epoch_ > filter_applied_epoch_);
     });
+  }
+
+  ShutdownMagnificationOnWorker();
+  if (SUCCEEDED(com_hr)) {
+    CoUninitialize();
   }
 
   std::lock_guard<std::mutex> cap_lock(capture_mutex_);

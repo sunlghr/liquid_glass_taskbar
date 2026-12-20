@@ -393,7 +393,7 @@ void main() {
     expect(find.text('隐藏原版 Windows 任务栏'), findsNothing);
     expect(find.text('系统菜单对齐点击位置'), findsNothing);
     expect(find.text('液态玻璃系统托盘'), findsNothing);
-    expect(find.text('捕获时剔除自身窗口'), findsOneWidget);
+    expect(find.text('捕获时剔除自身窗口'), findsNothing);
     expect(find.text('Clash Verge Rev 外部控制'), findsNothing);
     await tester.scrollUntilVisible(
       find.text('Everything 搜索'),

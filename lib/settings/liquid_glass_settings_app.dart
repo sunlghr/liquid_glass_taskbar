@@ -76,7 +76,7 @@ const List<_SidebarGroup> _kSidebarGroups = [
       _SidebarEntry(
         section: _SettingsSection.desktop,
         title: '桌面集成',
-        subtitle: '捕获、搜索与代理控制',
+        subtitle: '搜索与代理控制',
       ),
       _SidebarEntry(
         section: _SettingsSection.startup,
@@ -1177,26 +1177,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
 
   List<Widget> _buildDesktopSection(bool isDark, Color fg, Color subFg) {
     return [
-      _SectionTitle('桌面与系统集成', subFg),
-      const SizedBox(height: 10),
-      _GlassSurfaceCard(
-        isDark: isDark,
-        children: [
-          _SwitchRow(
-            title: '捕获时剔除自身窗口',
-            subtitle: '关闭后允许截屏捕获任务栏，并冻结背景以防重影',
-            value: _config.excludeFromCapture,
-            isDark: isDark,
-            fg: fg,
-            subFg: subFg,
-            onChanged: (v) => _updateConfig(
-              _config.copyWith(excludeFromCapture: v),
-              immediate: true,
-            ),
-          ),
-        ],
-      ),
-      const SizedBox(height: 22),
       _SectionTitle('Everything 搜索', subFg),
       const SizedBox(height: 10),
       _GlassSurfaceCard(

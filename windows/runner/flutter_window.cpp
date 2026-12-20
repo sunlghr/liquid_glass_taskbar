@@ -165,6 +165,9 @@ void FlutterWindow::RevealWindowOnce() {
   window_shown_ = true;
   KillTimer(GetHandle(), kFirstFrameShowTimerId);
   this->Show();
+  if (desktop_capture_) {
+    desktop_capture_->NotifyTargetWindowShown();
+  }
 }
 
 void FlutterWindow::SetupSettingsChannel() {
@@ -1002,6 +1005,13 @@ FlutterWindow::MessageHandler(HWND hwnd,
       case TaskbarShell::kWmSearchResultsUpdated:
         if (taskbar_shell_) {
           taskbar_shell_->OnSearchResultsUpdatedMessage();
+          return 0;
+        }
+        break;
+
+      case TaskbarShell::kWmCaptureBackendChanged:
+        if (taskbar_shell_) {
+          taskbar_shell_->OnCaptureBackendChanged();
           return 0;
         }
         break;

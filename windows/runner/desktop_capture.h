@@ -2,6 +2,7 @@
 #define RUNNER_DESKTOP_CAPTURE_H_
 
 #include <flutter_texture_registrar.h>
+#include <magnification.h>
 #include <windows.h>
 
 #include <array>
@@ -31,13 +32,22 @@ struct BackdropCaptureMetrics {
   int overlay_height = 0;
 };
 
-// Dual-texture DWM desktop capture engine:
-// 1. Compact live bottom-bar texture (only bar height + refraction margin,
-//    ~1 MB instead of ~10 MB) updated via a zero-allocation 3-slot ring buffer,
-//    single-pass BGRA->RGBA swizzle+diff, and adaptive frame pacing
-//    (20 FPS active -> 6.7 FPS -> 4 FPS static backoff; 0 FPS when locked/off).
-// 2. On-demand tightly-cropped overlay snapshot texture allocated solely for
-//    the active popup's bounding rect and released back to 1x1 on close.
+// Dual-texture DWM desktop capture engine with two backends:
+// 1. Primary backend: Windows Magnification API (MagSetWindowFilterList +
+//    MagSetImageScalingCallback) loaded dynamically from Magnification.dll.
+//    Excludes only the taskbar + tooltip HWNDs inside DWM composition while
+//    keeping those windows WDA_NONE so external screenshot/recording tools can
+//    capture the taskbar at any time without freezing live refraction.
+// 2. Fallback backend: GDI BitBlt (used automatically if Magnification.dll is
+//    unavailable or stops producing frames, paired with WDA_EXCLUDEFROMCAPTURE).
+//
+// Texture layout:
+// - Compact live bottom-bar texture (bar height + refraction margin, ~1 MB)
+//   updated via a zero-allocation 3-slot ring buffer, single-pass BGRA->RGBA
+//   swizzle+diff, and adaptive frame pacing (20 -> 12.5 -> 6.7 -> 4 FPS; 0 FPS
+//   when locked/off/fullscreen).
+// - On-demand tightly-cropped overlay snapshot texture allocated solely for
+//   the active popup's bounding rect and released back to 1x1 on close.
 class DesktopCapture {
  public:
   DesktopCapture() = default;
@@ -47,12 +57,34 @@ class DesktopCapture {
   DesktopCapture& operator=(const DesktopCapture&) = delete;
 
   // Initializes both Flutter external textures and starts the capture thread.
+  // Waits briefly for the worker thread to probe the Magnification backend so
+  // IsUsingMagnification() is accurate immediately after Start() returns.
   bool Start(FlutterDesktopTextureRegistrarRef registrar,
              HWND target_hwnd,
              int margin_px = 24);
 
   // Stops the worker thread and unregisters both Flutter textures.
   void Stop();
+
+  // Returns true if the Magnification per-window exclusion backend is active.
+  bool IsUsingMagnification() const {
+    return using_magnification_.load(std::memory_order_acquire);
+  }
+
+  // Configures a one-shot Win32 PostMessage notification if the Magnification
+  // backend degrades to GDI at runtime so the owner can re-enable
+  // WDA_EXCLUDEFROMCAPTURE to prevent glass mirror echo.
+  void SetBackendFallbackNotify(HWND hwnd, UINT msg);
+
+  // Updates the list of top-level HWNDs excluded by the Magnification backend
+  // (e.g. main taskbar window + native tooltip window). Safe to call from the
+  // UI thread; waits briefly for the worker thread to apply the updated list.
+  void SetExcludedWindows(const std::vector<HWND>& hwnds);
+
+  // Notifies DesktopCapture that target_hwnd_ has just become visible (initial
+  // reveal or resume from fullscreen auto-hide) so Magnification can re-apply
+  // its filter list on the now-visible HWND and verify zero self-capture echo.
+  void NotifyTargetWindowShown();
 
   // Updates the target physical screen rectangle (client area of target_hwnd).
   void UpdateCaptureRect(const RECT& client_screen_rect);
@@ -76,9 +108,10 @@ class DesktopCapture {
   // Resets adaptive static backoff immediately (e.g. on window focus/move).
   void NotifyActivity();
 
-  // Takes ONE tightly-cropped synchronous GDI snapshot for the active overlay
-  // into |overlay_texture_id_| (never touching the bottom taskbar capsule) and
-  // freezes the background bar capture loop while the overlay is open.
+  // Takes ONE tightly-cropped synchronous snapshot for the active overlay
+  // into |overlay_texture_id_| and freezes the background bar capture loop
+  // while the overlay is open. In Magnification mode the capture executes on
+  // the worker thread (~4 ms) so Magnifier stays strictly single-threaded.
   // Returns the monotonic generation ID of the published overlay frame.
   uint64_t CaptureOverlaySnapshotAndFreeze(
       int exclude_bottom_px,
@@ -104,8 +137,9 @@ class DesktopCapture {
   // Resumes (false) or pauses (true) live bar capture around open overlays.
   void SetOverlayFrozen(bool frozen);
 
-  // Screenshot-friendly mode: captures one clean bar frame while
-  // WDA_EXCLUDEFROMCAPTURE is still active and keeps live capture frozen.
+  // Legacy GDI screenshot-friendly mode (only needed when Magnification is
+  // unavailable): captures one clean bar frame while WDA_EXCLUDEFROMCAPTURE is
+  // active and keeps live capture frozen.
   void CaptureFullSnapshotAndScreenshotFreeze();
   void SetScreenshotFrozen(bool frozen);
 
@@ -169,20 +203,91 @@ class DesktopCapture {
     int margin_bottom = 0;
   };
 
+  struct MagApi {
+    using MagInitFn = BOOL(WINAPI*)();
+    using MagUninitFn = BOOL(WINAPI*)();
+    using MagSetWindowSourceFn = BOOL(WINAPI*)(HWND, RECT);
+    using MagSetWindowFilterListFn = BOOL(WINAPI*)(HWND, DWORD, int, HWND*);
+    using MagSetImageScalingCallbackFn =
+        BOOL(WINAPI*)(HWND, MagImageScalingCallback);
+
+    HMODULE module = nullptr;
+    MagInitFn init = nullptr;
+    MagUninitFn uninit = nullptr;
+    MagSetWindowSourceFn set_window_source = nullptr;
+    MagSetWindowFilterListFn set_window_filter_list = nullptr;
+    MagSetImageScalingCallbackFn set_image_scaling_callback = nullptr;
+
+    bool Load();
+    void Unload();
+  };
+
+  struct MagCaptureSink {
+    uint32_t* dst = nullptr;
+    const uint32_t* prev = nullptr;
+    int expected_width = 0;
+    int expected_height = 0;
+    bool callback_received = false;
+    bool format_valid = false;
+    bool changed = false;
+  };
+
+  struct OverlayCaptureRequest {
+    RECT screen_cap{};
+    RECT monitor_rect{};
+    RECT client_rect{};
+    bool pending = false;
+    bool completed = false;
+    uint64_t result_generation = 0;
+  };
+
   static const FlutterDesktopPixelBuffer* CopyPixelBufferCallback(
       size_t width,
       size_t height,
       void* user_data);
   static void ReleasePixelBufferCallback(void* context);
   static void UnregisterTextureCallback(void* user_data);
+  static BOOL CALLBACK MagImageScalingThunk(HWND hwnd,
+                                            void* srcdata,
+                                            MAGIMAGEHEADER srcheader,
+                                            void* destdata,
+                                            MAGIMAGEHEADER destheader,
+                                            RECT unclipped,
+                                            RECT clipped,
+                                            HRGN dirty);
 
   void WorkerLoop();
+  void PumpWorkerMessages();
+  bool InitMagnificationOnWorker();
+  void ShutdownMagnificationOnWorker();
+  bool RecreateMagControlOnWorker(int width, int height);
+  bool ApplyMagFilterListOnWorker(bool force_recreate_control,
+                                  bool include_target_children);
+  bool EnsureMagHostPlacementOnWorker(const RECT& monitor_rect,
+                                      int width,
+                                      int height);
+  bool VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
+                                  const uint32_t* mag_rgba);
+  bool CaptureRectViaMagOnWorker(const RECT& monitor_rect,
+                                 const RECT& screen_rect,
+                                 uint32_t* dst_rgba,
+                                 const uint32_t* prev_rgba,
+                                 bool* out_changed);
+  void HandleMagFailureOnWorker();
+  void DegradeToGdiOnWorker();
+  bool CaptureBarOnWorker(const BarCaptureGeometry& geom,
+                          bool force_publish,
+                          bool* out_changed);
+  bool CaptureBarBitBltLocked(const BarCaptureGeometry& geom,
+                              bool force_publish,
+                              bool* out_changed);
+  uint64_t PublishOverlayViaGdi(const RECT& screen_cap,
+                                const RECT& client_rect);
+  void ProcessOverlayRequestOnWorker(OverlayCaptureRequest& req);
+
   BarCaptureGeometry ComputeBarGeometry(const RECT& client_rect,
                                         int bar_height_px) const;
   std::shared_ptr<FrameBuffer> AcquireBarFrameBuffer(size_t byte_count);
-  bool CaptureBarBitBlt(const BarCaptureGeometry& geom,
-                        bool force_publish,
-                        bool* out_changed);
   void PublishOverlayPlaceholder();
 
   FlutterDesktopTextureRegistrarRef registrar_ = nullptr;
@@ -201,9 +306,24 @@ class DesktopCapture {
 
   mutable std::mutex geom_mutex_;
   std::condition_variable wake_cv_;
+  std::condition_variable overlay_req_cv_;
+  std::condition_variable filter_applied_cv_;
   RECT target_client_rect_{};
   BackdropCaptureMetrics current_metrics_{};
   bool geometry_dirty_ = true;
+
+  std::vector<HWND> excluded_hwnds_;
+  uint64_t filter_requested_epoch_ = 0;
+  uint64_t filter_applied_epoch_ = 0;
+  OverlayCaptureRequest overlay_req_{};
+
+  std::mutex init_mutex_;
+  std::condition_variable init_cv_;
+  bool worker_initialized_ = false;
+
+  std::atomic<bool> using_magnification_{false};
+  std::atomic<HWND> fallback_notify_hwnd_{nullptr};
+  std::atomic<UINT> fallback_notify_msg_{0};
 
   std::atomic<bool> running_{false};
   std::atomic<bool> shutting_down_{false};
@@ -217,6 +337,24 @@ class DesktopCapture {
   std::atomic<uint64_t> next_bar_generation_{0};
   std::atomic<uint64_t> next_overlay_generation_{0};
   std::thread worker_thread_;
+
+  // Worker-thread-exclusive Magnification resources (never touched off-thread).
+  MagApi mag_api_{};
+  bool mag_initialized_ = false;
+  bool mag_has_captured_once_ = false;
+  bool mag_host_visible_ = false;
+  bool mag_include_children_ = false;
+  bool mag_exclusion_verified_ = false;
+  int mag_leak_suspect_count_ = 0;
+  std::atomic<uint64_t> mag_verify_after_ms_{0};
+  HWND mag_host_hwnd_ = nullptr;
+  HWND mag_hwnd_ = nullptr;
+  int mag_host_x_ = 0;
+  int mag_host_y_ = 0;
+  int mag_host_w_ = 0;
+  int mag_host_h_ = 0;
+  int mag_consecutive_failures_ = 0;
+  MagCaptureSink* active_mag_sink_ = nullptr;
 
   // Protects GDI DIB & reusable ring buffers.
   std::mutex capture_mutex_;

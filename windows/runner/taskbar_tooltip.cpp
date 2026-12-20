@@ -85,8 +85,18 @@ bool TaskbarTooltip::Initialize() {
     return false;
   }
 
-  SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
+  // Keep WDA_NONE by default so external screenshot tools can capture the
+  // tooltip pill when excluded via DesktopCapture's Magnification filter list.
+  SetWindowDisplayAffinity(hwnd_, WDA_NONE);
   return true;
+}
+
+void TaskbarTooltip::SetExcludeFromCapture(bool exclude) {
+  if (!hwnd_) {
+    return;
+  }
+  SetWindowDisplayAffinity(hwnd_,
+                           exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
 }
 
 void TaskbarTooltip::Shutdown() {
