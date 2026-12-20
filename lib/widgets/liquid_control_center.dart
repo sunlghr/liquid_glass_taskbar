@@ -243,8 +243,7 @@ class _LiquidControlCenterState extends State<LiquidControlCenter> {
                       cardBg: cardBg,
                       cardBorder: cardBorder,
                       accent: accent,
-                      onSelectMode: (mode) =>
-                          widget.onSelectClashMode?.call(mode),
+                      onSelectMode: widget.onSelectClashMode,
                     ),
                   ),
                 ],
@@ -546,23 +545,25 @@ class _ClashProxyModeTile extends StatelessWidget {
   final Color cardBg;
   final Color cardBorder;
   final Color accent;
-  final ValueChanged<String> onSelectMode;
+  final ValueChanged<String>? onSelectMode;
 
   @override
   Widget build(BuildContext context) {
+    final enabled = onSelectMode != null;
     final normalized = mode.toLowerCase();
-    final isActive = connected && normalized.isNotEmpty;
+    final isActive = enabled && connected && normalized.isNotEmpty;
     final bg = isActive ? accent.withValues(alpha: 0.14) : cardBg;
     final border = isActive ? accent.withValues(alpha: 0.42) : cardBorder;
 
     Widget buildPill(String id, String label) {
-      final selected = normalized == id;
+      final selected = enabled && normalized == id;
       return Expanded(
         child: MouseRegion(
-          cursor: SystemMouseCursors.click,
+          cursor:
+              enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: () => onSelectMode(id),
+            onTap: enabled ? () => onSelectMode!(id) : null,
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 160),
               curve: Curves.easeOutCubic,
@@ -590,61 +591,66 @@ class _ClashProxyModeTile extends StatelessWidget {
       );
     }
 
-    return Container(
-      height: 58,
-      padding: const EdgeInsets.fromLTRB(9, 6, 9, 6),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(15),
-        border: Border.all(color: border, width: 0.8),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Icon(
-                Icons.shield_outlined,
-                size: 13.5,
-                color: isActive ? accent : subFg,
-              ),
-              const SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  connected ? '代理模式' : '代理 · 未连接',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: fg,
-                    fontSize: 11.4,
-                    fontWeight: FontWeight.w600,
-                    height: 1.0,
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.52,
+      child: Container(
+        height: 58,
+        padding: const EdgeInsets.fromLTRB(9, 6, 9, 6),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(15),
+          border: Border.all(color: border, width: 0.8),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.shield_outlined,
+                  size: 13.5,
+                  color: isActive ? accent : subFg,
+                ),
+                const SizedBox(width: 5),
+                Expanded(
+                  child: Text(
+                    !enabled
+                        ? '代理 · 已停用'
+                        : (connected ? '代理模式' : '代理 · 未连接'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: fg,
+                      fontSize: 11.4,
+                      fontWeight: FontWeight.w600,
+                      height: 1.0,
+                    ),
                   ),
                 ),
-              ),
-              Container(
-                width: 6,
-                height: 6,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: connected
-                      ? const Color(0xFF22C55E)
-                      : subFg.withValues(alpha: 0.45),
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: (enabled && connected)
+                        ? const Color(0xFF22C55E)
+                        : subFg.withValues(alpha: 0.45),
+                  ),
                 ),
-              ),
-            ],
-          ),
-          Row(
-            children: [
-              buildPill('rule', '规则'),
-              const SizedBox(width: 4),
-              buildPill('global', '全局'),
-              const SizedBox(width: 4),
-              buildPill('direct', '直连'),
-            ],
-          ),
-        ],
+              ],
+            ),
+            Row(
+              children: [
+                buildPill('rule', '规则'),
+                const SizedBox(width: 4),
+                buildPill('global', '全局'),
+                const SizedBox(width: 4),
+                buildPill('direct', '直连'),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

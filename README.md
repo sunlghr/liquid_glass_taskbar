@@ -33,10 +33,10 @@
 - **音量弹窗与音频输出设备切换**（`liquid_volume_popup.dart`）
 - **系统托盘与溢出面板代理**（`system_tray_area.dart`、`liquid_tray_overflow.dart`、`tray_proxy.cpp`）
 - **Win+X 快捷菜单与右键菜单**（`liquid_winx_menu.dart`、`liquid_context_menu.dart`）
-- 支持隐藏原生任务栏（`hideNativeTaskbar`）、对齐系统浮窗（`alignSystemFlyouts`）、从截图采集排除（`excludeFromCapture`），以及可选对接本地 Clash API（默认仅占位地址，需用户自行配置）。
+- 支持隐藏原生任务栏（`hideNativeTaskbar`）、对齐系统浮窗（`alignSystemFlyouts`）、从截图采集排除（`excludeFromCapture`），以及通过全局快捷键联动 Clash Verge Rev 代理模式切换。
 
 ### 4. 独立设置面板与自解压安装器
-- 内置多风格设置界面（`lib/settings/liquid_glass_settings_app.dart`、`lib/settings/miuix_settings_app.dart`）。
+- 内置独立液态玻璃设置界面（`lib/settings/liquid_glass_settings_app.dart`）。
 - `installer/` 目录提供基于 C++ 的自解压安装器打包源码（`sfx_bootstrapper.cpp`、`pack_installer.cpp`）与安装界面（`lib/installer/liquid_glass_installer_app.dart`）。
 
 ---
@@ -90,7 +90,6 @@ windows/runner/
   taskbar_tooltip.*                     原生悬停提示
   installer_backend.*                   安装/卸载后端逻辑
 installer/                              自解压安装器（SFX）打包工具与引导源码
-packages/dynamic_color/                 本地覆盖依赖包
 assets/                                 图片与图标资源
 ```
 
@@ -99,4 +98,4 @@ assets/                                 图片与图标资源
 ## 仓库说明
 
 - 编译产物（`/build/`、`/dist/`）与本地开发缓存已在 [.gitignore](.gitignore) 中忽略。
-- 可选的 Clash API 配置默认值为占位地址（`127.0.0.1:9097`）与占位密钥（`set-your-secret`），不含任何真实凭据。
+- 控制中心代理模式切换仅通过全局快捷键触发 Clash Verge Rev（默认自动读取其 `verge.yaml` 快捷键配置，亦可在设置页自定义录制），不依赖外部控制 HTTP 接口或明文密钥。

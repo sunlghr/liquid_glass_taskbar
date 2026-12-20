@@ -9,6 +9,8 @@
 #include <utility>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "json_value.h"
+#include "shell_panels.h"
 
 namespace {
 
@@ -100,9 +102,10 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   if (mode_ == AppWindowMode::kSettings) {
-    const std::string cfg = TaskbarShell::LoadConfigJson();
-    if (cfg.find("\"isDarkGlass\":true") != std::string::npos ||
-        cfg.find("\"isDarkGlass\": true") != std::string::npos) {
+    lg_json::Value cfg_json;
+    bool is_dark_glass = false;
+    if (lg_json::Parse(TaskbarShell::LoadConfigJson(), &cfg_json) &&
+        cfg_json.GetBool("isDarkGlass", &is_dark_glass) && is_dark_glass) {
       SetDarkTitleBar(true);
     }
     SetupSettingsChannel();
@@ -167,6 +170,41 @@ void FlutterWindow::SetupSettingsChannel() {
           HWND taskbar =
               FindWindowW(nullptr, TaskbarShell::kTaskbarWindowTitle);
           result->Success(flutter::EncodableValue(taskbar != nullptr));
+          return;
+        }
+
+        if (method == "getClashHotkeys") {
+          auto state = settings_async_state_;
+          HWND hwnd = GetHandle();
+          std::thread([state, hwnd, res = std::move(result)]() mutable {
+            const auto info = shell_panels::QueryClashVergeHotkeyInfo();
+            flutter::EncodableMap map;
+            map[flutter::EncodableValue("clashRunning")] =
+                flutter::EncodableValue(info.clash_running);
+            map[flutter::EncodableValue("globalHotkeyEnabled")] =
+                flutter::EncodableValue(info.global_hotkey_enabled);
+            map[flutter::EncodableValue("ruleHotkey")] =
+                flutter::EncodableValue(info.rule_hotkey);
+            map[flutter::EncodableValue("globalHotkey")] =
+                flutter::EncodableValue(info.global_hotkey);
+            map[flutter::EncodableValue("directHotkey")] =
+                flutter::EncodableValue(info.direct_hotkey);
+            auto payload = flutter::EncodableValue(std::move(map));
+            if (!state || !state->alive.load(std::memory_order_acquire)) {
+              return;
+            }
+            {
+              std::lock_guard<std::mutex> lock(state->mutex);
+              if (!state->alive.load(std::memory_order_acquire)) {
+                return;
+              }
+              state->pending.push_back(
+                  PendingSettingsResult{std::move(res), std::move(payload)});
+            }
+            if (hwnd && IsWindow(hwnd)) {
+              PostMessageW(hwnd, kWmSettingsAsyncResult, 0, 0);
+            }
+          }).detach();
           return;
         }
 
@@ -237,14 +275,11 @@ void FlutterWindow::SetupSettingsChannel() {
           std::string json = ExtractStringMap(args, "json");
           if (!json.empty()) {
             TaskbarShell::SaveConfigJson(json);
-            if (json.find("\"isDarkGlass\":true") != std::string::npos ||
-                json.find("\"isDarkGlass\": true") != std::string::npos) {
-              SetDarkTitleBar(true);
-            } else if (json.find("\"isDarkGlass\":false") !=
-                           std::string::npos ||
-                       json.find("\"isDarkGlass\": false") !=
-                           std::string::npos) {
-              SetDarkTitleBar(false);
+            lg_json::Value cfg_json;
+            bool is_dark_glass = false;
+            if (lg_json::Parse(json, &cfg_json) &&
+                cfg_json.GetBool("isDarkGlass", &is_dark_glass)) {
+              SetDarkTitleBar(is_dark_glass);
             }
 
             if (HWND taskbar =

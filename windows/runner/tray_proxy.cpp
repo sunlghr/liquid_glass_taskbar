@@ -544,6 +544,7 @@ LRESULT TrayProxy::HandleMessage(HWND hwnd,
   if (message == WM_COPYDATA) {
     const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
     uint32_t tray_msg = UINT32_MAX;
+    bool is_tray_notify = false;
     if (cds && cds->dwData == 1 && cds->lpData && cds->cbData >= 32) {
       uint32_t sig = 0;
       std::memcpy(&sig, cds->lpData, sizeof(sig));
@@ -551,29 +552,38 @@ LRESULT TrayProxy::HandleMessage(HWND hwnd,
         std::memcpy(&tray_msg,
                     static_cast<const uint8_t*>(cds->lpData) + 4,
                     sizeof(tray_msg));
+        is_tray_notify = true;
       }
-      HandleTrayCopyData(cds);
     }
 
     // Transparently forward EVERY WM_COPYDATA to Explorer's genuine
-    // Shell_TrayWnd so native Windows tray, AppBars, and system icons stay
-    // 100% synchronized.
+    // Shell_TrayWnd FIRST so Explorer remains the authoritative source of
+    // truth for which (HWND, uID) / GUID icons actually exist. Apps such as
+    // Mister Download Manager periodically probe the shell with NIM_MODIFY /
+    // NIM_ADD calls that Explorer rejects (returning FALSE); forwarding first
+    // guarantees rejected probes never create phantom duplicate entries.
     if (!real_explorer_tray_ || !IsWindow(real_explorer_tray_)) {
       real_explorer_tray_ = FindRealExplorerTrayWnd(proxy_hwnd_);
     }
+
+    bool fwd_sent = false;
+    DWORD_PTR final_result = 0;
     if (real_explorer_tray_ && IsWindow(real_explorer_tray_)) {
       DWORD_PTR fwd_result = 0;
       if (SendMessageTimeoutW(real_explorer_tray_, WM_COPYDATA, wparam, lparam,
                               SMTO_ABORTIFHUNG | SMTO_NORMAL, 400,
                               &fwd_result)) {
+        fwd_sent = true;
+        final_result = fwd_result;
+
         // During our synthetic TaskbarCreated broadcast, Explorer never
         // crashed and still owns existing icons, so it rejects duplicate
         // NIM_ADD with FALSE (0). Convert that duplicate NIM_ADD into a
         // NIM_MODIFY refresh for Explorer so Explorer preserves pinned order
         // AND the calling app gets TRUE to proceed with NIM_SETVERSION/MODIFY.
-        if (fwd_result == 0 && tray_msg == NIM_ADD &&
-            GetTickCount64() <= synthetic_resync_until_ms_ && cds &&
-            cds->lpData && cds->cbData >= 32 && cds->cbData <= 65536) {
+        if (fwd_result == 0 && is_tray_notify && tray_msg == NIM_ADD &&
+            GetTickCount64() <= synthetic_resync_until_ms_ &&
+            cds->cbData <= 65536) {
           std::vector<uint8_t> mod_buf(
               static_cast<const uint8_t*>(cds->lpData),
               static_cast<const uint8_t*>(cds->lpData) + cds->cbData);
@@ -589,13 +599,21 @@ LRESULT TrayProxy::HandleMessage(HWND hwnd,
                                   SMTO_ABORTIFHUNG | SMTO_NORMAL, 400,
                                   &mod_result) &&
               mod_result != 0) {
-            return static_cast<LRESULT>(mod_result);
+            final_result = mod_result;
           }
         }
-        return static_cast<LRESULT>(fwd_result);
       }
     }
-    return TRUE;
+
+    if (is_tray_notify) {
+      const bool should_apply =
+          (tray_msg == NIM_DELETE) || !fwd_sent || (final_result != 0);
+      if (should_apply) {
+        HandleTrayCopyData(cds, fwd_sent && final_result != 0);
+      }
+    }
+
+    return fwd_sent ? static_cast<LRESULT>(final_result) : TRUE;
   }
 
   // Since proxy_hwnd_ stays pinned at Z-order #1 for Shell_TrayWnd, forward
@@ -618,7 +636,8 @@ LRESULT TrayProxy::HandleMessage(HWND hwnd,
   return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
-void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds) {
+void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds,
+                                   bool explorer_confirmed) {
   if (!cds || !cds->lpData || cds->cbData < 32) {
     return;
   }
@@ -693,8 +712,20 @@ void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds) {
   }
 
   auto it = find_item();
+  bool changed = false;
   if (it == items_.end()) {
     if (!target_hwnd) {
+      return;
+    }
+    // Never create a brand-new phantom entry from a bare NIM_MODIFY existence
+    // probe carrying no icon/tip/message/GUID flags (unless Explorer already
+    // confirmed an existing real icon and it carries at least one field).
+    const bool has_useful_flags =
+        (nid.uFlags & (NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_GUID)) != 0;
+    if (msg == NIM_MODIFY && !has_useful_flags && !explorer_confirmed) {
+      return;
+    }
+    if (msg == NIM_MODIFY && nid.uFlags == 0) {
       return;
     }
     TrayIconEntry entry{};
@@ -705,6 +736,7 @@ void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds) {
     entry.tooltip = ExtractFriendlyBaseName(entry.exe_path);
     items_.push_back(std::move(entry));
     it = std::prev(items_.end());
+    changed = true;
   }
 
   if (target_hwnd) {
@@ -718,10 +750,16 @@ void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds) {
     it->has_guid = true;
   }
   if (msg == NIM_ADD && (nid.uFlags & NIF_STATE) == 0) {
-    it->hidden = false;
+    if (it->hidden) {
+      it->hidden = false;
+      changed = true;
+    }
   }
   if ((nid.uFlags & NIF_MESSAGE) != 0) {
-    it->callback_msg = nid.uCallbackMessage;
+    if (it->callback_msg != nid.uCallbackMessage) {
+      it->callback_msg = nid.uCallbackMessage;
+      changed = true;
+    }
   }
   if ((nid.uFlags & NIF_TIP) != 0 &&
       effective_size >= offsetof(NotifyIconDataWire, szTip) + sizeof(wchar_t)) {
@@ -729,14 +767,19 @@ void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds) {
         127, (effective_size - offsetof(NotifyIconDataWire, szTip)) /
                  sizeof(wchar_t));
     std::wstring tip(nid.szTip, wcsnlen(nid.szTip, max_chars));
-    if (!tip.empty()) {
+    if (!tip.empty() && it->tooltip != tip) {
       it->tooltip = std::move(tip);
+      changed = true;
     }
   }
   if ((nid.uFlags & NIF_STATE) != 0 &&
       effective_size >= offsetof(NotifyIconDataWire, szInfo)) {
     if ((nid.dwStateMask & NIS_HIDDEN) != 0) {
-      it->hidden = (nid.dwState & NIS_HIDDEN) != 0;
+      const bool next_hidden = (nid.dwState & NIS_HIDDEN) != 0;
+      if (it->hidden != next_hidden) {
+        it->hidden = next_hidden;
+        changed = true;
+      }
     }
   }
   if ((nid.uFlags & NIF_ICON) != 0) {
@@ -749,6 +792,7 @@ void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds) {
         }
         it->hicon = cloned;
         it->icon_generation = next_icon_gen_++;
+        changed = true;
       }
     }
   }
@@ -758,7 +802,9 @@ void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds) {
   if (it->tooltip.empty()) {
     it->tooltip = ExtractFriendlyBaseName(it->exe_path);
   }
-  NotifyChanged();
+  if (changed) {
+    NotifyChanged();
+  }
 }
 
 void TrayProxy::PruneDeadItems() {

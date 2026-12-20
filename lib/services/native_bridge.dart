@@ -661,6 +661,17 @@ class NativeBridge {
     return false;
   }
 
+  Future<ClashHotkeyStatus> getClashHotkeys() async {
+    try {
+      final res = await _channel
+          .invokeMethod<Map<Object?, Object?>>('getClashHotkeys');
+      if (res != null) {
+        return ClashHotkeyStatus.fromMap(res);
+      }
+    } catch (_) {}
+    return const ClashHotkeyStatus();
+  }
+
   Future<StartupStatus> getStartupStatus() async {
     try {
       final res = await _channel

@@ -32,6 +32,21 @@ struct ControlCenterSnapshot {
   bool ac_online = true;
 };
 
+struct ClashHotkeyConfig {
+  bool enabled = true;
+  std::string rule_hotkey;    // Empty => auto-read clash_mode_rule from verge.yaml
+  std::string global_hotkey;  // Empty => auto-read clash_mode_global from verge.yaml
+  std::string direct_hotkey;  // Empty => auto-read clash_mode_direct from verge.yaml
+};
+
+struct ClashVergeHotkeyInfo {
+  bool clash_running = false;
+  bool global_hotkey_enabled = false;
+  std::string rule_hotkey;
+  std::string global_hotkey;
+  std::string direct_hotkey;
+};
+
 struct StartMenuAppEntry {
   std::wstring name;
   std::wstring shortcut_path;
@@ -41,15 +56,14 @@ struct StartMenuAppEntry {
 };
 
 ControlCenterSnapshot QueryControlCenterSnapshot(
-    const std::string& clash_api_url,
-    const std::string& clash_secret);
+    const ClashHotkeyConfig& clash_hotkeys);
 bool SetDefaultAudioOutputDevice(const std::wstring& device_id);
 bool DisconnectActiveWifi();
 bool SetWifiRadioEnabled(bool enabled);
 bool SetBluetoothRadioEnabled(bool enabled);
-bool SetClashProxyMode(const std::string& clash_api_url,
-                       const std::string& clash_secret,
+bool SetClashProxyMode(const ClashHotkeyConfig& clash_hotkeys,
                        const std::string& mode);
+ClashVergeHotkeyInfo QueryClashVergeHotkeyInfo();
 
 std::wstring QueryCurrentUserName();
 bool QueryWindowsUpdatePending();

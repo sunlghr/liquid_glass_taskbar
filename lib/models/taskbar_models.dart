@@ -238,6 +238,37 @@ class SystemStatus {
       updatePending == other.updatePending;
 }
 
+class ClashHotkeyStatus {
+  const ClashHotkeyStatus({
+    this.clashRunning = false,
+    this.globalHotkeyEnabled = false,
+    this.ruleHotkey = '',
+    this.globalHotkey = '',
+    this.directHotkey = '',
+  });
+
+  factory ClashHotkeyStatus.fromMap(Map<Object?, Object?> map) {
+    return ClashHotkeyStatus(
+      clashRunning: (map['clashRunning'] as bool?) ?? false,
+      globalHotkeyEnabled: (map['globalHotkeyEnabled'] as bool?) ?? false,
+      ruleHotkey: (map['ruleHotkey'] as String?) ?? '',
+      globalHotkey: (map['globalHotkey'] as String?) ?? '',
+      directHotkey: (map['directHotkey'] as String?) ?? '',
+    );
+  }
+
+  final bool clashRunning;
+  final bool globalHotkeyEnabled;
+  final String ruleHotkey;
+  final String globalHotkey;
+  final String directHotkey;
+
+  bool get hasAnyDetectedHotkey =>
+      ruleHotkey.isNotEmpty ||
+      globalHotkey.isNotEmpty ||
+      directHotkey.isNotEmpty;
+}
+
 class StartupStatus {
   const StartupStatus({
     this.enabled = false,
@@ -562,8 +593,10 @@ class GlassTuningConfig {
     this.alignSystemFlyouts = true,
     this.enableHoverTooltip = true,
     this.useLiquidTray = true,
-    this.clashApiUrl = '127.0.0.1:9097',
-    this.clashSecret = 'set-your-secret',
+    this.enableClashHotkeyControl = true,
+    this.clashHotkeyRule = '',
+    this.clashHotkeyGlobal = '',
+    this.clashHotkeyDirect = '',
   });
 
   // Basic layout
@@ -599,8 +632,10 @@ class GlassTuningConfig {
   final bool alignSystemFlyouts;
   final bool enableHoverTooltip;
   final bool useLiquidTray;
-  final String clashApiUrl;
-  final String clashSecret;
+  final bool enableClashHotkeyControl;
+  final String clashHotkeyRule;
+  final String clashHotkeyGlobal;
+  final String clashHotkeyDirect;
 
   double get slotWidth => (iconSize + 18.0 + iconSpacing).clamp(40.0, 72.0);
 
@@ -631,8 +666,10 @@ class GlassTuningConfig {
     bool? alignSystemFlyouts,
     bool? enableHoverTooltip,
     bool? useLiquidTray,
-    String? clashApiUrl,
-    String? clashSecret,
+    bool? enableClashHotkeyControl,
+    String? clashHotkeyRule,
+    String? clashHotkeyGlobal,
+    String? clashHotkeyDirect,
   }) {
     return GlassTuningConfig(
       autoWidth: autoWidth ?? this.autoWidth,
@@ -661,8 +698,11 @@ class GlassTuningConfig {
       alignSystemFlyouts: alignSystemFlyouts ?? this.alignSystemFlyouts,
       enableHoverTooltip: enableHoverTooltip ?? this.enableHoverTooltip,
       useLiquidTray: useLiquidTray ?? this.useLiquidTray,
-      clashApiUrl: clashApiUrl ?? this.clashApiUrl,
-      clashSecret: clashSecret ?? this.clashSecret,
+      enableClashHotkeyControl:
+          enableClashHotkeyControl ?? this.enableClashHotkeyControl,
+      clashHotkeyRule: clashHotkeyRule ?? this.clashHotkeyRule,
+      clashHotkeyGlobal: clashHotkeyGlobal ?? this.clashHotkeyGlobal,
+      clashHotkeyDirect: clashHotkeyDirect ?? this.clashHotkeyDirect,
     );
   }
 
@@ -750,8 +790,10 @@ class GlassTuningConfig {
         'alignSystemFlyouts': alignSystemFlyouts,
         'enableHoverTooltip': enableHoverTooltip,
         'useLiquidTray': useLiquidTray,
-        'clashApiUrl': clashApiUrl,
-        'clashSecret': clashSecret,
+        'enableClashHotkeyControl': enableClashHotkeyControl,
+        'clashHotkeyRule': clashHotkeyRule,
+        'clashHotkeyGlobal': clashHotkeyGlobal,
+        'clashHotkeyDirect': clashHotkeyDirect,
       };
 
   String toJsonString() => jsonEncode(toJson());
@@ -797,10 +839,10 @@ class GlassTuningConfig {
       alignSystemFlyouts: readBool('alignSystemFlyouts', true),
       enableHoverTooltip: readBool('enableHoverTooltip', true),
       useLiquidTray: readBool('useLiquidTray', true),
-      clashApiUrl: (map['clashApiUrl'] as String?)?.trim().isNotEmpty == true
-          ? (map['clashApiUrl'] as String).trim()
-          : '127.0.0.1:9097',
-      clashSecret: (map['clashSecret'] as String?) ?? 'set-your-secret',
+      enableClashHotkeyControl: readBool('enableClashHotkeyControl', true),
+      clashHotkeyRule: ((map['clashHotkeyRule'] as String?) ?? '').trim(),
+      clashHotkeyGlobal: ((map['clashHotkeyGlobal'] as String?) ?? '').trim(),
+      clashHotkeyDirect: ((map['clashHotkeyDirect'] as String?) ?? '').trim(),
     );
   }
 

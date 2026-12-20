@@ -70,7 +70,7 @@ class TrayProxy {
   LRESULT HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
   bool EnsureFrontOfExplorer(bool* out_explorer_restarted = nullptr);
   void BroadcastTaskbarCreated();
-  void HandleTrayCopyData(const COPYDATASTRUCT* cds);
+  void HandleTrayCopyData(const COPYDATASTRUCT* cds, bool explorer_confirmed);
   void PruneDeadItems();
   void NotifyChanged();
 

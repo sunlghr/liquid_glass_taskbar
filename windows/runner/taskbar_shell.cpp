@@ -8,6 +8,7 @@
 #include <objbase.h>
 
 #include "taskbar_shell.h"
+#include "json_value.h"
 #include "shell_panels.h"
 
 #include <dbghelp.h>
@@ -92,79 +93,6 @@ std::wstring GetConfigFilePath() {
 
 std::wstring GetPinnedAppsFilePath() {
   return GetAppDataDir() + L"\\pinned_apps.json";
-}
-
-std::string EscapeJsonString(const std::string& in) {
-  std::string out;
-  out.reserve(in.size() + 16);
-  for (unsigned char c : in) {
-    switch (c) {
-      case '\\':
-        out += "\\\\";
-        break;
-      case '"':
-        out += "\\\"";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (c >= 0x20) {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
-  }
-  return out;
-}
-
-bool ReadJsonStringAt(const std::string& json,
-                      size_t* pos,
-                      std::string* out) {
-  if (!pos || !out || *pos >= json.size() || json[*pos] != '"') {
-    return false;
-  }
-  ++(*pos);
-  std::string result;
-  while (*pos < json.size()) {
-    char c = json[(*pos)++];
-    if (c == '"') {
-      *out = std::move(result);
-      return true;
-    }
-    if (c == '\\' && *pos < json.size()) {
-      char esc = json[(*pos)++];
-      switch (esc) {
-        case '\\':
-          result.push_back('\\');
-          break;
-        case '"':
-          result.push_back('"');
-          break;
-        case 'n':
-          result.push_back('\n');
-          break;
-        case 'r':
-          result.push_back('\r');
-          break;
-        case 't':
-          result.push_back('\t');
-          break;
-        default:
-          result.push_back(esc);
-          break;
-      }
-    } else {
-      result.push_back(c);
-    }
-  }
-  return false;
 }
 
 std::wstring ResolveFriendlyAppName(const std::wstring& exe_path,
@@ -927,66 +855,6 @@ bool InvokeTrayChevronUiaOnMtaThread() {
   return false;
 }
 
-bool TryFindJsonValueStart(const std::string& json,
-                           const char* key,
-                           size_t* out_pos) {
-  const std::string quoted = std::string("\"") + key + "\"";
-  size_t pos = json.find(quoted);
-  while (pos != std::string::npos) {
-    size_t colon = pos + quoted.size();
-    while (colon < json.size() &&
-           std::isspace(static_cast<unsigned char>(json[colon]))) {
-      ++colon;
-    }
-    if (colon < json.size() && json[colon] == ':') {
-      size_t val = colon + 1;
-      while (val < json.size() &&
-             std::isspace(static_cast<unsigned char>(json[val]))) {
-        ++val;
-      }
-      if (val < json.size()) {
-        *out_pos = val;
-        return true;
-      }
-    }
-    pos = json.find(quoted, pos + quoted.size());
-  }
-  return false;
-}
-
-bool TryExtractJsonBool(const std::string& json, const char* key, bool* out) {
-  size_t val = 0;
-  if (!TryFindJsonValueStart(json, key, &val)) {
-    return false;
-  }
-  if (json.compare(val, 4, "true") == 0) {
-    *out = true;
-    return true;
-  }
-  if (json.compare(val, 5, "false") == 0) {
-    *out = false;
-    return true;
-  }
-  return false;
-}
-
-bool TryExtractJsonDouble(const std::string& json,
-                          const char* key,
-                          double* out) {
-  size_t val = 0;
-  if (!TryFindJsonValueStart(json, key, &val)) {
-    return false;
-  }
-  const char* start = json.c_str() + val;
-  char* end = nullptr;
-  double parsed = std::strtod(start, &end);
-  if (end == start) {
-    return false;
-  }
-  *out = parsed;
-  return true;
-}
-
 bool ExtractInt64Arg(const flutter::EncodableMap* args,
                      const char* key,
                      int64_t* out) {
@@ -1496,105 +1364,74 @@ void TaskbarShell::OnStatusUpdatedMessage() {
   }
 }
 
-namespace {
-
-bool TryExtractJsonStringField(const std::string& json,
-                               const char* key,
-                               std::string* out) {
-  if (!key || !out) return false;
-  const std::string needle = std::string("\"") + key + "\"";
-  size_t pos = json.find(needle);
-  if (pos == std::string::npos) return false;
-  pos = json.find(':', pos + needle.size());
-  if (pos == std::string::npos) return false;
-  ++pos;
-  while (pos < json.size() &&
-         std::isspace(static_cast<unsigned char>(json[pos]))) {
-    ++pos;
-  }
-  if (pos >= json.size() || json[pos] != '"') return false;
-  ++pos;
-  std::string result;
-  while (pos < json.size()) {
-    char ch = json[pos++];
-    if (ch == '\\' && pos < json.size()) {
-      char next = json[pos++];
-      if (next == '"' || next == '\\' || next == '/') {
-        result.push_back(next);
-      } else if (next == 'n') {
-        result.push_back('\n');
-      } else if (next == 'r') {
-        result.push_back('\r');
-      } else if (next == 't') {
-        result.push_back('\t');
-      } else {
-        result.push_back(next);
-      }
-      continue;
-    }
-    if (ch == '"') {
-      *out = std::move(result);
-      return true;
-    }
-    result.push_back(ch);
-  }
-  return false;
-}
-
-}  // namespace
-
 void TaskbarShell::ApplyLayoutConfigFromJson(const std::string& json,
                                              bool apply_native_taskbar_toggle) {
+  lg_json::Value root;
+  if (!lg_json::Parse(json, &root) || !root.IsObject()) {
+    LayoutFloatingWindow(true);
+    return;
+  }
+
   bool b_val = false;
   double d_val = 0.0;
   std::string s_val;
 
-  if (TryExtractJsonBool(json, "autoWidth", &b_val)) {
+  if (root.GetBool("autoWidth", &b_val)) {
     auto_width_ = b_val;
   }
-  if (TryExtractJsonDouble(json, "capsuleWidth", &d_val)) {
+  if (root.GetNumber("capsuleWidth", &d_val)) {
     custom_bar_width_logical_ =
         std::clamp(static_cast<int>(std::lround(d_val)), 680, 2400);
   }
-  if (TryExtractJsonDouble(json, "capsuleHeight", &d_val)) {
+  if (root.GetNumber("capsuleHeight", &d_val)) {
     base_bar_height_logical_ =
         std::clamp(static_cast<int>(std::lround(d_val)), 48, 74);
   }
-  if (TryExtractJsonDouble(json, "cornerRadius", &d_val)) {
+  if (root.GetNumber("cornerRadius", &d_val)) {
     bar_corner_radius_logical_ = std::clamp(d_val, 12.0, 32.0);
   }
-  if (TryExtractJsonDouble(json, "bottomMargin", &d_val)) {
+  if (root.GetNumber("bottomMargin", &d_val)) {
     bottom_margin_logical_ =
         std::clamp(static_cast<int>(std::lround(d_val)), 4, 36);
   }
-  if (TryExtractJsonBool(json, "alignSystemFlyouts", &b_val)) {
+  if (root.GetBool("alignSystemFlyouts", &b_val)) {
     align_system_flyouts_ = b_val;
   }
-  if (TryExtractJsonBool(json, "useLiquidTray", &b_val)) {
+  if (root.GetBool("useLiquidTray", &b_val)) {
     SetUseLiquidTray(b_val);
   }
   bool clash_cfg_changed = false;
   {
     std::lock_guard<std::mutex> lock(panel_mutex_);
-    if (TryExtractJsonStringField(json, "clashApiUrl", &s_val) &&
-        !s_val.empty() && s_val != clash_api_url_) {
-      clash_api_url_ = s_val;
+    if (root.GetBool("enableClashHotkeyControl", &b_val) &&
+        b_val != clash_hotkey_cfg_.enabled) {
+      clash_hotkey_cfg_.enabled = b_val;
       clash_cfg_changed = true;
     }
-    if (TryExtractJsonStringField(json, "clashSecret", &s_val) &&
-        s_val != clash_secret_) {
-      clash_secret_ = s_val;
+    if (root.GetString("clashHotkeyRule", &s_val) &&
+        s_val != clash_hotkey_cfg_.rule_hotkey) {
+      clash_hotkey_cfg_.rule_hotkey = s_val;
+      clash_cfg_changed = true;
+    }
+    if (root.GetString("clashHotkeyGlobal", &s_val) &&
+        s_val != clash_hotkey_cfg_.global_hotkey) {
+      clash_hotkey_cfg_.global_hotkey = s_val;
+      clash_cfg_changed = true;
+    }
+    if (root.GetString("clashHotkeyDirect", &s_val) &&
+        s_val != clash_hotkey_cfg_.direct_hotkey) {
+      clash_hotkey_cfg_.direct_hotkey = s_val;
       clash_cfg_changed = true;
     }
   }
   if (clash_cfg_changed) {
     QueueControlCenterRefresh();
   }
-  if (TryExtractJsonBool(json, "excludeFromCapture", &b_val)) {
+  if (root.GetBool("excludeFromCapture", &b_val)) {
     SetExcludeFromCapture(b_val);
   }
   if (apply_native_taskbar_toggle &&
-      TryExtractJsonBool(json, "hideNativeTaskbar", &b_val)) {
+      root.GetBool("hideNativeTaskbar", &b_val)) {
     SetNativeTaskbarHidden(b_val);
     return;  // SetNativeTaskbarHidden calls LayoutFloatingWindow(true).
   }
@@ -5765,48 +5602,19 @@ void TaskbarShell::LoadPinnedApps() {
   }
   content.resize(read_bytes);
 
-  size_t pos = 0;
-  while (pos < content.size()) {
-    size_t obj_start = content.find('{', pos);
-    if (obj_start == std::string::npos) {
-      break;
-    }
-    size_t obj_end = content.find('}', obj_start);
-    if (obj_end == std::string::npos) {
-      break;
-    }
+  lg_json::Value root;
+  if (!lg_json::Parse(content, &root) || !root.IsArray()) {
+    return;
+  }
 
+  for (const auto& item : root.AsArray()) {
+    if (!item.IsObject()) {
+      continue;
+    }
     std::string exe_utf8;
     std::string name_utf8;
-    size_t cursor = obj_start + 1;
-    while (cursor < obj_end) {
-      size_t q = content.find('"', cursor);
-      if (q == std::string::npos || q >= obj_end) {
-        break;
-      }
-      std::string key;
-      if (!ReadJsonStringAt(content, &q, &key)) {
-        break;
-      }
-      size_t colon = content.find(':', q);
-      if (colon == std::string::npos || colon >= obj_end) {
-        break;
-      }
-      size_t val_q = content.find('"', colon + 1);
-      if (val_q == std::string::npos || val_q >= obj_end) {
-        break;
-      }
-      std::string val;
-      if (!ReadJsonStringAt(content, &val_q, &val)) {
-        break;
-      }
-      if (key == "exe") {
-        exe_utf8 = std::move(val);
-      } else if (key == "name") {
-        name_utf8 = std::move(val);
-      }
-      cursor = val_q;
-    }
+    item.GetString("exe", &exe_utf8);
+    item.GetString("name", &name_utf8);
 
     if (!exe_utf8.empty()) {
       std::wstring exe_w = Utf8ToWide(exe_utf8);
@@ -5825,25 +5633,18 @@ void TaskbarShell::LoadPinnedApps() {
         pinned_apps_.push_back(std::move(entry));
       }
     }
-    pos = obj_end + 1;
   }
 }
 
 void TaskbarShell::SavePinnedApps() const {
-  std::string out = "[\n";
-  for (size_t i = 0; i < pinned_apps_.size(); ++i) {
-    const auto& pin = pinned_apps_[i];
-    out += "  {\"exe\":\"";
-    out += EscapeJsonString(WideToUtf8(pin.exe_path));
-    out += "\",\"name\":\"";
-    out += EscapeJsonString(WideToUtf8(pin.display_name));
-    out += "\"}";
-    if (i + 1 < pinned_apps_.size()) {
-      out += ",";
-    }
-    out += "\n";
+  lg_json::Value arr = lg_json::Value::Array();
+  for (const auto& pin : pinned_apps_) {
+    lg_json::Value obj = lg_json::Value::Object();
+    obj.Set("exe", lg_json::Value::String(WideToUtf8(pin.exe_path)));
+    obj.Set("name", lg_json::Value::String(WideToUtf8(pin.display_name)));
+    arr.PushBack(std::move(obj));
   }
-  out += "]\n";
+  std::string out = lg_json::Serialize(arr, true) + "\n";
 
   const std::wstring path = GetPinnedAppsFilePath();
   const std::wstring tmp_path = path + L".tmp";
@@ -6316,8 +6117,7 @@ void TaskbarShell::PanelWorkerLoop() {
     bool do_bt_toggle = false;
     bool bt_target = false;
     std::string clash_mode_target;
-    std::string clash_url;
-    std::string clash_secret;
+    shell_panels::ClashHotkeyConfig clash_hotkeys{};
     std::string audio_id;
     {
       std::unique_lock<std::mutex> lock(panel_mutex_);
@@ -6347,8 +6147,7 @@ void TaskbarShell::PanelWorkerLoop() {
       has_pending_bt_toggle_ = false;
       clash_mode_target = std::move(pending_clash_mode_);
       pending_clash_mode_.clear();
-      clash_url = clash_api_url_;
-      clash_secret = clash_secret_;
+      clash_hotkeys = clash_hotkey_cfg_;
       audio_id = std::move(pending_audio_device_id_);
       pending_audio_device_id_.clear();
     }
@@ -6376,14 +6175,12 @@ void TaskbarShell::PanelWorkerLoop() {
     }
 
     if (!clash_mode_target.empty()) {
-      shell_panels::SetClashProxyMode(clash_url, clash_secret,
-                                      clash_mode_target);
+      shell_panels::SetClashProxyMode(clash_hotkeys, clash_mode_target);
       do_cc = true;
     }
 
     if (do_cc && !shutting_down_.load(std::memory_order_acquire)) {
-      auto snap =
-          shell_panels::QueryControlCenterSnapshot(clash_url, clash_secret);
+      auto snap = shell_panels::QueryControlCenterSnapshot(clash_hotkeys);
       {
         std::lock_guard<std::mutex> lock(panel_mutex_);
         cached_cc_snapshot_ = std::move(snap);

@@ -20,7 +20,6 @@
 #include <wincodec.h>
 #include <windows.devices.radios.h>
 #include <windows.foundation.collections.h>
-#include <winhttp.h>
 #include <winreg.h>
 #include <wlanapi.h>
 #include <wrl/client.h>
@@ -29,6 +28,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <cwctype>
 #include <unordered_set>
 
@@ -712,53 +712,6 @@ bool SetWinRtRadioKindState(ABI::Windows::Devices::Radios::RadioKind target_kind
   return changed;
 }
 
-bool ParseHostAndPort(const std::string& raw,
-                      std::wstring* out_host,
-                      INTERNET_PORT* out_port) {
-  std::string s = raw;
-  // Trim whitespace
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
-    s.erase(s.begin());
-  }
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
-    s.pop_back();
-  }
-  if (s.empty()) {
-    s = "127.0.0.1:9097";
-  }
-  if (s.rfind("http://", 0) == 0) {
-    s = s.substr(7);
-  } else if (s.rfind("https://", 0) == 0) {
-    s = s.substr(8);
-  }
-  const size_t slash = s.find('/');
-  if (slash != std::string::npos) {
-    s = s.substr(0, slash);
-  }
-  std::string host = s;
-  INTERNET_PORT port = 9097;
-  const size_t colon = s.rfind(':');
-  if (colon != std::string::npos) {
-    host = s.substr(0, colon);
-    const std::string port_str = s.substr(colon + 1);
-    const long parsed = std::strtol(port_str.c_str(), nullptr, 10);
-    if (parsed > 0 && parsed <= 65535) {
-      port = static_cast<INTERNET_PORT>(parsed);
-    }
-  }
-  if (host.empty()) {
-    host = "127.0.0.1";
-  }
-  int wlen = MultiByteToWideChar(CP_UTF8, 0, host.data(),
-                                 static_cast<int>(host.size()), nullptr, 0);
-  if (wlen <= 0) return false;
-  out_host->assign(static_cast<size_t>(wlen), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, host.data(), static_cast<int>(host.size()),
-                      out_host->data(), wlen);
-  *out_port = port;
-  return true;
-}
-
 std::wstring GetClashVergeConfigDir() {
   PWSTR appdata = nullptr;
   if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr,
@@ -787,346 +740,6 @@ std::wstring GetClashConfigYamlPath() {
   return dir.empty() ? std::wstring{} : (dir + L"\\config.yaml");
 }
 
-bool TryReadClashVergeYamlConfig(std::string* out_url,
-                                 std::string* out_secret) {
-  const std::wstring yaml_path = GetClashVergeYamlPath();
-  if (yaml_path.empty()) {
-    return false;
-  }
-
-  HANDLE f = CreateFileW(yaml_path.c_str(), GENERIC_READ,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) {
-    return false;
-  }
-  LARGE_INTEGER sz{};
-  if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 512 * 1024) {
-    CloseHandle(f);
-    return false;
-  }
-  std::string content(static_cast<size_t>(sz.QuadPart), '\0');
-  DWORD read_bytes = 0;
-  BOOL ok = ReadFile(f, content.data(), static_cast<DWORD>(content.size()),
-                     &read_bytes, nullptr);
-  CloseHandle(f);
-  if (!ok || read_bytes == 0) {
-    return false;
-  }
-  content.resize(read_bytes);
-
-  auto trim_yaml_val = [](std::string v) -> std::string {
-    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
-      v.erase(v.begin());
-    }
-    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' ||
-                          v.back() == '\r' || v.back() == '\n')) {
-      v.pop_back();
-    }
-    if (v.size() >= 2 &&
-        ((v.front() == '"' && v.back() == '"') ||
-         (v.front() == '\'' && v.back() == '\''))) {
-      v = v.substr(1, v.size() - 2);
-    }
-    return v;
-  };
-
-  bool found_any = false;
-  size_t pos = 0;
-  while (pos < content.size()) {
-    size_t eol = content.find('\n', pos);
-    std::string line = (eol == std::string::npos)
-                           ? content.substr(pos)
-                           : content.substr(pos, eol - pos);
-    pos = (eol == std::string::npos) ? content.size() : (eol + 1);
-    if (line.rfind("external-controller:", 0) == 0 && out_url) {
-      std::string v = trim_yaml_val(line.substr(20));
-      if (!v.empty()) {
-        *out_url = std::move(v);
-        found_any = true;
-      }
-    } else if (line.rfind("secret:", 0) == 0 && out_secret) {
-      *out_secret = trim_yaml_val(line.substr(7));
-      found_any = true;
-    }
-  }
-  return found_any;
-}
-
-bool SendClashHttpRequest(const wchar_t* verb,
-                          const wchar_t* path,
-                          const std::string& body,
-                          const std::string& api_url,
-                          const std::string& secret,
-                          DWORD* out_status,
-                          std::string* out_response) {
-  if (out_status) *out_status = 0;
-  if (out_response) out_response->clear();
-
-  std::wstring host;
-  INTERNET_PORT port = 9097;
-  if (!ParseHostAndPort(api_url, &host, &port)) {
-    return false;
-  }
-
-  // Always bypass system proxy when calling Clash's own localhost controller!
-  HINTERNET hSession =
-      WinHttpOpen(L"LiquidGlassBar/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession) return false;
-  WinHttpSetTimeouts(hSession, 800, 1000, 1000, 1500);
-
-  HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), port, 0);
-  if (!hConnect) {
-    WinHttpCloseHandle(hSession);
-    return false;
-  }
-
-  HINTERNET hRequest = WinHttpOpenRequest(
-      hConnect, verb, path, nullptr, WINHTTP_NO_REFERER,
-      WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
-  if (!hRequest) {
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    return false;
-  }
-
-  WinHttpAddRequestHeaders(
-      hRequest, L"Content-Type: application/json", static_cast<DWORD>(-1L),
-      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-  if (!secret.empty()) {
-    int slen = MultiByteToWideChar(CP_UTF8, 0, secret.data(),
-                                   static_cast<int>(secret.size()), nullptr, 0);
-    if (slen > 0) {
-      std::wstring wsec(static_cast<size_t>(slen), L'\0');
-      MultiByteToWideChar(CP_UTF8, 0, secret.data(),
-                          static_cast<int>(secret.size()), wsec.data(), slen);
-      std::wstring auth_hdr = L"Authorization: Bearer " + wsec;
-      WinHttpAddRequestHeaders(
-          hRequest, auth_hdr.c_str(), static_cast<DWORD>(-1L),
-          WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-    }
-  }
-
-  const DWORD body_len = static_cast<DWORD>(body.size());
-  BOOL sent = WinHttpSendRequest(
-      hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-      body_len > 0 ? const_cast<char*>(body.data()) : WINHTTP_NO_REQUEST_DATA,
-      body_len, body_len, 0);
-
-  bool ok = false;
-  if (sent && WinHttpReceiveResponse(hRequest, nullptr)) {
-    DWORD status = 0;
-    DWORD status_sz = sizeof(status);
-    WinHttpQueryHeaders(hRequest,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz,
-                        WINHTTP_NO_HEADER_INDEX);
-    if (out_status) *out_status = status;
-
-    if (out_response) {
-      DWORD avail = 0;
-      while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-        std::string chunk(avail, '\0');
-        DWORD read_bytes = 0;
-        if (!WinHttpReadData(hRequest, chunk.data(), avail, &read_bytes) ||
-            read_bytes == 0) {
-          break;
-        }
-        chunk.resize(read_bytes);
-        *out_response += chunk;
-        if (out_response->size() > 65536) break;
-      }
-    }
-    ok = (status >= 200 && status < 300);
-  }
-
-  WinHttpCloseHandle(hRequest);
-  WinHttpCloseHandle(hConnect);
-  WinHttpCloseHandle(hSession);
-  return ok;
-}
-
-bool SendClashHttpWithFallback(const wchar_t* verb,
-                               const wchar_t* path,
-                               const std::string& body,
-                               const std::string& api_url,
-                               const std::string& secret,
-                               DWORD* out_status,
-                               std::string* out_response) {
-  DWORD status = 0;
-  if (SendClashHttpRequest(verb, path, body, api_url, secret, &status,
-                           out_response)) {
-    if (out_status) *out_status = status;
-    return true;
-  }
-  // Auto-discover active external-controller & secret from Clash Verge Rev's
-  // generated clash-verge.yaml if user credentials differ or returned 401.
-  std::string fb_url = api_url;
-  std::string fb_secret = secret;
-  if (TryReadClashVergeYamlConfig(&fb_url, &fb_secret) &&
-      (fb_url != api_url || fb_secret != secret)) {
-    if (SendClashHttpRequest(verb, path, body, fb_url, fb_secret, &status,
-                             out_response)) {
-      if (out_status) *out_status = status;
-      return true;
-    }
-  }
-  if (out_status) *out_status = status;
-  return false;
-}
-
-std::wstring FindMihomoNamedPipe() {
-  WIN32_FIND_DATAW fd{};
-  HANDLE h = FindFirstFileW(L"\\\\.\\pipe\\verge-mihomo-*", &fd);
-  if (h == INVALID_HANDLE_VALUE) {
-    return {};
-  }
-  std::wstring best;
-  do {
-    std::wstring name(fd.cFileName);
-    if (name.find(L"verge-mihomo-") != std::wstring::npos) {
-      best = L"\\\\.\\pipe\\" + name;
-      if (name.find(L"production") != std::wstring::npos) {
-        break;
-      }
-    }
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-  return best;
-}
-
-bool SendClashPipeRequest(const char* verb,
-                          const char* path,
-                          const std::string& body,
-                          DWORD* out_status,
-                          std::string* out_response) {
-  if (out_status) *out_status = 0;
-  if (out_response) out_response->clear();
-
-  const std::wstring pipe_path = FindMihomoNamedPipe();
-  if (pipe_path.empty()) {
-    return false;
-  }
-
-  HANDLE pipe = CreateFileW(pipe_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                            nullptr);
-  if (pipe == INVALID_HANDLE_VALUE) {
-    if (GetLastError() == ERROR_PIPE_BUSY &&
-        WaitNamedPipeW(pipe_path.c_str(), 400)) {
-      pipe = CreateFileW(pipe_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
-                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                         nullptr);
-    }
-  }
-  if (pipe == INVALID_HANDLE_VALUE) {
-    return false;
-  }
-
-  std::string req;
-  req.reserve(256 + body.size());
-  req += verb;
-  req += " ";
-  req += path;
-  req += " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n";
-  req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-  req += "Connection: close\r\n\r\n";
-  req += body;
-
-  DWORD written = 0;
-  const BOOL wrote = WriteFile(pipe, req.data(), static_cast<DWORD>(req.size()),
-                               &written, nullptr);
-  if (!wrote || written != req.size()) {
-    CloseHandle(pipe);
-    return false;
-  }
-  FlushFileBuffers(pipe);
-
-  std::string raw;
-  raw.reserve(2048);
-  char buf[2048];
-  DWORD read_bytes = 0;
-  while (ReadFile(pipe, buf, sizeof(buf), &read_bytes, nullptr) &&
-         read_bytes > 0) {
-    raw.append(buf, read_bytes);
-    if (raw.size() > 65536) break;
-  }
-  CloseHandle(pipe);
-
-  const size_t sp1 = raw.find(' ');
-  if (sp1 == std::string::npos || sp1 + 4 > raw.size()) {
-    return false;
-  }
-  const long code = std::strtol(raw.c_str() + sp1 + 1, nullptr, 10);
-  if (out_status) *out_status = static_cast<DWORD>(code);
-
-  const size_t hdr_end = raw.find("\r\n\r\n");
-  if (out_response && hdr_end != std::string::npos) {
-    *out_response = raw.substr(hdr_end + 4);
-  }
-  return code >= 200 && code < 300;
-}
-
-void SyncYamlFileMode(const std::wstring& yaml_path, const std::string& mode) {
-  if (yaml_path.empty()) return;
-
-  HANDLE f = CreateFileW(yaml_path.c_str(), GENERIC_READ,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return;
-  LARGE_INTEGER sz{};
-  if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 1024 * 1024) {
-    CloseHandle(f);
-    return;
-  }
-  std::string content(static_cast<size_t>(sz.QuadPart), '\0');
-  DWORD read_bytes = 0;
-  BOOL ok = ReadFile(f, content.data(), static_cast<DWORD>(content.size()),
-                     &read_bytes, nullptr);
-  CloseHandle(f);
-  if (!ok || read_bytes == 0) return;
-  content.resize(read_bytes);
-
-  bool replaced = false;
-  std::string updated;
-  updated.reserve(content.size() + 16);
-  size_t pos = 0;
-  while (pos < content.size()) {
-    size_t eol = content.find('\n', pos);
-    const bool has_nl = (eol != std::string::npos);
-    std::string line =
-        has_nl ? content.substr(pos, eol - pos) : content.substr(pos);
-    pos = has_nl ? (eol + 1) : content.size();
-    const bool has_cr = (!line.empty() && line.back() == '\r');
-    if (!replaced && line.rfind("mode:", 0) == 0) {
-      updated += "mode: " + mode;
-      if (has_cr) updated.push_back('\r');
-      if (has_nl) updated.push_back('\n');
-      replaced = true;
-    } else {
-      updated += line;
-      if (has_nl) updated.push_back('\n');
-    }
-  }
-  if (!replaced || updated == content) return;
-
-  HANDLE wf = CreateFileW(yaml_path.c_str(), GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (wf != INVALID_HANDLE_VALUE) {
-    DWORD written = 0;
-    WriteFile(wf, updated.data(), static_cast<DWORD>(updated.size()), &written,
-              nullptr);
-    CloseHandle(wf);
-  }
-}
-
-void SyncClashVergeYamlMode(const std::string& mode) {
-  SyncYamlFileMode(GetClashVergeYamlPath(), mode);
-  SyncYamlFileMode(GetClashConfigYamlPath(), mode);
-}
-
 std::string TrimAscii(std::string s) {
   while (!s.empty() &&
          std::isspace(static_cast<unsigned char>(s.front()))) {
@@ -1149,18 +762,27 @@ std::string StripYamlQuotes(std::string s) {
   return TrimAscii(std::move(s));
 }
 
-bool TryReadClashVergeHotkey(const std::string& action_name,
-                             std::string* out_combo) {
-  if (out_combo) out_combo->clear();
-  const std::wstring path = GetVergeSettingsYamlPath();
-  if (path.empty()) return false;
+ULONGLONG GetFileLastWriteTime64(const std::wstring& path) {
+  if (path.empty()) return 0;
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+    return 0;
+  }
+  ULARGE_INTEGER uli{};
+  uli.LowPart = data.ftLastWriteTime.dwLowDateTime;
+  uli.HighPart = data.ftLastWriteTime.dwHighDateTime;
+  return uli.QuadPart;
+}
 
-  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
+bool ReadYamlModeFromFile(const std::wstring& yaml_path,
+                          std::string* out_mode) {
+  if (yaml_path.empty() || !out_mode) return false;
+  HANDLE f = CreateFileW(yaml_path.c_str(), GENERIC_READ,
                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) return false;
   LARGE_INTEGER sz{};
-  if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 512 * 1024) {
+  if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 1024 * 1024) {
     CloseHandle(f);
     return false;
   }
@@ -1172,10 +794,73 @@ bool TryReadClashVergeHotkey(const std::string& action_name,
   if (!ok || read_bytes == 0) return false;
   content.resize(read_bytes);
 
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t eol = content.find('\n', pos);
+    std::string line = (eol == std::string::npos)
+                           ? content.substr(pos)
+                           : content.substr(pos, eol - pos);
+    pos = (eol == std::string::npos) ? content.size() : (eol + 1);
+    if (line.rfind("mode:", 0) == 0) {
+      std::string v = StripYamlQuotes(line.substr(5));
+      for (char& ch : v) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      if (v == "rule" || v == "global" || v == "direct" || v == "script") {
+        *out_mode = std::move(v);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool ReadCurrentClashYamlMode(std::string* out_mode) {
+  if (!out_mode) return false;
+  const std::wstring cfg_path = GetClashConfigYamlPath();
+  const std::wstring verge_path = GetClashVergeYamlPath();
+  const ULONGLONG cfg_time = GetFileLastWriteTime64(cfg_path);
+  const ULONGLONG verge_time = GetFileLastWriteTime64(verge_path);
+
+  if (cfg_time >= verge_time) {
+    if (ReadYamlModeFromFile(cfg_path, out_mode)) return true;
+    return ReadYamlModeFromFile(verge_path, out_mode);
+  }
+  if (ReadYamlModeFromFile(verge_path, out_mode)) return true;
+  return ReadYamlModeFromFile(cfg_path, out_mode);
+}
+
+void ReadClashVergeHotkeysFile(bool* out_global_enabled,
+                               std::string* out_rule,
+                               std::string* out_global,
+                               std::string* out_direct) {
+  if (out_global_enabled) *out_global_enabled = false;
+  if (out_rule) out_rule->clear();
+  if (out_global) out_global->clear();
+  if (out_direct) out_direct->clear();
+
+  const std::wstring path = GetVergeSettingsYamlPath();
+  if (path.empty()) return;
+
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return;
+  LARGE_INTEGER sz{};
+  if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 512 * 1024) {
+    CloseHandle(f);
+    return;
+  }
+  std::string content(static_cast<size_t>(sz.QuadPart), '\0');
+  DWORD read_bytes = 0;
+  BOOL ok = ReadFile(f, content.data(), static_cast<DWORD>(content.size()),
+                     &read_bytes, nullptr);
+  CloseHandle(f);
+  if (!ok || read_bytes == 0) return;
+  content.resize(read_bytes);
+
   bool global_hotkey_enabled = true;
   bool in_hotkeys = false;
-  std::string found_combo;
-  const std::string prefix = action_name + ",";
 
   size_t pos = 0;
   while (pos < content.size()) {
@@ -1214,25 +899,27 @@ bool TryReadClashVergeHotkey(const std::string& action_name,
     if (in_hotkeys) {
       if (trimmed.front() == '-') {
         std::string entry = StripYamlQuotes(trimmed.substr(1));
-        if (entry.rfind(prefix, 0) == 0) {
-          std::string combo = TrimAscii(entry.substr(prefix.size()));
-          if (!combo.empty()) {
-            found_combo = std::move(combo);
+        auto capture = [&](const char* prefix, std::string* dst) {
+          const size_t plen = std::strlen(prefix);
+          if (dst && entry.rfind(prefix, 0) == 0) {
+            std::string combo = TrimAscii(entry.substr(plen));
+            if (!combo.empty()) {
+              *dst = std::move(combo);
+            }
           }
-        }
+        };
+        capture("clash_mode_rule,", out_rule);
+        capture("clash_mode_global,", out_global);
+        capture("clash_mode_direct,", out_direct);
       } else if (!std::isspace(static_cast<unsigned char>(raw_line.front()))) {
         in_hotkeys = false;
       }
     }
   }
 
-  if (!global_hotkey_enabled || found_combo.empty()) {
-    return false;
+  if (out_global_enabled) {
+    *out_global_enabled = global_hotkey_enabled;
   }
-  if (out_combo) {
-    *out_combo = std::move(found_combo);
-  }
-  return true;
 }
 
 bool ParseHotkeyComboToVks(const std::string& combo,
@@ -1392,34 +1079,55 @@ bool IsClashVergeHotkeyHostRunning() {
   return false;
 }
 
-bool TrySwitchModeViaClashVergeHotkey(const std::string& mode,
-                                      const std::string& api_url,
-                                      const std::string& secret,
-                                      void (*query_fn)(const std::string&,
-                                                       const std::string&,
-                                                       bool*,
-                                                       std::string*)) {
-  std::string action;
+bool TrySwitchModeViaClashVergeHotkey(const ClashHotkeyConfig& hotkey_cfg,
+                                      const std::string& mode) {
+  if (!hotkey_cfg.enabled) {
+    return false;
+  }
+
+  std::string custom_combo;
   if (mode == "rule") {
-    action = "clash_mode_rule";
+    custom_combo = TrimAscii(hotkey_cfg.rule_hotkey);
   } else if (mode == "global") {
-    action = "clash_mode_global";
+    custom_combo = TrimAscii(hotkey_cfg.global_hotkey);
   } else if (mode == "direct") {
-    action = "clash_mode_direct";
+    custom_combo = TrimAscii(hotkey_cfg.direct_hotkey);
   } else {
     return false;
   }
 
-  std::string combo;
-  if (!TryReadClashVergeHotkey(action, &combo)) {
-    return false;
+  const bool using_custom = !custom_combo.empty();
+  std::string combo = custom_combo;
+  if (!using_custom) {
+    bool verge_enabled = false;
+    std::string verge_rule;
+    std::string verge_global;
+    std::string verge_direct;
+    ReadClashVergeHotkeysFile(&verge_enabled, &verge_rule, &verge_global,
+                              &verge_direct);
+    if (!verge_enabled) {
+      return false;
+    }
+    if (mode == "rule") {
+      combo = std::move(verge_rule);
+    } else if (mode == "global") {
+      combo = std::move(verge_global);
+    } else {
+      combo = std::move(verge_direct);
+    }
+    if (combo.empty()) {
+      return false;
+    }
   }
+
   std::vector<WORD> mods;
   WORD main_vk = 0;
   if (!ParseHotkeyComboToVks(combo, &mods, &main_vk)) {
     return false;
   }
-  if (!IsClashVergeHotkeyHostRunning()) {
+
+  const bool clash_host_running = IsClashVergeHotkeyHostRunning();
+  if (!using_custom && !clash_host_running) {
     return false;
   }
 
@@ -1447,76 +1155,45 @@ bool TrySwitchModeViaClashVergeHotkey(const std::string& mode,
     return false;
   }
 
-  // Verify Mihomo actually transitioned via Clash Verge Rev's internal
-  // feat::change_clash_mode (which syncs Mihomo + GUI + tray + config.yaml).
-  for (int attempt = 0; attempt < 5; ++attempt) {
-    Sleep(55);
-    bool conn = false;
-    std::string live_mode;
-    query_fn(api_url, secret, &conn, &live_mode);
-    if (conn && live_mode == mode) {
-      return true;
+  // Wait briefly for Clash Verge Rev's native feat::change_clash_mode() to
+  // persist the updated mode into config.yaml / clash-verge.yaml.
+  if (clash_host_running) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      Sleep(50);
+      std::string live_mode;
+      if (ReadCurrentClashYamlMode(&live_mode) && live_mode == mode) {
+        return true;
+      }
     }
   }
-  return false;
+  return true;
 }
 
-void QueryClashProxyMode(const std::string& api_url,
-                         const std::string& secret,
+void QueryClashProxyMode(const ClashHotkeyConfig& hotkey_cfg,
                          bool* out_connected,
                          std::string* out_mode) {
   if (out_connected) *out_connected = false;
   if (out_mode) out_mode->clear();
-
-  DWORD status = 0;
-  std::string body;
-  // Prefer direct local Mihomo named pipe (zero external-controller / secret
-  // dependency); fall back to HTTP external controller if pipe is absent.
-  bool ok = SendClashPipeRequest("GET", "/configs", "", &status, &body);
-  if (!ok) {
-    ok = SendClashHttpWithFallback(L"GET", L"/configs", "", api_url, secret,
-                                   &status, &body);
+  if (!hotkey_cfg.enabled) {
+    return;
   }
-  if (!ok) {
+
+  const bool clash_running = IsClashVergeHotkeyHostRunning();
+  if (!clash_running) {
     return;
   }
   if (out_connected) *out_connected = true;
 
-  // Match top-level `"mode":"rule"|"global"|"direct"` (skipping `dns-mode`,
-  // `find-process-mode`, etc. by verifying delimiter before `"mode"`).
-  size_t search_from = 0;
-  while (search_from < body.size()) {
-    const size_t key_pos = body.find("\"mode\"", search_from);
-    if (key_pos == std::string::npos) return;
-    const bool valid_prefix =
-        (key_pos == 0) || body[key_pos - 1] == '{' ||
-        body[key_pos - 1] == ',' ||
-        std::isspace(static_cast<unsigned char>(body[key_pos - 1]));
-    search_from = key_pos + 6;
-    if (!valid_prefix) continue;
-    const size_t colon = body.find(':', key_pos + 6);
-    if (colon == std::string::npos) return;
-    const size_t q1 = body.find('"', colon + 1);
-    if (q1 == std::string::npos) return;
-    const size_t q2 = body.find('"', q1 + 1);
-    if (q2 == std::string::npos || q2 <= q1 + 1) return;
-    std::string mode = body.substr(q1 + 1, q2 - q1 - 1);
-    for (char& ch : mode) {
-      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    if (mode == "rule" || mode == "global" || mode == "direct" ||
-        mode == "script") {
-      if (out_mode) *out_mode = std::move(mode);
-      return;
-    }
+  std::string yaml_mode;
+  if (ReadCurrentClashYamlMode(&yaml_mode)) {
+    if (out_mode) *out_mode = std::move(yaml_mode);
   }
 }
 
 }  // namespace
 
 ControlCenterSnapshot QueryControlCenterSnapshot(
-    const std::string& clash_api_url,
-    const std::string& clash_secret) {
+    const ClashHotkeyConfig& clash_hotkeys) {
   ControlCenterSnapshot snap{};
   QueryAudioDevices(&snap.audio_devices);
   snap.ethernet_connected = QueryEthernetConnected();
@@ -1534,8 +1211,7 @@ ControlCenterSnapshot QueryControlCenterSnapshot(
     snap.wifi_radio_on = snap.wifi_connected;
   }
 
-  QueryClashProxyMode(clash_api_url, clash_secret, &snap.clash_connected,
-                      &snap.clash_mode);
+  QueryClashProxyMode(clash_hotkeys, &snap.clash_connected, &snap.clash_mode);
 
   SYSTEM_POWER_STATUS sps{};
   if (GetSystemPowerStatus(&sps)) {
@@ -1559,47 +1235,20 @@ bool SetBluetoothRadioEnabled(bool enabled) {
       ABI::Windows::Devices::Radios::RadioKind_Bluetooth, enabled);
 }
 
-bool SetClashProxyMode(const std::string& clash_api_url,
-                       const std::string& clash_secret,
+bool SetClashProxyMode(const ClashHotkeyConfig& clash_hotkeys,
                        const std::string& mode) {
   if (mode != "rule" && mode != "global" && mode != "direct") {
     return false;
   }
-  // Tier 1: Trigger Clash Verge Rev's own configured global hotkey from
-  // verge.yaml so Clash Verge executes feat::change_clash_mode() natively —
-  // syncing Mihomo kernel, Clash Verge UI, tray checkmark, and config.yaml.
-  if (TrySwitchModeViaClashVergeHotkey(mode, clash_api_url, clash_secret,
-                                       &QueryClashProxyMode)) {
-    return true;
-  }
+  return TrySwitchModeViaClashVergeHotkey(clash_hotkeys, mode);
+}
 
-  // Tier 2 fallback (when hotkeys are not bound in Clash Verge Rev yet):
-  // patch Mihomo kernel directly via named pipe or HTTP external controller.
-  DWORD status = 0;
-  const std::string body = "{\"mode\":\"" + mode + "\"}";
-  bool used_pipe = SendClashPipeRequest("PATCH", "/configs", body, &status,
-                                        nullptr);
-  bool patched = used_pipe;
-  if (!patched) {
-    patched = SendClashHttpWithFallback(L"PATCH", L"/configs", body,
-                                        clash_api_url, clash_secret, &status,
-                                        nullptr);
-  }
-  if (patched) {
-    // Close active connections so browsers/apps re-route immediately under
-    // the new proxy mode (matching Clash Verge Rev's mode-switch behavior).
-    DWORD close_status = 0;
-    if (used_pipe) {
-      SendClashPipeRequest("DELETE", "/connections", "", &close_status,
-                           nullptr);
-    } else {
-      SendClashHttpWithFallback(L"DELETE", L"/connections", "", clash_api_url,
-                                clash_secret, &close_status, nullptr);
-    }
-    // Keep Clash Verge Rev's local YAML mode lines synchronized on disk.
-    SyncClashVergeYamlMode(mode);
-  }
-  return patched;
+ClashVergeHotkeyInfo QueryClashVergeHotkeyInfo() {
+  ClashVergeHotkeyInfo info{};
+  info.clash_running = IsClashVergeHotkeyHostRunning();
+  ReadClashVergeHotkeysFile(&info.global_hotkey_enabled, &info.rule_hotkey,
+                            &info.global_hotkey, &info.direct_hotkey);
+  return info;
 }
 
 bool SetDefaultAudioOutputDevice(const std::wstring& device_id) {

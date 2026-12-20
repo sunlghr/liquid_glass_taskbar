@@ -300,6 +300,10 @@ void main() {
       isDarkGlass: true,
       alignSystemFlyouts: false,
       enableHoverTooltip: false,
+      enableClashHotkeyControl: false,
+      clashHotkeyRule: 'Ctrl+Alt+R',
+      clashHotkeyGlobal: 'Ctrl+Alt+G',
+      clashHotkeyDirect: 'Ctrl+Alt+D',
     );
     final restored = GlassTuningConfig.tryParseJson(custom.toJsonString());
     expect(restored.autoWidth, isFalse);
@@ -314,6 +318,10 @@ void main() {
     expect(restored.isDarkGlass, isTrue);
     expect(restored.alignSystemFlyouts, isFalse);
     expect(restored.enableHoverTooltip, isFalse);
+    expect(restored.enableClashHotkeyControl, isFalse);
+    expect(restored.clashHotkeyRule, 'Ctrl+Alt+R');
+    expect(restored.clashHotkeyGlobal, 'Ctrl+Alt+G');
+    expect(restored.clashHotkeyDirect, 'Ctrl+Alt+D');
 
     final crystal =
         GlassTuningConfig.fromPreset(GlassTuningPreset.crystal, base: custom);
@@ -368,7 +376,30 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('隐藏原版 Windows 任务栏'), findsOneWidget);
     expect(find.text('液态玻璃系统托盘'), findsOneWidget);
-    expect(find.text('Clash Verge Rev 外部控制'), findsOneWidget);
+    expect(find.text('Clash Verge Rev 外部控制'), findsNothing);
+    await tester.scrollUntilVisible(
+      find.text('直连模式快捷键'),
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
+    expect(find.text('Clash Verge Rev 快捷键控制'), findsOneWidget);
+    expect(find.text('启用快捷键切换代理模式'), findsOneWidget);
+    expect(find.text('规则模式快捷键'), findsOneWidget);
+    expect(find.text('全局模式快捷键'), findsOneWidget);
+    expect(find.text('直连模式快捷键'), findsOneWidget);
+
+    // Record a custom hotkey (Ctrl+Alt+R) on 规则模式快捷键
+    await tester.tap(find.text('点击录制 / 自动读取').first);
+    await tester.pump();
+    expect(find.text('请按下组合键…'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyR);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyR);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(find.text('Ctrl+Alt+R'), findsOneWidget);
 
     // Switch to "启动与管理"
     await tester.tap(find.text('启动与管理').first);

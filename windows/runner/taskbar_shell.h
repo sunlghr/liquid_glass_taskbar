@@ -508,8 +508,7 @@ class TaskbarShell {
   bool has_pending_bt_toggle_ = false;
   bool pending_bt_enabled_ = false;
   std::string pending_clash_mode_;
-  std::string clash_api_url_ = "127.0.0.1:9097";
-  std::string clash_secret_ = "set-your-secret";
+  shell_panels::ClashHotkeyConfig clash_hotkey_cfg_{};
   std::string pending_audio_device_id_;
   shell_panels::ControlCenterSnapshot cached_cc_snapshot_{};
   std::vector<shell_panels::StartMenuAppEntry> staged_start_apps_;

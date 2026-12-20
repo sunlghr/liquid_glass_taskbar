@@ -1671,17 +1671,19 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
               unawaited(NativeBridge.instance.setBluetoothEnabled(enabled));
             }
           },
-          onSelectClashMode: (mode) {
-            setState(() {
-              _controlState = _controlState.copyWith(
-                clashConnected: true,
-                clashMode: mode,
-              );
-            });
-            if (widget.enableNativeBridge) {
-              unawaited(NativeBridge.instance.setClashMode(mode));
-            }
-          },
+          onSelectClashMode: widget.tuning.enableClashHotkeyControl
+              ? (mode) {
+                  setState(() {
+                    _controlState = _controlState.copyWith(
+                      clashConnected: true,
+                      clashMode: mode,
+                    );
+                  });
+                  if (widget.enableNativeBridge) {
+                    unawaited(NativeBridge.instance.setClashMode(mode));
+                  }
+                }
+              : null,
           onRunAction: (action) {
             _closeOverlay();
             if (widget.enableNativeBridge) {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -106,10 +107,6 @@ class LiquidGlassSettingsApp extends StatefulWidget {
 class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
   final ScrollController _detailScrollController = ScrollController();
   final ScrollController _sidebarScrollController = ScrollController();
-  late final TextEditingController _clashUrlController =
-      TextEditingController(text: _config.clashApiUrl);
-  late final TextEditingController _clashSecretController =
-      TextEditingController(text: _config.clashSecret);
 
   GlassTuningConfig _config = const GlassTuningConfig();
   _SettingsSection _selectedSection = _SettingsSection.appearance;
@@ -117,6 +114,8 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
   bool _launchAtStartup = false;
   bool _startupUseScheduledTask = false;
   bool _startupBusy = false;
+  ClashHotkeyStatus _clashHotkeys = const ClashHotkeyStatus();
+  bool _clashHotkeysLoading = false;
   Timer? _saveDebounce;
   Timer? _statusTimer;
 
@@ -150,13 +149,42 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     final jsonStr = results[0] as String;
     final connected = results[1] as bool;
     final parsed = GlassTuningConfig.tryParseJson(jsonStr);
-    _syncClashControllers(parsed);
     setState(() {
       _config = parsed;
       _taskbarConnected = connected;
     });
     unawaited(NativeBridge.instance.setWindowDarkMode(parsed.isDarkGlass));
     unawaited(_loadStartupStatus());
+    unawaited(_loadClashHotkeys());
+  }
+
+  Future<void> _loadClashHotkeys() async {
+    if (!widget.enableNativeBridge || _clashHotkeysLoading) return;
+    setState(() => _clashHotkeysLoading = true);
+    final info = await NativeBridge.instance.getClashHotkeys();
+    if (!mounted) return;
+    setState(() {
+      _clashHotkeys = info;
+      _clashHotkeysLoading = false;
+    });
+  }
+
+  void _syncDetectedClashHotkeys() {
+    if (!_clashHotkeys.hasAnyDetectedHotkey) return;
+    _updateConfig(
+      _config.copyWith(
+        clashHotkeyRule: _clashHotkeys.ruleHotkey.isNotEmpty
+            ? _clashHotkeys.ruleHotkey
+            : _config.clashHotkeyRule,
+        clashHotkeyGlobal: _clashHotkeys.globalHotkey.isNotEmpty
+            ? _clashHotkeys.globalHotkey
+            : _config.clashHotkeyGlobal,
+        clashHotkeyDirect: _clashHotkeys.directHotkey.isNotEmpty
+            ? _clashHotkeys.directHotkey
+            : _config.clashHotkeyDirect,
+      ),
+      immediate: true,
+    );
   }
 
   Future<void> _loadStartupStatus() async {
@@ -226,18 +254,8 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     _updateConfig(next, immediate: true);
   }
 
-  void _syncClashControllers(GlassTuningConfig cfg) {
-    if (_clashUrlController.text != cfg.clashApiUrl) {
-      _clashUrlController.text = cfg.clashApiUrl;
-    }
-    if (_clashSecretController.text != cfg.clashSecret) {
-      _clashSecretController.text = cfg.clashSecret;
-    }
-  }
-
   void _resetAll() {
     const defaults = GlassTuningConfig();
-    _syncClashControllers(defaults);
     _updateConfig(defaults, immediate: true);
   }
 
@@ -263,8 +281,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     _statusTimer?.cancel();
     _detailScrollController.dispose();
     _sidebarScrollController.dispose();
-    _clashUrlController.dispose();
-    _clashSecretController.dispose();
     super.dispose();
   }
 
@@ -1170,35 +1186,79 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         ],
       ),
       const SizedBox(height: 22),
-      _SectionTitle('Clash Verge Rev 外部控制', subFg),
+      _SectionTitle('Clash Verge Rev 快捷键控制', subFg),
       const SizedBox(height: 10),
       _GlassSurfaceCard(
         isDark: isDark,
         children: [
-          _TextInputRow(
-            title: '外部控制地址',
-            subtitle: '用于 Win+A 控制中心直接切换规则 / 全局 / 直连模式',
-            hintText: '127.0.0.1:9097',
-            controller: _clashUrlController,
+          _SwitchRow(
+            title: '启用快捷键切换代理模式',
+            subtitle: '在 Win+A 控制中心通过模拟全局快捷键切换规则 / 全局 / 直连模式',
+            value: _config.enableClashHotkeyControl,
             isDark: isDark,
             fg: fg,
             subFg: subFg,
             onChanged: (v) => _updateConfig(
-              _config.copyWith(clashApiUrl: v.trim()),
+              _config.copyWith(enableClashHotkeyControl: v),
+              immediate: true,
             ),
           ),
           _CardDivider(isDark: isDark),
-          _TextInputRow(
-            title: '控制密钥 (Secret)',
-            subtitle: '与 Clash Verge Rev 设置中的外部控制密钥保持一致',
-            hintText: 'set-your-secret',
-            controller: _clashSecretController,
+          _HotkeyCaptureRow(
+            title: '规则模式快捷键',
+            subtitle: '对应 clash_mode_rule，留空将自动读取 Clash Verge Rev 配置',
+            value: _config.clashHotkeyRule,
+            detectedFallback: _clashHotkeys.ruleHotkey,
+            enabled: _config.enableClashHotkeyControl,
             isDark: isDark,
             fg: fg,
             subFg: subFg,
             onChanged: (v) => _updateConfig(
-              _config.copyWith(clashSecret: v.trim()),
+              _config.copyWith(clashHotkeyRule: v),
+              immediate: true,
             ),
+          ),
+          _CardDivider(isDark: isDark),
+          _HotkeyCaptureRow(
+            title: '全局模式快捷键',
+            subtitle: '对应 clash_mode_global，留空将自动读取 Clash Verge Rev 配置',
+            value: _config.clashHotkeyGlobal,
+            detectedFallback: _clashHotkeys.globalHotkey,
+            enabled: _config.enableClashHotkeyControl,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onChanged: (v) => _updateConfig(
+              _config.copyWith(clashHotkeyGlobal: v),
+              immediate: true,
+            ),
+          ),
+          _CardDivider(isDark: isDark),
+          _HotkeyCaptureRow(
+            title: '直连模式快捷键',
+            subtitle: '对应 clash_mode_direct，留空将自动读取 Clash Verge Rev 配置',
+            value: _config.clashHotkeyDirect,
+            detectedFallback: _clashHotkeys.directHotkey,
+            enabled: _config.enableClashHotkeyControl,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onChanged: (v) => _updateConfig(
+              _config.copyWith(clashHotkeyDirect: v),
+              immediate: true,
+            ),
+          ),
+          _CardDivider(isDark: isDark),
+          _ClashHotkeyStatusFooter(
+            enabled: _config.enableClashHotkeyControl,
+            status: _clashHotkeys,
+            loading: _clashHotkeysLoading,
+            nativeBridgeEnabled: widget.enableNativeBridge,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onRefresh: _loadClashHotkeys,
+            onSyncDetected: _syncDetectedClashHotkeys,
           ),
         ],
       ),
@@ -2164,12 +2224,13 @@ class _WindowControlButtonState extends State<_WindowControlButton> {
   }
 }
 
-class _TextInputRow extends StatelessWidget {
-  const _TextInputRow({
+class _HotkeyCaptureRow extends StatefulWidget {
+  const _HotkeyCaptureRow({
     required this.title,
     required this.subtitle,
-    required this.hintText,
-    required this.controller,
+    required this.value,
+    required this.detectedFallback,
+    required this.enabled,
     required this.isDark,
     required this.fg,
     required this.subFg,
@@ -2178,88 +2239,405 @@ class _TextInputRow extends StatelessWidget {
 
   final String title;
   final String subtitle;
-  final String hintText;
-  final TextEditingController controller;
+  final String value;
+  final String detectedFallback;
+  final bool enabled;
   final bool isDark;
   final Color fg;
   final Color subFg;
   final ValueChanged<String> onChanged;
 
   @override
+  State<_HotkeyCaptureRow> createState() => _HotkeyCaptureRowState();
+}
+
+class _HotkeyCaptureRowState extends State<_HotkeyCaptureRow> {
+  final FocusNode _focusNode = FocusNode();
+  bool _recording = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _focusNode.addListener(() {
+      if (!_focusNode.hasFocus && _recording && mounted) {
+        setState(() => _recording = false);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  static bool _isModifierKey(LogicalKeyboardKey key) {
+    return key == LogicalKeyboardKey.controlLeft ||
+        key == LogicalKeyboardKey.controlRight ||
+        key == LogicalKeyboardKey.control ||
+        key == LogicalKeyboardKey.altLeft ||
+        key == LogicalKeyboardKey.altRight ||
+        key == LogicalKeyboardKey.alt ||
+        key == LogicalKeyboardKey.shiftLeft ||
+        key == LogicalKeyboardKey.shiftRight ||
+        key == LogicalKeyboardKey.shift ||
+        key == LogicalKeyboardKey.metaLeft ||
+        key == LogicalKeyboardKey.metaRight ||
+        key == LogicalKeyboardKey.meta;
+  }
+
+  static String? _logicalKeyToToken(LogicalKeyboardKey key) {
+    final id = key.keyId;
+    if (id >= LogicalKeyboardKey.keyA.keyId &&
+        id <= LogicalKeyboardKey.keyZ.keyId) {
+      return String.fromCharCode(65 + (id - LogicalKeyboardKey.keyA.keyId));
+    }
+    if (id >= LogicalKeyboardKey.digit0.keyId &&
+        id <= LogicalKeyboardKey.digit9.keyId) {
+      return String.fromCharCode(48 + (id - LogicalKeyboardKey.digit0.keyId));
+    }
+    if (id >= LogicalKeyboardKey.numpad0.keyId &&
+        id <= LogicalKeyboardKey.numpad9.keyId) {
+      return 'Numpad${id - LogicalKeyboardKey.numpad0.keyId}';
+    }
+    if (id >= LogicalKeyboardKey.f1.keyId &&
+        id <= LogicalKeyboardKey.f24.keyId) {
+      return 'F${1 + (id - LogicalKeyboardKey.f1.keyId)}';
+    }
+    if (key == LogicalKeyboardKey.space) return 'Space';
+    if (key == LogicalKeyboardKey.tab) return 'Tab';
+    if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      return 'Enter';
+    }
+    if (key == LogicalKeyboardKey.insert) return 'Insert';
+    if (key == LogicalKeyboardKey.home) return 'Home';
+    if (key == LogicalKeyboardKey.end) return 'End';
+    if (key == LogicalKeyboardKey.pageUp) return 'PageUp';
+    if (key == LogicalKeyboardKey.pageDown) return 'PageDown';
+    if (key == LogicalKeyboardKey.arrowUp) return 'Up';
+    if (key == LogicalKeyboardKey.arrowDown) return 'Down';
+    if (key == LogicalKeyboardKey.arrowLeft) return 'Left';
+    if (key == LogicalKeyboardKey.arrowRight) return 'Right';
+    if (key == LogicalKeyboardKey.comma) return ',';
+    if (key == LogicalKeyboardKey.period) return '.';
+    if (key == LogicalKeyboardKey.slash) return '/';
+    if (key == LogicalKeyboardKey.backslash) return r'\';
+    if (key == LogicalKeyboardKey.semicolon) return ';';
+    if (key == LogicalKeyboardKey.quoteSingle) return "'";
+    if (key == LogicalKeyboardKey.bracketLeft) return '[';
+    if (key == LogicalKeyboardKey.bracketRight) return ']';
+    if (key == LogicalKeyboardKey.minus) return '-';
+    if (key == LogicalKeyboardKey.equal) return '=';
+    if (key == LogicalKeyboardKey.backquote) return '`';
+    return null;
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_recording || !widget.enabled) {
+      return KeyEventResult.ignored;
+    }
+    if (event is! KeyDownEvent) {
+      return KeyEventResult.handled;
+    }
+
+    final key = event.logicalKey;
+    final kb = HardwareKeyboard.instance;
+    final hasAnyMod = kb.isControlPressed ||
+        kb.isAltPressed ||
+        kb.isShiftPressed ||
+        kb.isMetaPressed;
+
+    if (key == LogicalKeyboardKey.escape) {
+      setState(() => _recording = false);
+      _focusNode.unfocus();
+      return KeyEventResult.handled;
+    }
+
+    if (!hasAnyMod &&
+        (key == LogicalKeyboardKey.backspace ||
+            key == LogicalKeyboardKey.delete)) {
+      setState(() => _recording = false);
+      _focusNode.unfocus();
+      widget.onChanged('');
+      return KeyEventResult.handled;
+    }
+
+    if (_isModifierKey(key)) {
+      return KeyEventResult.handled;
+    }
+
+    final mainToken = _logicalKeyToToken(key);
+    if (mainToken == null) {
+      return KeyEventResult.handled;
+    }
+
+    final parts = <String>[
+      if (kb.isControlPressed) 'Ctrl',
+      if (kb.isAltPressed) 'Alt',
+      if (kb.isShiftPressed) 'Shift',
+      if (kb.isMetaPressed) 'Super',
+      mainToken,
+    ];
+    final combo = parts.join('+');
+    setState(() => _recording = false);
+    _focusNode.unfocus();
+    widget.onChanged(combo);
+    return KeyEventResult.handled;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: TextStyle(
-                    color: fg,
-                    fontSize: 13.8,
-                    fontWeight: FontWeight.w600,
+    final hasCustom = widget.value.isNotEmpty;
+    final hasAuto = widget.detectedFallback.isNotEmpty;
+    final labelText = _recording
+        ? '请按下组合键…'
+        : (hasCustom
+            ? widget.value
+            : (hasAuto ? '自动: ${widget.detectedFallback}' : '点击录制 / 自动读取'));
+
+    final borderColor = _recording
+        ? const Color(0xFF0A84FF)
+        : (widget.isDark
+            ? Colors.white.withValues(alpha: 0.14)
+            : const Color(0xFF0F172A).withValues(alpha: 0.12));
+
+    final fillColor = _recording
+        ? const Color(0xFF0A84FF).withValues(alpha: widget.isDark ? 0.18 : 0.10)
+        : (widget.isDark
+            ? Colors.white.withValues(alpha: 0.08)
+            : Colors.white.withValues(alpha: 0.72));
+
+    final textColor = _recording
+        ? const Color(0xFF0A84FF)
+        : (hasCustom
+            ? widget.fg
+            : (hasAuto
+                ? widget.fg.withValues(alpha: 0.78)
+                : widget.subFg.withValues(alpha: 0.75)));
+
+    return Opacity(
+      opacity: widget.enabled ? 1.0 : 0.45,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.title,
+                    style: TextStyle(
+                      color: widget.fg,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  subtitle,
-                  style: TextStyle(
-                    color: subFg,
-                    fontSize: 11.8,
+                  const SizedBox(height: 2),
+                  Text(
+                    widget.subtitle,
+                    style: TextStyle(color: widget.subFg, fontSize: 12),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-          const SizedBox(width: 14),
-          SizedBox(
-            width: 190,
-            height: 34,
-            child: TextField(
-              controller: controller,
-              onChanged: onChanged,
+            const SizedBox(width: 14),
+            Focus(
+              focusNode: _focusNode,
+              onKeyEvent: _handleKeyEvent,
+              child: MouseRegion(
+                cursor: widget.enabled
+                    ? SystemMouseCursors.click
+                    : SystemMouseCursors.basic,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: widget.enabled
+                      ? () {
+                          setState(() => _recording = !_recording);
+                          if (_recording) {
+                            _focusNode.requestFocus();
+                          } else {
+                            _focusNode.unfocus();
+                          }
+                        }
+                      : null,
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 140),
+                    width: 184,
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: BoxDecoration(
+                      color: fillColor,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: borderColor,
+                        width: _recording ? 1.4 : 1.0,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.keyboard_rounded,
+                          size: 15,
+                          color: _recording
+                              ? const Color(0xFF0A84FF)
+                              : widget.subFg,
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            labelText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: textColor,
+                              fontSize: 12.2,
+                              fontWeight: (hasCustom || _recording)
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                        if (hasCustom && !_recording && widget.enabled)
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => widget.onChanged(''),
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 4),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 15,
+                                color: widget.subFg,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ClashHotkeyStatusFooter extends StatelessWidget {
+  const _ClashHotkeyStatusFooter({
+    required this.enabled,
+    required this.status,
+    required this.loading,
+    required this.nativeBridgeEnabled,
+    required this.isDark,
+    required this.fg,
+    required this.subFg,
+    required this.onRefresh,
+    required this.onSyncDetected,
+  });
+
+  final bool enabled;
+  final ClashHotkeyStatus status;
+  final bool loading;
+  final bool nativeBridgeEnabled;
+  final bool isDark;
+  final Color fg;
+  final Color subFg;
+  final VoidCallback onRefresh;
+  final VoidCallback onSyncDetected;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color dotColor;
+    final String statusText;
+    if (!nativeBridgeEnabled) {
+      dotColor = subFg.withValues(alpha: 0.55);
+      statusText = '留空时自动读取 Clash Verge Rev 的 verge.yaml 全局快捷键（Esc 取消，Backspace 恢复自动）';
+    } else if (status.clashRunning && status.globalHotkeyEnabled) {
+      if (status.hasAnyDetectedHotkey) {
+        dotColor = const Color(0xFF22C55E);
+        statusText = '已检测到 Clash Verge Rev 及本地全局快捷键，留空即可自动生效';
+      } else {
+        dotColor = const Color(0xFFF59E0B);
+        statusText = 'Clash Verge Rev 运行中，暂未在 verge.yaml 中检测到模式快捷键';
+      }
+    } else if (status.clashRunning && !status.globalHotkeyEnabled) {
+      dotColor = const Color(0xFFF59E0B);
+      statusText = '检测到 Clash Verge Rev，但全局快捷键开关未启用';
+    } else {
+      dotColor = subFg.withValues(alpha: 0.55);
+      statusText = '未检测到运行中的 Clash Verge Rev（请确认已启动并开启全局快捷键）';
+    }
+
+    Widget miniButton(String label, VoidCallback? onTap) {
+      return MouseRegion(
+        cursor:
+            onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.08)
+                  : const Color(0xFF0F172A).withValues(alpha: 0.06),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.12)
+                    : const Color(0xFF0F172A).withValues(alpha: 0.08),
+              ),
+            ),
+            child: Text(
+              label,
               style: TextStyle(
-                color: fg,
-                fontSize: 12.6,
-                fontWeight: FontWeight.w500,
-              ),
-              decoration: InputDecoration(
-                isDense: true,
-                hintText: hintText,
-                hintStyle: TextStyle(
-                  color: subFg.withValues(alpha: 0.65),
-                  fontSize: 12.2,
-                ),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                filled: true,
-                fillColor: isDark
-                    ? Colors.white.withValues(alpha: 0.08)
-                    : Colors.white.withValues(alpha: 0.72),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: BorderSide(
-                    color: isDark
-                        ? Colors.white.withValues(alpha: 0.14)
-                        : const Color(0xFF0F172A).withValues(alpha: 0.12),
-                  ),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: const BorderSide(
-                    color: Color(0xFF0A84FF),
-                    width: 1.4,
-                  ),
-                ),
+                color: fg.withValues(alpha: onTap != null ? 0.88 : 0.45),
+                fontSize: 11.6,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ),
-        ],
+        ),
+      );
+    }
+
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.45,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+        child: Row(
+          children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: dotColor,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                statusText,
+                style: TextStyle(color: subFg, fontSize: 11.8),
+              ),
+            ),
+            if (nativeBridgeEnabled) ...[
+              const SizedBox(width: 10),
+              if (status.hasAnyDetectedHotkey) ...[
+                miniButton('同步填入', enabled ? onSyncDetected : null),
+                const SizedBox(width: 6),
+              ],
+              miniButton(
+                loading ? '检测中…' : '重新检测',
+                (enabled && !loading) ? onRefresh : null,
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
