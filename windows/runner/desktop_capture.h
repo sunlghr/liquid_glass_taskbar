@@ -117,6 +117,13 @@ class DesktopCapture {
       int exclude_bottom_px,
       const RECT* overlay_client_rect);
 
+  // Returns true if the currently published overlay snapshot texture already
+  // covers |overlay_client_rect| (including edge blur padding, clamped to the
+  // monitor and above-bar bounds) so horizontal preview hot-switches can reuse
+  // the existing GPU texture with zero capture stall or texture reallocation.
+  bool OverlaySnapshotCovers(int exclude_bottom_px,
+                             const RECT& overlay_client_rect) const;
+
   // Releases the on-demand overlay snapshot buffer and shrinks the GPU texture
   // back to 1x1 transparent once all overlays/popups have closed.
   void ReleaseOverlaySnapshot();

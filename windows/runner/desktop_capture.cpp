@@ -994,6 +994,72 @@ uint64_t DesktopCapture::CaptureOverlaySnapshotAndFreeze(
   return PublishOverlayViaGdi(screen_cap, client_rect);
 }
 
+bool DesktopCapture::OverlaySnapshotCovers(
+    int exclude_bottom_px,
+    const RECT& overlay_client_rect) const {
+  if (shutting_down_.load(std::memory_order_acquire) ||
+      !running_.load(std::memory_order_acquire) ||
+      overlay_texture_id_ < 0) {
+    return false;
+  }
+
+  RECT client_rect{};
+  BackdropCaptureMetrics metrics{};
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    client_rect = target_client_rect_;
+    metrics = current_metrics_;
+  }
+  if (metrics.overlay_width <= 1 || metrics.overlay_height <= 1 ||
+      client_rect.right <= client_rect.left ||
+      client_rect.bottom <= client_rect.top) {
+    return false;
+  }
+
+  HMONITOR mon = MonitorFromRect(&client_rect, MONITOR_DEFAULTTONEAREST);
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  RECT mon_rect{};
+  if (mon && GetMonitorInfoW(mon, &mi)) {
+    mon_rect = mi.rcMonitor;
+  } else {
+    mon_rect = {0, 0, GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN)};
+  }
+
+  const int safe_bottom_screen = std::max<int>(
+      client_rect.top, client_rect.bottom - std::max(0, exclude_bottom_px));
+  const int pad = std::min(margin_px_, 16);
+  RECT need_screen{
+      client_rect.left + overlay_client_rect.left - pad,
+      client_rect.top + overlay_client_rect.top - pad,
+      client_rect.left + overlay_client_rect.right + pad,
+      client_rect.top + overlay_client_rect.bottom + pad,
+  };
+  need_screen.left =
+      std::clamp(need_screen.left, mon_rect.left, mon_rect.right);
+  need_screen.right =
+      std::clamp(need_screen.right, need_screen.left, mon_rect.right);
+  need_screen.top = std::clamp(need_screen.top, mon_rect.top, mon_rect.bottom);
+  const LONG bottom_limit = std::min<LONG>(
+      mon_rect.bottom, std::max<LONG>(need_screen.top, safe_bottom_screen));
+  need_screen.bottom =
+      std::clamp<LONG>(need_screen.bottom, need_screen.top, bottom_limit);
+
+  const int need_l = need_screen.left - client_rect.left;
+  const int need_t = need_screen.top - client_rect.top;
+  const int need_r = need_screen.right - client_rect.left;
+  const int need_b = need_screen.bottom - client_rect.top;
+
+  const int have_l = metrics.overlay_origin_x;
+  const int have_t = metrics.overlay_origin_y;
+  const int have_r = metrics.overlay_origin_x + metrics.overlay_width;
+  const int have_b = metrics.overlay_origin_y + metrics.overlay_height;
+
+  return have_l <= need_l && have_t <= need_t && have_r >= need_r &&
+         have_b >= need_b;
+}
+
 void DesktopCapture::PublishOverlayPlaceholder() {
   if (!overlay_state_) return;
   auto tiny = std::make_shared<FrameBuffer>();
@@ -1269,6 +1335,22 @@ bool DesktopCapture::VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
       mag_verify_after_ms_.load(std::memory_order_acquire);
   const uint64_t now = GetTickCount64();
   if (verify_after == 0 || now < verify_after) {
+    return true;
+  }
+
+  // Only run the Mag-vs-BitBlt comparison when the taskbar capsule is actually
+  // unobstructed on screen (not covered by a fullscreen game / topmost app),
+  // otherwise both Mag and BitBlt see the covering window and look identical.
+  const POINT probe_pt{
+      (geom.capture_rect.left + geom.capture_rect.right) / 2,
+      (geom.capture_rect.top + geom.capture_rect.bottom) / 2,
+  };
+  HWND top_at_center = WindowFromPoint(probe_pt);
+  if (top_at_center) {
+    top_at_center = GetAncestor(top_at_center, GA_ROOT);
+  }
+  if (top_at_center != target_hwnd_) {
+    mag_verify_after_ms_.store(now + 500, std::memory_order_release);
     return true;
   }
 

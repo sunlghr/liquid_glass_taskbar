@@ -2165,6 +2165,7 @@ void TaskbarShell::HandleMethodCall(
     double radius = 20.0;
     double required_headroom = static_cast<double>(kMenuHeadroomLogical);
     bool allow_focus = false;
+    bool capture_full_strip = false;
     ExtractDoubleArg(args, "left", &left);
     ExtractDoubleArg(args, "bottomOffset", &bottom_offset);
     ExtractDoubleArg(args, "width", &width);
@@ -2178,9 +2179,16 @@ void TaskbarShell::HandleMethodCall(
           allow_focus = *b;
         }
       }
+      auto strip_it = args->find(flutter::EncodableValue("captureFullStrip"));
+      if (strip_it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&strip_it->second)) {
+          capture_full_strip = *b;
+        }
+      }
     }
     SetOverlayPanelRegion(left, bottom_offset, width, height, radius,
-                          required_headroom, allow_focus, std::move(result));
+                          required_headroom, allow_focus, capture_full_strip,
+                          std::move(result));
     return;
   }
 
@@ -2931,64 +2939,108 @@ void TaskbarShell::RefreshWindowRegion(bool bar_only, bool redraw) {
   }
 }
 
-uint64_t TaskbarShell::CaptureSnapshotForActiveOverlay(
-    bool had_previous_overlay) {
-  if (!capture_ || !self_hwnd_) {
-    return 0;
+bool TaskbarShell::ComputeActiveOverlayClientRect(
+    int* out_exclude_bottom_px,
+    RECT* out_rect,
+    bool expand_full_strip) const {
+  if (!self_hwnd_) {
+    return false;
   }
-  if (had_previous_overlay) {
-    // Hide any live DWM thumbnails and shrink HRGN back to the bottom capsule
-    // before waiting one DWM vsync so the previous overlay no longer covers the
-    // foreground window before capture.
-    HideWindowThumbnails();
-    RefreshWindowRegion(true, true);
-    DwmFlush();
-  }
-
   HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
-  double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
-
+  const double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
   const int bar_height_px =
       static_cast<int>(base_bar_height_logical_ * dpr + 0.5);
   const int exclude_bottom_px = bar_height_px + 2;
+  if (out_exclude_bottom_px) {
+    *out_exclude_bottom_px = exclude_bottom_px;
+  }
 
   RECT client_cr{};
+  if (!GetClientRect(self_hwnd_, &client_cr)) {
+    return false;
+  }
+  const int client_w_px = client_cr.right - client_cr.left;
+  const int total_h_px = client_cr.bottom - client_cr.top;
+  const int safe_bottom_px = std::max(0, total_h_px - exclude_bottom_px);
+
   RECT overlay_rc{};
   bool has_overlay_rc = false;
-  if (GetClientRect(self_hwnd_, &client_cr)) {
-    const int total_h_px = client_cr.bottom - client_cr.top;
-    if (context_menu_open_ && context_menu_width_logical_ > 1.0 &&
-        context_menu_height_logical_ > 1.0) {
-      const int l = static_cast<int>(std::floor(context_menu_left_logical_ * dpr));
-      const int r = static_cast<int>(std::ceil(
-          (context_menu_left_logical_ + context_menu_width_logical_) * dpr));
-      int b = 0;
-      int t = 0;
-      if (overlay_use_bottom_offset_) {
-        b = total_h_px -
-            static_cast<int>(std::floor(overlay_bottom_offset_logical_ * dpr));
-        t = b - static_cast<int>(std::ceil(context_menu_height_logical_ * dpr));
-      } else {
-        t = static_cast<int>(std::floor(context_menu_top_logical_ * dpr));
-        b = static_cast<int>(std::ceil(
-            (context_menu_top_logical_ + context_menu_height_logical_) * dpr));
-      }
-      overlay_rc = RECT{l, t, r, b};
-      has_overlay_rc = true;
-    } else if (volume_popup_open_ && volume_popup_width_logical_ > 1.0 &&
-               volume_popup_height_logical_ > 1.0) {
-      const int l = static_cast<int>(std::floor(volume_popup_left_logical_ * dpr));
-      const int r = static_cast<int>(std::ceil(
-          (volume_popup_left_logical_ + volume_popup_width_logical_) * dpr));
-      const int b = total_h_px -
-          static_cast<int>(std::floor(volume_popup_bottom_offset_logical_ * dpr));
-      const int t =
-          b - static_cast<int>(std::ceil(volume_popup_height_logical_ * dpr));
-      overlay_rc = RECT{l, t, r, b};
-      has_overlay_rc = true;
+  if (context_menu_open_ && context_menu_width_logical_ > 1.0 &&
+      context_menu_height_logical_ > 1.0) {
+    const int l = static_cast<int>(std::floor(context_menu_left_logical_ * dpr));
+    const int r = static_cast<int>(std::ceil(
+        (context_menu_left_logical_ + context_menu_width_logical_) * dpr));
+    int b = 0;
+    int t = 0;
+    if (overlay_use_bottom_offset_) {
+      b = total_h_px -
+          static_cast<int>(std::floor(overlay_bottom_offset_logical_ * dpr));
+      t = b - static_cast<int>(std::ceil(context_menu_height_logical_ * dpr));
+    } else {
+      t = static_cast<int>(std::floor(context_menu_top_logical_ * dpr));
+      b = static_cast<int>(std::ceil(
+          (context_menu_top_logical_ + context_menu_height_logical_) * dpr));
     }
+    overlay_rc = RECT{l, t, r, b};
+    has_overlay_rc = true;
+  } else if (volume_popup_open_ && volume_popup_width_logical_ > 1.0 &&
+             volume_popup_height_logical_ > 1.0) {
+    const int l = static_cast<int>(std::floor(volume_popup_left_logical_ * dpr));
+    const int r = static_cast<int>(std::ceil(
+        (volume_popup_left_logical_ + volume_popup_width_logical_) * dpr));
+    const int b = total_h_px -
+        static_cast<int>(std::floor(volume_popup_bottom_offset_logical_ * dpr));
+    const int t =
+        b - static_cast<int>(std::ceil(volume_popup_height_logical_ * dpr));
+    overlay_rc = RECT{l, t, r, b};
+    has_overlay_rc = true;
   }
+
+  if (!has_overlay_rc) {
+    return false;
+  }
+
+  if (expand_full_strip) {
+    // Capture a full-width horizontal preview band above the taskbar so
+    // gliding across adjacent icons with differing window counts (1 <-> 2/3/4)
+    // reuses the exact same GPU texture with zero recapture or reallocation.
+    const LONG min_strip_h = static_cast<LONG>(std::ceil(220.0 * dpr));
+    overlay_rc.left = 0;
+    overlay_rc.right =
+        std::max<LONG>(overlay_rc.right, static_cast<LONG>(client_w_px));
+    overlay_rc.bottom =
+        std::max<LONG>(overlay_rc.bottom, static_cast<LONG>(safe_bottom_px));
+    overlay_rc.top = std::min<LONG>(
+        overlay_rc.top, std::max<LONG>(0L, overlay_rc.bottom - min_strip_h));
+  }
+
+  if (out_rect) {
+    *out_rect = overlay_rc;
+  }
+  return true;
+}
+
+uint64_t TaskbarShell::CaptureSnapshotForActiveOverlay(
+    bool had_previous_overlay,
+    bool capture_full_strip) {
+  if (!capture_ || !self_hwnd_) {
+    return 0;
+  }
+  if (had_previous_overlay && !capture_->IsUsingMagnification()) {
+    // Legacy GDI fallback only: hide DWM thumbnails and shrink HRGN back to
+    // the bottom capsule before one DWM vsync so BitBlt never captures the
+    // previous overlay. Use redraw=false to prevent synchronous GDI flash.
+    // In Magnification mode self_hwnd_ is already excluded by DWM directly.
+    HideWindowThumbnails();
+    RefreshWindowRegion(true, false);
+    DwmFlush();
+  }
+
+  int exclude_bottom_px = 0;
+  RECT overlay_rc{};
+  const bool has_overlay_rc = ComputeActiveOverlayClientRect(
+      &exclude_bottom_px, &overlay_rc, capture_full_strip);
 
   return capture_->CaptureOverlaySnapshotAndFreeze(
       exclude_bottom_px, has_overlay_rc ? &overlay_rc : nullptr);
@@ -3079,7 +3131,8 @@ void TaskbarShell::OnOverlayRevealPresentTimer() {
   if (shutting_down_.load(std::memory_order_acquire) || !reveal_waiting_) {
     return;
   }
-  DwmFlush();
+  // Avoid synchronous DwmFlush() here: blocking the Flutter UI thread for an
+  // extra VSync stalls the bottom taskbar's spring lens animation.
   CommitPendingReveals();
 }
 
@@ -3162,6 +3215,7 @@ void TaskbarShell::SetOverlayPanelRegion(
     double radius_logical,
     double /*required_headroom_logical*/,
     bool allow_focus,
+    bool capture_full_strip,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   if (!self_hwnd_) {
     if (result) result->Success();
@@ -3191,12 +3245,34 @@ void TaskbarShell::SetOverlayPanelRegion(
   }
 
   if (rect_changed) {
-    // Capture ONE clean, tightly-cropped uncovered snapshot into the on-demand
-    // overlay texture BEFORE SetWindowRgn expands, immediately return updated
-    // overlay metrics so Dart mounts LiquidPopupGlassPlate, and defer
-    // SetWindowRgn until Flutter's raster thread has sampled this generation
-    // and DWM has latched the presented frame (zero flash, zero deadlock).
-    const uint64_t target_gen = CaptureSnapshotForActiveOverlay(had_overlay);
+    int exclude_bottom_px = 0;
+    RECT exact_rc{};
+    const bool can_reuse_snapshot =
+        had_overlay && capture_ &&
+        ComputeActiveOverlayClientRect(&exclude_bottom_px, &exact_rc, false) &&
+        capture_->OverlaySnapshotCovers(exclude_bottom_px, exact_rc);
+
+    if (can_reuse_snapshot) {
+      // Existing overlay strip snapshot already covers the new bounds: update
+      // SetWindowRgn immediately with zero recapture, zero GPU texture churn,
+      // and zero UI-thread stalls.
+      pending_overlay_reveal_ = true;
+      if (!reveal_waiting_) {
+        CommitPendingReveals();
+      }
+      if (result) {
+        result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
+      }
+      return;
+    }
+
+    // Capture ONE clean, uncovered snapshot (full horizontal preview strip for
+    // window previews so subsequent icon-to-icon glides hit the fast reuse path)
+    // BEFORE SetWindowRgn expands, immediately return updated overlay metrics,
+    // and defer SetWindowRgn until Flutter's raster thread has sampled this
+    // generation (zero flash, zero deadlock).
+    const uint64_t target_gen =
+        CaptureSnapshotForActiveOverlay(had_overlay, capture_full_strip);
     pending_overlay_reveal_ = true;
     if (result) {
       result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
@@ -3252,7 +3328,7 @@ void TaskbarShell::ClearContextMenuRegion() {
   }
 
   if (was_open) {
-    RefreshWindowRegion(false, true);
+    RefreshWindowRegion(false, false);
     UpdateCaptureActiveHeight();
     if (!volume_popup_open_ && capture_) {
       capture_->ReleaseOverlaySnapshot();
@@ -3311,7 +3387,7 @@ void TaskbarShell::ClearVolumePopupRegion() {
     return;
   }
   volume_popup_open_ = false;
-  RefreshWindowRegion(false, true);
+  RefreshWindowRegion(false, false);
   UpdateCaptureActiveHeight();
   if (!context_menu_open_ && capture_) {
     capture_->ReleaseOverlaySnapshot();

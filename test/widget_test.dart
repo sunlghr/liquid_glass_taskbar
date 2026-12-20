@@ -921,13 +921,24 @@ void main() {
     await tester.pump(const Duration(milliseconds: 220));
     expect(find.byType(LiquidWindowPreviewPanel), findsOneWidget);
     expect(find.text('Notes.txt - Notepad'), findsOneWidget);
+    final initialPreviewState = tester.state(
+      find.byType(LiquidWindowPreviewPanel),
+    );
 
-    // 3. Glide to multi-window grouped app (slot 2 -> Edge) -> hot-switches preview
+    // 3. Glide to multi-window grouped app (slot 2 -> Edge) -> hot-switches
+    // preview IN PLACE (reusing the same State/shell without teardown flash)
     await mouse.moveTo(slotCenter(2));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 120));
     await tester.pump(const Duration(milliseconds: 220));
     expect(find.byType(LiquidWindowPreviewPanel), findsOneWidget);
+    expect(
+      identical(
+        tester.state(find.byType(LiquidWindowPreviewPanel)),
+        initialPreviewState,
+      ),
+      isTrue,
+    );
     expect(find.text('GitHub - Edge'), findsOneWidget);
     expect(find.text('Docs - Edge'), findsOneWidget);
 

@@ -226,9 +226,13 @@ class TaskbarShell {
                          int total_height_px,
                          double dpr,
                          bool bar_only = false,
-                         bool redraw = true);
-  void RefreshWindowRegion(bool bar_only = false, bool redraw = true);
-  uint64_t CaptureSnapshotForActiveOverlay(bool had_previous_overlay);
+                         bool redraw = false);
+  void RefreshWindowRegion(bool bar_only = false, bool redraw = false);
+  bool ComputeActiveOverlayClientRect(int* out_exclude_bottom_px,
+                                      RECT* out_rect,
+                                      bool expand_full_strip) const;
+  uint64_t CaptureSnapshotForActiveOverlay(bool had_previous_overlay,
+                                           bool capture_full_strip = false);
   void SetContextMenuRegion(double left_logical,
                             double top_logical,
                             double width_logical,
@@ -242,6 +246,7 @@ class TaskbarShell {
       double radius_logical,
       double required_headroom_logical,
       bool allow_focus,
+      bool capture_full_strip,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void ScheduleNextFrameReveal(uint64_t target_generation);
   void CommitPendingReveals();

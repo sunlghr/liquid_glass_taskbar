@@ -383,6 +383,7 @@ class NativeBridge {
     required double radius,
     required double requiredHeadroom,
     bool allowFocus = false,
+    bool captureFullStrip = false,
   }) async {
     try {
       final res = await _channel.invokeMethod<Map<Object?, Object?>>(
@@ -395,6 +396,7 @@ class NativeBridge {
           'radius': radius,
           'requiredHeadroom': requiredHeadroom,
           'allowFocus': allowFocus,
+          'captureFullStrip': captureFullStrip,
         },
       );
       if (res != null && res.isNotEmpty) {

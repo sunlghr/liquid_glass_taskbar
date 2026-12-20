@@ -190,11 +190,10 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
             oldWidget.layout.isListMode != widget.layout.isListMode ||
             !oldWidget.appItem.sameStateAs(widget.appItem);
     if (geometryChanged) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _pushThumbnails(_lastDy, _lastSx, _lastSy, _lastOpacity, force: true);
-        }
-      });
+      // Push updated DWM thumbnail slots immediately in the same frame so
+      // hot-switching across apps with different window counts never leaves
+      // previous thumbnails lingering for 1 frame in stale card bounds.
+      _pushThumbnails(_lastDy, _lastSx, _lastSy, _lastOpacity, force: true);
     }
   }
 

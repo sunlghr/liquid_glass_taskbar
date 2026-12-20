@@ -210,6 +210,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
   static const Duration _volumeAutoHideDelay = Duration(milliseconds: 1400);
 
   BackdropInfo _backdrop = const BackdropInfo();
+  BackdropInfo _overlayBackdrop = const BackdropInfo();
+  final ValueNotifier<int> _overlayRevision = ValueNotifier<int>(0);
   late List<AppWindowItem> _windows = widget.initialWindows;
   late SystemStatus _systemStatus = widget.initialSystemStatus;
   late ControlCenterState _controlState = widget.initialControlCenterState;
@@ -331,13 +333,13 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       }
       widget.onTuningChanged(payload.config);
       if (payload.backdrop != null) {
-        setState(() => _backdrop = payload.backdrop!);
+        _applyBackdropFromNative(payload.backdrop!);
       }
     });
 
     _backdropSub = NativeBridge.instance.onBackdropChanged.listen((info) {
       if (!mounted) return;
-      setState(() => _backdrop = info);
+      _applyBackdropFromNative(info);
     });
 
     _statusSub = NativeBridge.instance.onStatusChanged.listen((status) {
@@ -438,9 +440,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
   Future<void> _refreshBackdrop() async {
     final info = await NativeBridge.instance.getBackdropInfo();
     if (!mounted) return;
-    setState(() {
-      _backdrop = info;
-    });
+    _applyBackdropFromNative(info);
   }
 
   Future<void> _refreshWindowsAndStatus() async {
@@ -520,6 +520,36 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     _syncOpenTrayOverlayGeometry();
   }
 
+  bool _barBackdropChanged(BackdropInfo a, BackdropInfo b) =>
+      a.textureId != b.textureId ||
+      a.captureWidth != b.captureWidth ||
+      a.captureHeight != b.captureHeight ||
+      a.marginLeft != b.marginLeft ||
+      a.marginTop != b.marginTop ||
+      a.marginRight != b.marginRight ||
+      a.marginBottom != b.marginBottom ||
+      a.iconAtlasTextureId != b.iconAtlasTextureId ||
+      a.iconAtlasCols != b.iconAtlasCols ||
+      a.iconAtlasRows != b.iconAtlasRows;
+
+  void _notifyOverlayChanged() {
+    if (!mounted) return;
+    _overlayRevision.value = _overlayRevision.value + 1;
+  }
+
+  void _applyBackdropFromNative(BackdropInfo next, {bool updateOverlay = true}) {
+    _overlayBackdrop = next;
+    if (_barBackdropChanged(_backdrop, next)) {
+      if (mounted) {
+        setState(() => _backdrop = next);
+      } else {
+        _backdrop = next;
+      }
+    } else if (updateOverlay) {
+      _notifyOverlayChanged();
+    }
+  }
+
   void _syncOpenTrayOverlayGeometry() {
     final active = _activeOverlay;
     if (active == null ||
@@ -561,21 +591,20 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
         )
             .then((updated) {
           if (mounted && updated != null) {
-            setState(() => _backdrop = updated);
+            _applyBackdropFromNative(updated);
           }
         }),
       );
     }
-    setState(() {
-      _activeOverlay = _ActiveOverlay(
-        id: active.id,
-        kind: active.kind,
-        left: nextLeft,
-        width: nextWidth,
-        height: nextHeight,
-        radius: active.radius,
-      );
-    });
+    _activeOverlay = _ActiveOverlay(
+      id: active.id,
+      kind: active.kind,
+      left: nextLeft,
+      width: nextWidth,
+      height: nextHeight,
+      radius: active.radius,
+    );
+    _notifyOverlayChanged();
   }
 
   AppWindowItem? _findWindowGroupByKey(String? groupKey) {
@@ -633,29 +662,29 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           radius: active.radius,
           requiredHeadroom: _baseHeadroom,
           allowFocus: false,
+          captureFullStrip: true,
         )
             .then((updated) {
           if (mounted && updated != null) {
-            setState(() => _backdrop = updated);
+            _applyBackdropFromNative(updated);
           }
         }),
       );
     }
 
-    setState(() {
-      _activeOverlay = _ActiveOverlay(
-        id: active.id,
-        kind: active.kind,
-        left: nextLeft,
-        width: nextWidth,
-        height: nextHeight,
-        radius: active.radius,
-        previewGroupKey: live.effectiveGroupKey,
-        previewAnchorX: anchorX,
-        previewLayout: layout,
-        previewFallbackItem: live,
-      );
-    });
+    _activeOverlay = _ActiveOverlay(
+      id: active.id,
+      kind: active.kind,
+      left: nextLeft,
+      width: nextWidth,
+      height: nextHeight,
+      radius: active.radius,
+      previewGroupKey: live.effectiveGroupKey,
+      previewAnchorX: anchorX,
+      previewLayout: layout,
+      previewFallbackItem: live,
+    );
+    _notifyOverlayChanged();
   }
 
   void _cancelPreviewTimers() {
@@ -947,8 +976,9 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     _overlayCloseFallbackTimer?.cancel();
     BackdropInfo? updatedBackdrop;
     if (widget.enableNativeBridge) {
-      // Capture tightly-cropped on-demand overlay snapshot and obtain exact
-      // overlay origin metrics before mounting LiquidPopupGlassPlate.
+      // Capture tightly-cropped on-demand overlay snapshot (or full horizontal
+      // preview strip for windowPreview so adjacent icon glides reuse the GPU
+      // texture with zero stall) before mounting LiquidPopupGlassPlate.
       updatedBackdrop = await NativeBridge.instance.setOverlayPanel(
         left: left,
         bottomOffset: bottomOffset,
@@ -957,29 +987,29 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
         radius: scaledRadius,
         requiredHeadroom: _baseHeadroom,
         allowFocus: allowFocus,
+        captureFullStrip: kind == _OverlayKind.windowPreview,
       );
       if (!mounted || reqId != _overlaySeq) return;
     }
 
-    setState(() {
-      if (updatedBackdrop != null) {
-        _backdrop = updatedBackdrop;
-      }
-      _activeOverlay = _ActiveOverlay(
-        id: reqId,
-        kind: kind,
-        left: left,
-        width: scaledW,
-        height: scaledH,
-        radius: scaledRadius,
-        contextMenuItems: contextMenuItems,
-        previewGroupKey: previewGroupKey,
-        previewAnchorX: previewAnchorX,
-        previewLayout: previewLayout,
-        previewFallbackItem: previewFallbackItem,
-      );
-      _overlayVisible = true;
-    });
+    if (updatedBackdrop != null) {
+      _applyBackdropFromNative(updatedBackdrop, updateOverlay: false);
+    }
+    _activeOverlay = _ActiveOverlay(
+      id: reqId,
+      kind: kind,
+      left: left,
+      width: scaledW,
+      height: scaledH,
+      radius: scaledRadius,
+      contextMenuItems: contextMenuItems,
+      previewGroupKey: previewGroupKey,
+      previewAnchorX: previewAnchorX,
+      previewLayout: previewLayout,
+      previewFallbackItem: previewFallbackItem,
+    );
+    _overlayVisible = true;
+    _notifyOverlayChanged();
   }
 
   void _closeOverlay({bool notifyNative = true, bool immediate = false}) {
@@ -997,17 +1027,10 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     }
     if (immediate) {
       _overlayCloseFallbackTimer?.cancel();
-      if (mounted) {
-        setState(() {
-          _activeOverlay = null;
-          _overlayVisible = false;
-          _trayUipiNotice = null;
-        });
-      } else {
-        _activeOverlay = null;
-        _overlayVisible = false;
-        _trayUipiNotice = null;
-      }
+      _activeOverlay = null;
+      _overlayVisible = false;
+      _trayUipiNotice = null;
+      _notifyOverlayChanged();
       if (notifyNative && widget.enableNativeBridge) {
         if (active.kind == _OverlayKind.windowPreview) {
           NativeBridge.instance.clearWindowThumbnails();
@@ -1018,13 +1041,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     }
     if (!_overlayVisible) return;
     final closingId = active.id;
-    if (mounted) {
-      setState(() {
-        _overlayVisible = false;
-      });
-    } else {
-      _overlayVisible = false;
-    }
+    _overlayVisible = false;
+    _notifyOverlayChanged();
     _overlayCloseFallbackTimer?.cancel();
     _overlayCloseFallbackTimer = Timer(const Duration(milliseconds: 340), () {
       _onOverlayDismissed(closingId);
@@ -1036,15 +1054,9 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     if (active == null || active.id != overlayId || _overlayVisible) return;
     _overlayCloseFallbackTimer?.cancel();
     final wasPreview = active.kind == _OverlayKind.windowPreview;
-    if (mounted) {
-      setState(() {
-        _activeOverlay = null;
-        _trayUipiNotice = null;
-      });
-    } else {
-      _activeOverlay = null;
-      _trayUipiNotice = null;
-    }
+    _activeOverlay = null;
+    _trayUipiNotice = null;
+    _notifyOverlayChanged();
     if (widget.enableNativeBridge) {
       if (wasPreview) {
         NativeBridge.instance.clearWindowThumbnails();
@@ -1386,7 +1398,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
         )
             .then((updated) {
           if (mounted && updated != null) {
-            setState(() => _backdrop = updated);
+            _applyBackdropFromNative(updated);
           }
         }),
       );
@@ -1473,6 +1485,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     _volumeHideTimer?.cancel();
     _volumeOptimisticClearTimer?.cancel();
     _overlayCloseFallbackTimer?.cancel();
+    _overlayRevision.dispose();
     _cancelPreviewTimers();
     _tooltip.dispose();
     super.dispose();
@@ -1495,7 +1508,6 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           final viewportWidth = constraints.maxWidth;
           final viewportHeight = constraints.maxHeight;
           _lastViewportWidth = viewportWidth;
-          final activeOverlay = _activeOverlay;
           final volPopupW =
               (LiquidVolumePopup.popupWidth * popupScale).roundToDouble();
           final volPopupH =
@@ -1594,34 +1606,51 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
                 ),
               ),
 
-              // Active floating Liquid Glass overlay (glass backdrop & hairline
-              // border render 1:1 at target scaled dimensions with native DPR;
-              // only inner content scales so there is zero ghosting or offset)
-              if (activeOverlay != null)
-                Positioned(
-                  left: activeOverlay.left,
-                  bottom: popupBottom,
-                  width: activeOverlay.width,
-                  height: activeOverlay.height,
-                  child: IgnorePointer(
-                    ignoring: !_overlayVisible,
-                    child: LiquidPopupTransitionScope(
-                      visible: _overlayVisible,
-                      onDismissed: () => _onOverlayDismissed(activeOverlay.id),
-                      backdrop: _backdrop,
-                      popupLeft: activeOverlay.left,
-                      popupTop:
-                          viewportHeight - popupBottom - activeOverlay.height,
-                      child: _buildOverlayWidget(
-                        activeOverlay,
-                        isDark,
-                        viewportWidth,
-                        viewportHeight - popupBottom - activeOverlay.height,
-                        barGlassSettings,
-                      ),
-                    ),
-                  ),
+              // Active floating Liquid Glass overlay isolated via ValueNotifier
+              // so switching previews / popups never rebuilds the bottom taskbar
+              // glass capsule, icon strip, or hover lens indicator.
+              Positioned.fill(
+                child: ValueListenableBuilder<int>(
+                  valueListenable: _overlayRevision,
+                  builder: (context, _, _) {
+                    final activeOverlay = _activeOverlay;
+                    if (activeOverlay == null) {
+                      return const SizedBox.shrink();
+                    }
+                    final overlayTop =
+                        viewportHeight - popupBottom - activeOverlay.height;
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Positioned(
+                          left: activeOverlay.left,
+                          bottom: popupBottom,
+                          width: activeOverlay.width,
+                          height: activeOverlay.height,
+                          child: IgnorePointer(
+                            ignoring: !_overlayVisible,
+                            child: LiquidPopupTransitionScope(
+                              visible: _overlayVisible,
+                              onDismissed: () =>
+                                  _onOverlayDismissed(activeOverlay.id),
+                              backdrop: _overlayBackdrop,
+                              popupLeft: activeOverlay.left,
+                              popupTop: overlayTop,
+                              child: _buildOverlayWidget(
+                                activeOverlay,
+                                isDark,
+                                viewportWidth,
+                                overlayTop,
+                                barGlassSettings,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
                 ),
+              ),
 
               // Floating Liquid Glass volume popup above volume icon
               if (_volumePopupMounted)
@@ -1630,32 +1659,35 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
                   bottom: popupBottom,
                   width: volPopupW,
                   height: volPopupH,
-                  child: LiquidVolumePopup(
-                    visible: _volumePopupVisible,
-                    volume: _effectiveVolume,
-                    muted: _systemStatus.muted && _optimisticVolume == null,
-                    isDragging: _isDraggingVolumeSlider,
-                    isDarkGlass: isDark,
-                    glassSettings: barGlassSettings,
-                    backdrop: _backdrop,
-                    popupLeft: _volumePopupLeft,
-                    popupTop: viewportHeight - popupBottom - volPopupH,
-                    scale: popupScale,
-                    onScrollDelta: (delta) => _handleVolumeScroll(
-                      delta,
-                      _volumePopupLeft + volPopupW * 0.5,
-                      viewportWidth,
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: _overlayRevision,
+                    builder: (context, _, _) => LiquidVolumePopup(
+                      visible: _volumePopupVisible,
+                      volume: _effectiveVolume,
+                      muted: _systemStatus.muted && _optimisticVolume == null,
+                      isDragging: _isDraggingVolumeSlider,
+                      isDarkGlass: isDark,
+                      glassSettings: barGlassSettings,
+                      backdrop: _overlayBackdrop,
+                      popupLeft: _volumePopupLeft,
+                      popupTop: viewportHeight - popupBottom - volPopupH,
+                      scale: popupScale,
+                      onScrollDelta: (delta) => _handleVolumeScroll(
+                        delta,
+                        _volumePopupLeft + volPopupW * 0.5,
+                        viewportWidth,
+                      ),
+                      onDragStart: () {
+                        setState(() => _isDraggingVolumeSlider = true);
+                        _volumeHideTimer?.cancel();
+                      },
+                      onSliderChanged: _handleVolumeSliderChanged,
+                      onDragEnd: () {
+                        setState(() => _isDraggingVolumeSlider = false);
+                        _scheduleVolumePopupHide();
+                      },
+                      onDismissed: _onVolumePopupDismissed,
                     ),
-                    onDragStart: () {
-                      setState(() => _isDraggingVolumeSlider = true);
-                      _volumeHideTimer?.cancel();
-                    },
-                    onSliderChanged: _handleVolumeSliderChanged,
-                    onDragEnd: () {
-                      setState(() => _isDraggingVolumeSlider = false);
-                      _scheduleVolumePopupHide();
-                    },
-                    onDismissed: _onVolumePopupDismissed,
                   ),
                 ),
             ],
@@ -1785,9 +1817,9 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           targetHeight: overlay.height,
           targetRadius: overlay.radius,
           items: _trayIcons,
-          iconAtlasTextureId: _backdrop.iconAtlasTextureId,
-          iconAtlasCols: _backdrop.iconAtlasCols,
-          iconAtlasRows: _backdrop.iconAtlasRows,
+          iconAtlasTextureId: _overlayBackdrop.iconAtlasTextureId,
+          iconAtlasCols: _overlayBackdrop.iconAtlasCols,
+          iconAtlasRows: _overlayBackdrop.iconAtlasRows,
           uipiNotice: _trayUipiNotice,
           onHoverTooltip: (text, anchorX, anchorY) {
             if (!widget.enableNativeBridge) return;
@@ -1817,9 +1849,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
             );
             if (!mounted) return;
             if (res.uipiBlocked) {
-              setState(() {
-                _trayUipiNotice = '该应用为管理员权限，可点「原生托盘」或在设置中提权运行';
-              });
+              _trayUipiNotice = '该应用为管理员权限，可点「原生托盘」或在设置中提权运行';
+              _notifyOverlayChanged();
               _syncOpenTrayOverlayGeometry();
               return;
             }
@@ -1864,9 +1895,9 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           data: _startMenuData,
           pinnedWindows: _windows,
           updatePending: _systemStatus.updatePending,
-          iconAtlasTextureId: _backdrop.iconAtlasTextureId,
-          iconAtlasCols: _backdrop.iconAtlasCols,
-          iconAtlasRows: _backdrop.iconAtlasRows,
+          iconAtlasTextureId: _overlayBackdrop.iconAtlasTextureId,
+          iconAtlasCols: _overlayBackdrop.iconAtlasCols,
+          iconAtlasRows: _overlayBackdrop.iconAtlasRows,
           onLaunchPath: (path) {
             _closeOverlay();
             if (widget.enableNativeBridge) {
@@ -1900,12 +1931,12 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           everythingStatus: _everythingStatus,
           searchResponse: _everythingResponse,
           recentQueries: _recentSearchQueries,
-          iconAtlasTextureId: _backdrop.iconAtlasTextureId,
-          iconAtlasCols: _backdrop.iconAtlasCols,
-          iconAtlasRows: _backdrop.iconAtlasRows,
-          searchAtlasTextureId: _backdrop.searchAtlasTextureId,
-          searchAtlasCols: _backdrop.searchAtlasCols,
-          searchAtlasRows: _backdrop.searchAtlasRows,
+          iconAtlasTextureId: _overlayBackdrop.iconAtlasTextureId,
+          iconAtlasCols: _overlayBackdrop.iconAtlasCols,
+          iconAtlasRows: _overlayBackdrop.iconAtlasRows,
+          searchAtlasTextureId: _overlayBackdrop.searchAtlasTextureId,
+          searchAtlasCols: _overlayBackdrop.searchAtlasCols,
+          searchAtlasRows: _overlayBackdrop.searchAtlasRows,
           onQueryChanged: (query, filter, sort) {
             final reqId = ++_searchRequestSeq;
             if (query.trim().isEmpty) {
@@ -1979,8 +2010,11 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
               viewportWidth: viewportWidth,
               popupScale: scale,
             );
+        // Keep a stable key across windowPreview hot-switches so the popup
+        // shell, shader, and DWM thumbnail pipeline update in place without
+        // tearing down the panel or replaying a 0->1 fade flash.
         return LiquidWindowPreviewPanel(
-          key: ValueKey(overlay.id),
+          key: const ValueKey<String>('window_preview_panel'),
           appItem: item,
           isDarkGlass: isDark,
           glassSettings: glassSettings,
@@ -1990,9 +2024,9 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           targetHeight: overlay.height,
           targetRadius: overlay.radius,
           layout: layout,
-          iconAtlasTextureId: _backdrop.iconAtlasTextureId,
-          iconAtlasCols: _backdrop.iconAtlasCols,
-          iconAtlasRows: _backdrop.iconAtlasRows,
+          iconAtlasTextureId: _overlayBackdrop.iconAtlasTextureId,
+          iconAtlasCols: _overlayBackdrop.iconAtlasCols,
+          iconAtlasRows: _overlayBackdrop.iconAtlasRows,
           onPointerEnterPanel: () {
             _pointerInPreview = true;
             _previewHideTimer?.cancel();
@@ -2160,37 +2194,40 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           flex: 3,
           child: Align(
             alignment: Alignment.centerRight,
-            child: SystemTrayArea(
-              status: _isOverlayLogicallyOpen(_OverlayKind.trayOverflow)
-                  ? _systemStatus.copyWith(trayOverflowOpen: true)
-                  : _systemStatus,
-              volumeOverride: _optimisticVolume,
-              now: _now,
-              isDarkGlass: isDark,
-              onHoverTooltip: (text, anchorX) =>
-                  _tooltip.requestShow(text, anchorX, isDark),
-              onHideTooltip: _tooltip.hideImmediate,
-              onOpenTrayOverflow: (anchorX) {
-                _toggleTrayOverflow(anchorX, viewportWidth);
-              },
-              onOpenQuickSettings: (anchorX) {
-                _toggleControlCenter(anchorX, viewportWidth);
-              },
-              onOpenNotifications: (anchorX) {
-                _closeOverlay();
-                _dismissVolumePopupImmediate();
-                if (widget.enableNativeBridge) {
-                  NativeBridge.instance.sendSystemShortcut(
-                    'notifications',
-                    anchorX: anchorX,
-                  );
-                }
-              },
-              onTrayContextMenu: (area, anchorX) {
-                _openTrayContextMenuAt(area, anchorX, viewportWidth);
-              },
-              onVolumeScroll: (delta, anchorX) =>
-                  _handleVolumeScroll(delta, anchorX, viewportWidth),
+            child: ValueListenableBuilder<int>(
+              valueListenable: _overlayRevision,
+              builder: (context, _, _) => SystemTrayArea(
+                status: _isOverlayLogicallyOpen(_OverlayKind.trayOverflow)
+                    ? _systemStatus.copyWith(trayOverflowOpen: true)
+                    : _systemStatus,
+                volumeOverride: _optimisticVolume,
+                now: _now,
+                isDarkGlass: isDark,
+                onHoverTooltip: (text, anchorX) =>
+                    _tooltip.requestShow(text, anchorX, isDark),
+                onHideTooltip: _tooltip.hideImmediate,
+                onOpenTrayOverflow: (anchorX) {
+                  _toggleTrayOverflow(anchorX, viewportWidth);
+                },
+                onOpenQuickSettings: (anchorX) {
+                  _toggleControlCenter(anchorX, viewportWidth);
+                },
+                onOpenNotifications: (anchorX) {
+                  _closeOverlay();
+                  _dismissVolumePopupImmediate();
+                  if (widget.enableNativeBridge) {
+                    NativeBridge.instance.sendSystemShortcut(
+                      'notifications',
+                      anchorX: anchorX,
+                    );
+                  }
+                },
+                onTrayContextMenu: (area, anchorX) {
+                  _openTrayContextMenuAt(area, anchorX, viewportWidth);
+                },
+                onVolumeScroll: (delta, anchorX) =>
+                    _handleVolumeScroll(delta, anchorX, viewportWidth),
+              ),
             ),
           ),
         ),
