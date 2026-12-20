@@ -202,8 +202,19 @@ const FlutterDesktopPixelBuffer* DesktopCapture::CopyPixelBufferCallback(
   chosen->descriptor.release_callback =
       &DesktopCapture::ReleasePixelBufferCallback;
   chosen->descriptor.release_context = chosen;
-  state->consumed_generation.store(chosen->keep_alive->generation,
-                                   std::memory_order_release);
+  const uint64_t gen = chosen->keep_alive->generation;
+  state->consumed_generation.store(gen, std::memory_order_release);
+  uint64_t notify_target =
+      state->notify_target_generation.load(std::memory_order_acquire);
+  if (notify_target > 0 && gen >= notify_target &&
+      state->notify_target_generation.compare_exchange_strong(
+          notify_target, 0, std::memory_order_acq_rel)) {
+    HWND notify_hwnd = state->notify_hwnd.load(std::memory_order_acquire);
+    UINT notify_msg = state->notify_msg.load(std::memory_order_acquire);
+    if (notify_hwnd && notify_msg != 0 && IsWindow(notify_hwnd)) {
+      PostMessageW(notify_hwnd, notify_msg, 0, 0);
+    }
+  }
   return &chosen->descriptor;
 }
 
@@ -219,6 +230,37 @@ uint64_t DesktopCapture::GetOverlayConsumedGeneration() const {
     return 0;
   }
   return overlay_state_->consumed_generation.load(std::memory_order_acquire);
+}
+
+void DesktopCapture::SetOverlayConsumeNotify(uint64_t target_generation,
+                                             HWND hwnd,
+                                             UINT msg) {
+  if (!overlay_state_ || !hwnd || msg == 0 || target_generation == 0) {
+    ClearOverlayConsumeNotify();
+    return;
+  }
+  overlay_state_->notify_hwnd.store(hwnd, std::memory_order_release);
+  overlay_state_->notify_msg.store(msg, std::memory_order_release);
+  overlay_state_->notify_target_generation.store(target_generation,
+                                                 std::memory_order_release);
+  if (overlay_state_->consumed_generation.load(std::memory_order_acquire) >=
+      target_generation) {
+    uint64_t expected = target_generation;
+    if (overlay_state_->notify_target_generation.compare_exchange_strong(
+            expected, 0, std::memory_order_acq_rel) &&
+        IsWindow(hwnd)) {
+      PostMessageW(hwnd, msg, 0, 0);
+    }
+  }
+}
+
+void DesktopCapture::ClearOverlayConsumeNotify() {
+  if (!overlay_state_) {
+    return;
+  }
+  overlay_state_->notify_target_generation.store(0, std::memory_order_release);
+  overlay_state_->notify_hwnd.store(nullptr, std::memory_order_release);
+  overlay_state_->notify_msg.store(0, std::memory_order_release);
 }
 
 void DesktopCapture::UnregisterTextureCallback(void* user_data) {
@@ -307,6 +349,9 @@ void DesktopCapture::Stop() {
     bar_state_->shutting_down.store(true, std::memory_order_release);
   }
   if (overlay_state_) {
+    overlay_state_->notify_target_generation.store(0, std::memory_order_release);
+    overlay_state_->notify_hwnd.store(nullptr, std::memory_order_release);
+    overlay_state_->notify_msg.store(0, std::memory_order_release);
     overlay_state_->shutting_down.store(true, std::memory_order_release);
   }
   wake_cv_.notify_all();

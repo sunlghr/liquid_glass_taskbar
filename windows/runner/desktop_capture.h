@@ -92,6 +92,15 @@ class DesktopCapture {
   uint64_t GetConsumedGeneration() const;
   uint64_t GetOverlayConsumedGeneration() const;
 
+  // Arms a one-shot Win32 PostMessage notification from the raster thread once
+  // the overlay texture has consumed at least |target_generation|. Avoids
+  // FlutterEngine::SetNextFrameCallback (which has an unlocked race in
+  // flutter_windows.dll that can throw std::bad_function_call).
+  void SetOverlayConsumeNotify(uint64_t target_generation,
+                               HWND hwnd,
+                               UINT msg);
+  void ClearOverlayConsumeNotify();
+
   // Resumes (false) or pauses (true) live bar capture around open overlays.
   void SetOverlayFrozen(bool frozen);
 
@@ -132,6 +141,9 @@ class DesktopCapture {
     std::array<PixelBufferSlot, kPixelBufferPoolSize> pool{};
     std::atomic<bool> shutting_down{false};
     std::atomic<uint64_t> consumed_generation{0};
+    std::atomic<uint64_t> notify_target_generation{0};
+    std::atomic<HWND> notify_hwnd{nullptr};
+    std::atomic<UINT> notify_msg{0};
     bool alive = true;
   };
 

@@ -65,6 +65,9 @@ class NativeBridge {
       StreamController<StartMenuData>.broadcast();
   final StreamController<List<TrayIconItem>> _trayIconsUpdatedController =
       StreamController<List<TrayIconItem>>.broadcast();
+  final StreamController<EverythingSearchResponse>
+      _everythingResultsController =
+      StreamController<EverythingSearchResponse>.broadcast();
 
   Stream<void> get onWindowsChanged => _windowsChangedController.stream;
   Stream<ConfigUpdatePayload> get onConfigUpdated =>
@@ -81,6 +84,8 @@ class NativeBridge {
       _startMenuUpdatedController.stream;
   Stream<List<TrayIconItem>> get onTrayIconsUpdated =>
       _trayIconsUpdatedController.stream;
+  Stream<EverythingSearchResponse> get onEverythingSearchResults =>
+      _everythingResultsController.stream;
 
   Future<dynamic> _onNativeCall(MethodCall call) async {
     switch (call.method) {
@@ -137,6 +142,13 @@ class NativeBridge {
               .map(TrayIconItem.fromMap)
               .toList(growable: false);
           _trayIconsUpdatedController.add(items);
+        }
+      case 'onEverythingSearchResults':
+        final args = call.arguments;
+        if (args is Map<Object?, Object?>) {
+          _everythingResultsController.add(
+            EverythingSearchResponse.fromMap(args),
+          );
         }
     }
     return null;
@@ -672,6 +684,76 @@ class NativeBridge {
     return const ClashHotkeyStatus();
   }
 
+  Future<EverythingStatus> getEverythingStatus() async {
+    try {
+      final res = await _channel
+          .invokeMethod<Map<Object?, Object?>>('getEverythingStatus');
+      if (res != null) {
+        return EverythingStatus.fromMap(res);
+      }
+    } catch (_) {}
+    return const EverythingStatus();
+  }
+
+  Future<void> searchEverything({
+    required int requestId,
+    required String query,
+    String filter = 'all',
+    String sort = 'runCount',
+    int maxResults = 40,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('searchEverything', {
+        'requestId': requestId,
+        'query': query,
+        'filter': filter,
+        'sort': sort,
+        'maxResults': maxResults,
+      });
+    } catch (_) {}
+  }
+
+  Future<bool> openSearchResult(String path) async {
+    try {
+      final res = await _channel.invokeMethod<bool>(
+        'openSearchResult',
+        {'path': path},
+      );
+      return res ?? false;
+    } catch (_) {}
+    return false;
+  }
+
+  Future<bool> revealSearchResult(String path) async {
+    try {
+      final res = await _channel.invokeMethod<bool>(
+        'revealSearchResult',
+        {'path': path},
+      );
+      return res ?? false;
+    } catch (_) {}
+    return false;
+  }
+
+  Future<bool> launchEverything() async {
+    try {
+      final res = await _channel.invokeMethod<bool>('launchEverything');
+      return res ?? false;
+    } catch (_) {}
+    return false;
+  }
+
+  Future<bool> openInEverything(String query) async {
+    try {
+      final res = await _channel.invokeMethod<bool>(
+        'openInEverything',
+        {'query': query},
+      );
+      return res ?? false;
+    } catch (_) {}
+    return false;
+  }
+
   Future<StartupStatus> getStartupStatus() async {
     try {
       final res = await _channel
@@ -686,6 +768,7 @@ class NativeBridge {
   Future<StartupStatus> setStartupSettings({
     required bool enabled,
     required bool useScheduledTask,
+    bool runElevated = false,
   }) async {
     try {
       final res = await _channel.invokeMethod<Map<Object?, Object?>>(
@@ -693,6 +776,7 @@ class NativeBridge {
         {
           'enabled': enabled,
           'useScheduledTask': useScheduledTask,
+          'runElevated': runElevated,
         },
       );
       if (res != null) {
@@ -702,8 +786,35 @@ class NativeBridge {
     return StartupStatus(
       enabled: enabled,
       useScheduledTask: useScheduledTask,
+      runElevated: runElevated,
       ok: false,
     );
+  }
+
+  Future<ElevationStatus> getElevationStatus() async {
+    try {
+      final res = await _channel
+          .invokeMethod<Map<Object?, Object?>>('getElevationStatus');
+      if (res != null) {
+        return ElevationStatus.fromMap(res);
+      }
+    } catch (_) {}
+    return const ElevationStatus(ok: false);
+  }
+
+  Future<ElevationStatus> relaunchWithElevation({
+    required bool elevated,
+  }) async {
+    try {
+      final res = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'relaunchWithElevation',
+        {'elevated': elevated},
+      );
+      if (res != null) {
+        return ElevationStatus.fromMap(res);
+      }
+    } catch (_) {}
+    return const ElevationStatus(ok: false);
   }
 
   Future<void> setNativeTaskbarHidden(bool hidden) async {
@@ -756,6 +867,12 @@ class NativeBridge {
   Future<void> toggleMaximizeWindow() async {
     try {
       await _channel.invokeMethod<void>('toggleMaximizeWindow');
+    } catch (_) {}
+  }
+
+  Future<void> notifyFirstFrameReady() async {
+    try {
+      await _channel.invokeMethod<void>('notifyFirstFrameReady');
     } catch (_) {}
   }
 

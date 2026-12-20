@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "desktop_capture.h"
+#include "everything_search.h"
 #include "shell_panels.h"
 #include "taskbar_tooltip.h"
 #include "tray_proxy.h"
@@ -36,6 +37,7 @@ class TaskbarShell {
   static constexpr UINT_PTR kFullscreenCheckTimerId = 4006;
   static constexpr UINT_PTR kOverlayRevealTimerId = 4007;
   static constexpr UINT_PTR kOverlayCloseFallbackTimerId = 4008;
+  static constexpr UINT_PTR kOverlayRevealPresentTimerId = 4009;
 
   static constexpr UINT kWmOverflowFallback = WM_APP + 12;
   static constexpr UINT kWmStatusUpdated = WM_APP + 13;
@@ -45,10 +47,14 @@ class TaskbarShell {
   static constexpr UINT kWmStartAppsUpdated = WM_APP + 17;
   static constexpr UINT kWmTrayIconsUpdated = WM_APP + 18;
   static constexpr UINT kWmRevealFrameReady = WM_APP + 19;
+  static constexpr UINT kWmSearchResultsUpdated = WM_APP + 20;
+  static constexpr UINT kWmQueryElevated = WM_APP + 21;
+  static constexpr UINT kWmFirstFrameReady = WM_APP + 22;
 
   static constexpr WPARAM kHotkeyWinX = 1;
   static constexpr WPARAM kHotkeyQuickSettings = 2;
   static constexpr WPARAM kHotkeyStartMenu = 3;
+  static constexpr WPARAM kHotkeySearch = 4;
 
   // Fixed full headroom (accommodates Start Menu scaled up to 125%) so opening
   // ANY menu NEVER resizes the Win32 HWND or recreates the ANGLE/D3D11
@@ -86,6 +92,7 @@ class TaskbarShell {
   void OnOverflowWatchTimer();
   void OnFullscreenCheckTimer();
   void OnOverlayRevealTimer();
+  void OnOverlayRevealPresentTimer();
   void OnOverlayCloseFallbackTimer();
   void OnOverflowFallbackMessage();
   void OnStatusUpdatedMessage();
@@ -95,6 +102,7 @@ class TaskbarShell {
   void OnStartAppsUpdatedMessage();
   void OnTrayIconsUpdatedMessage();
   void OnRevealFrameReadyMessage();
+  void OnSearchResultsUpdatedMessage();
   void OnSessionLockChanged(bool locked);
   void OnDisplayStateChanged(bool display_on);
   bool AllowWindowActivation() const { return overlay_allows_focus_; }
@@ -107,15 +115,26 @@ class TaskbarShell {
   static bool SaveConfigJson(const std::string& json);
 
   // Windows logon auto-start management (Registry Run key or Task Scheduler
-  // ONLOGON task for earlier launch).
+  // ONLOGON task for earlier launch, optionally with HighestAvailable run
+  // level so UAC prompts are skipped at logon).
   static flutter::EncodableMap QueryStartupStatus();
   static flutter::EncodableMap ApplyStartupSettings(bool enabled,
-                                                    bool use_scheduled_task);
+                                                    bool use_scheduled_task,
+                                                    bool run_elevated = false);
+
+  // Installs process-wide crash/terminate handlers (dump + native taskbar
+  // restore) early during startup.
+  static void InstallCrashHandlers();
 
   // Ensures the native Windows taskbar is always visible again on exit/crash.
   // When |force| is true, restores Shell_TrayWnd even if called from a
   // separate process (such as --uninstall or --installer).
   static void RestoreNativeTaskbar(bool force = false);
+
+  // Suppresses restoring the native Windows taskbar during a seamless
+  // in-place elevation/de-elevation handoff (--replace-running).
+  static bool ShouldSuppressRestoreOnExit();
+  static void SetSuppressRestoreOnExit(bool suppress);
 
  private:
   static constexpr int kIconAtlasCols = 16;
@@ -223,7 +242,6 @@ class TaskbarShell {
       bool allow_focus,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void ScheduleNextFrameReveal(uint64_t target_generation);
-  void ArmRevealFrameCallback();
   void CommitPendingReveals();
   void ClearContextMenuRegion();
   void SetVolumePopupRegion(double left_logical,
@@ -394,6 +412,7 @@ class TaskbarShell {
   bool intercept_winx_ = true;
   bool intercept_quick_settings_ = true;
   bool intercept_start_menu_ = true;
+  bool intercept_search_ = true;
 
   int active_headroom_logical_ = kMenuHeadroomLogical;
   bool context_menu_open_ = false;
@@ -412,8 +431,6 @@ class TaskbarShell {
 
   uint64_t reveal_callback_seq_ = 0;
   uint64_t target_reveal_generation_ = 0;
-  int reveal_rearm_count_ = 0;
-  bool next_frame_cb_armed_ = false;
   bool reveal_waiting_ = false;
   bool pending_overlay_reveal_ = false;
   bool pending_volume_reveal_ = false;
@@ -518,6 +535,11 @@ class TaskbarShell {
   TrayProxy tray_proxy_;
   std::unordered_map<int64_t, std::pair<int, uint64_t>> tray_icon_slots_;
   int64_t next_tray_slot_key_ = 900000;
+
+  EverythingSearch everything_search_;
+  std::mutex search_result_mutex_;
+  EverythingSearchResult staged_search_result_{};
+  bool has_staged_search_result_ = false;
 };
 
 #endif  // RUNNER_TASKBAR_SHELL_H_

@@ -11,6 +11,7 @@ import 'settings/liquid_glass_settings_app.dart';
 import 'widgets/liquid_backdrop_layer.dart';
 import 'widgets/liquid_context_menu.dart';
 import 'widgets/liquid_control_center.dart';
+import 'widgets/liquid_everything_search.dart';
 import 'widgets/liquid_popup_surface.dart';
 import 'widgets/liquid_start_menu.dart';
 import 'widgets/liquid_taskbar_lens_indicator.dart';
@@ -62,6 +63,7 @@ enum _OverlayKind {
   winX,
   controlCenter,
   startMenu,
+  everythingSearch,
   trayOverflow,
   windowPreview,
 }
@@ -102,6 +104,8 @@ class LiquidGlassTaskbarApp extends StatefulWidget {
     this.initialControlCenterState = const ControlCenterState(),
     this.initialStartMenuData = const StartMenuData(),
     this.initialTrayIcons = const [],
+    this.initialEverythingStatus = const EverythingStatus(),
+    this.initialEverythingResponse = const EverythingSearchResponse(),
     super.key,
   });
 
@@ -111,6 +115,8 @@ class LiquidGlassTaskbarApp extends StatefulWidget {
   final ControlCenterState initialControlCenterState;
   final StartMenuData initialStartMenuData;
   final List<TrayIconItem> initialTrayIcons;
+  final EverythingStatus initialEverythingStatus;
+  final EverythingSearchResponse initialEverythingResponse;
 
   @override
   State<LiquidGlassTaskbarApp> createState() => _LiquidGlassTaskbarAppState();
@@ -158,6 +164,8 @@ class _LiquidGlassTaskbarAppState extends State<LiquidGlassTaskbarApp> {
           initialControlCenterState: widget.initialControlCenterState,
           initialStartMenuData: widget.initialStartMenuData,
           initialTrayIcons: widget.initialTrayIcons,
+          initialEverythingStatus: widget.initialEverythingStatus,
+          initialEverythingResponse: widget.initialEverythingResponse,
           tuning: _tuning,
           onTuningChanged: (next) => setState(() => _tuning = next),
         ),
@@ -176,6 +184,8 @@ class TaskbarShellPage extends StatefulWidget {
     this.initialControlCenterState = const ControlCenterState(),
     this.initialStartMenuData = const StartMenuData(),
     this.initialTrayIcons = const [],
+    this.initialEverythingStatus = const EverythingStatus(),
+    this.initialEverythingResponse = const EverythingSearchResponse(),
     super.key,
   });
 
@@ -185,6 +195,8 @@ class TaskbarShellPage extends StatefulWidget {
   final ControlCenterState initialControlCenterState;
   final StartMenuData initialStartMenuData;
   final List<TrayIconItem> initialTrayIcons;
+  final EverythingStatus initialEverythingStatus;
+  final EverythingSearchResponse initialEverythingResponse;
   final GlassTuningConfig tuning;
   final ValueChanged<GlassTuningConfig> onTuningChanged;
 
@@ -203,6 +215,11 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
   late ControlCenterState _controlState = widget.initialControlCenterState;
   late StartMenuData _startMenuData = widget.initialStartMenuData;
   late List<TrayIconItem> _trayIcons = widget.initialTrayIcons;
+  late EverythingStatus _everythingStatus = widget.initialEverythingStatus;
+  late EverythingSearchResponse _everythingResponse =
+      widget.initialEverythingResponse;
+  final List<String> _recentSearchQueries = [];
+  int _searchRequestSeq = 0;
   String? _trayUipiNotice;
   double _lastTrayAnchorX = 0.0;
   DateTime _now = DateTime.now();
@@ -255,6 +272,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
   StreamSubscription<ControlCenterState>? _ccUpdatedSub;
   StreamSubscription<StartMenuData>? _startUpdatedSub;
   StreamSubscription<List<TrayIconItem>>? _trayIconsSub;
+  StreamSubscription<EverythingSearchResponse>? _everythingSearchSub;
   Timer? _pollTimer;
   Timer? _clockTimer;
 
@@ -267,6 +285,11 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     );
     if (widget.enableNativeBridge) {
       _initNative();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(NativeBridge.instance.notifyFirstFrameReady());
+        }
+      });
     }
     _scheduleNextMinuteTick();
   }
@@ -344,6 +367,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           _toggleControlCenter(vw - 118.0, vw);
         case 'startMenu':
           _toggleStartMenu(vw);
+        case 'search':
+          _toggleEverythingSearch(vw);
       }
     });
 
@@ -362,6 +387,18 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       if (!mounted) return;
       setState(() => _trayIcons = icons);
       _syncOpenTrayOverlayGeometry();
+    });
+
+    _everythingSearchSub =
+        NativeBridge.instance.onEverythingSearchResults.listen((res) {
+      if (!mounted || res.requestId < _searchRequestSeq) return;
+      setState(() {
+        _everythingResponse = res;
+        _everythingStatus = EverythingStatus(
+          running: res.everythingRunning,
+          installed: _everythingStatus.installed || res.everythingRunning,
+        );
+      });
     });
 
     unawaited(_refreshTrayIcons());
@@ -454,6 +491,25 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     final data = await NativeBridge.instance.getStartMenuApps();
     if (!mounted) return;
     setState(() => _startMenuData = data);
+  }
+
+  Future<void> _refreshEverythingStatus() async {
+    if (!widget.enableNativeBridge) return;
+    final status = await NativeBridge.instance.getEverythingStatus();
+    if (!mounted) return;
+    setState(() => _everythingStatus = status);
+  }
+
+  void _recordRecentSearchQuery(String query) {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return;
+    _recentSearchQueries.removeWhere(
+      (e) => e.toLowerCase() == trimmed.toLowerCase(),
+    );
+    _recentSearchQueries.insert(0, trimmed);
+    if (_recentSearchQueries.length > 8) {
+      _recentSearchQueries.removeRange(8, _recentSearchQueries.length);
+    }
   }
 
   Future<void> _refreshTrayIcons() async {
@@ -1075,6 +1131,33 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     _refreshStartMenuApps();
   }
 
+  void _toggleEverythingSearch(double viewportWidth, {bool forceOpen = false}) {
+    if (!widget.tuning.enableEverythingSearch) {
+      _toggleStartMenu(viewportWidth, forceOpen: forceOpen);
+      return;
+    }
+    if (!forceOpen && _isOverlayLogicallyOpen(_OverlayKind.everythingSearch)) {
+      _closeOverlay();
+      return;
+    }
+    setState(() {
+      _everythingResponse = EverythingSearchResponse(
+        everythingRunning: _everythingStatus.running,
+      );
+    });
+    _showOverlay(
+      kind: _OverlayKind.everythingSearch,
+      anchorX: viewportWidth * 0.5,
+      viewportWidth: viewportWidth,
+      width: LiquidEverythingSearch.panelWidth,
+      height: LiquidEverythingSearch.panelHeight,
+      radius: LiquidEverythingSearch.panelRadius,
+      allowFocus: true,
+    );
+    _refreshStartMenuApps();
+    _refreshEverythingStatus();
+  }
+
   void _openTaskbarContextMenuAt(double anchorX, double viewportWidth) {
     final items = [
       LiquidContextMenuAction(
@@ -1384,6 +1467,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     _ccUpdatedSub?.cancel();
     _startUpdatedSub?.cancel();
     _trayIconsSub?.cancel();
+    _everythingSearchSub?.cancel();
     _pollTimer?.cancel();
     _clockTimer?.cancel();
     _volumeHideTimer?.cancel();
@@ -1615,7 +1699,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           onDismiss: _closeOverlay,
           onSelectAction: (action) {
             if (action == 'search') {
-              _toggleStartMenu(viewportWidth, forceOpen: true);
+              _toggleEverythingSearch(viewportWidth, forceOpen: true);
               return;
             }
             _closeOverlay();
@@ -1734,7 +1818,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
             if (!mounted) return;
             if (res.uipiBlocked) {
               setState(() {
-                _trayUipiNotice = '该应用为管理员权限，请点右上角「原生托盘」';
+                _trayUipiNotice = '该应用为管理员权限，可点「原生托盘」或在设置中提权运行';
               });
               _syncOpenTrayOverlayGeometry();
               return;
@@ -1798,6 +1882,82 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
             _closeOverlay();
             if (widget.enableNativeBridge) {
               NativeBridge.instance.executeWinXAction(action);
+            }
+          },
+          onDismiss: _closeOverlay,
+        );
+
+      case _OverlayKind.everythingSearch:
+        return LiquidEverythingSearch(
+          key: ValueKey(overlay.id),
+          isDarkGlass: isDark,
+          glassSettings: glassSettings,
+          targetWidth: overlay.width,
+          targetHeight: overlay.height,
+          targetRadius: overlay.radius,
+          startMenuData: _startMenuData,
+          pinnedWindows: _windows,
+          everythingStatus: _everythingStatus,
+          searchResponse: _everythingResponse,
+          recentQueries: _recentSearchQueries,
+          iconAtlasTextureId: _backdrop.iconAtlasTextureId,
+          iconAtlasCols: _backdrop.iconAtlasCols,
+          iconAtlasRows: _backdrop.iconAtlasRows,
+          searchAtlasTextureId: _backdrop.searchAtlasTextureId,
+          searchAtlasCols: _backdrop.searchAtlasCols,
+          searchAtlasRows: _backdrop.searchAtlasRows,
+          onQueryChanged: (query, filter, sort) {
+            final reqId = ++_searchRequestSeq;
+            if (query.trim().isEmpty) {
+              setState(() {
+                _everythingResponse = EverythingSearchResponse(
+                  requestId: reqId,
+                  everythingRunning: _everythingStatus.running,
+                );
+              });
+              return;
+            }
+            if (widget.enableNativeBridge) {
+              unawaited(
+                NativeBridge.instance.searchEverything(
+                  requestId: reqId,
+                  query: query,
+                  filter: filter,
+                  sort: sort,
+                  maxResults: 40,
+                ),
+              );
+            }
+          },
+          onOpenPath: (path, queryToRecord) {
+            _recordRecentSearchQuery(queryToRecord);
+            _closeOverlay();
+            if (widget.enableNativeBridge) {
+              unawaited(NativeBridge.instance.openSearchResult(path));
+            }
+          },
+          onRevealPath: (path) {
+            _closeOverlay();
+            if (widget.enableNativeBridge) {
+              unawaited(NativeBridge.instance.revealSearchResult(path));
+            }
+          },
+          onLaunchEverything: () {
+            if (!widget.enableNativeBridge) return;
+            unawaited(
+              NativeBridge.instance.launchEverything().then((_) async {
+                await Future<void>.delayed(const Duration(milliseconds: 700));
+                if (mounted) {
+                  await _refreshEverythingStatus();
+                }
+              }),
+            );
+          },
+          onOpenInEverything: (query) {
+            _recordRecentSearchQuery(query);
+            _closeOverlay();
+            if (widget.enableNativeBridge) {
+              unawaited(NativeBridge.instance.openInEverything(query));
             }
           },
           onDismiss: _closeOverlay,
@@ -1902,7 +2062,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
                 return;
               }
               if (action == 'search') {
-                _toggleStartMenu(viewportWidth, forceOpen: true);
+                _toggleEverythingSearch(viewportWidth);
                 return;
               }
               _closeOverlay();

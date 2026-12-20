@@ -3,13 +3,16 @@
 #include <flutter/standard_method_codec.h>
 #include <flutter_plugin_registrar.h>
 
+#include <cstdio>
 #include <optional>
 #include <string>
 #include <thread>
 #include <utility>
 
+#include "everything_search.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "json_value.h"
+#include "process_elevation.h"
 #include "shell_panels.h"
 
 namespace {
@@ -127,17 +130,41 @@ bool FlutterWindow::OnCreate() {
       desktop_capture_->Start(tex_registrar, GetHandle(), 24);
     }
 
+    // Allow Medium-IL settings/installer/relaunch processes to send config,
+    // commands, and elevation queries to an elevated taskbar instance.
+    ChangeWindowMessageFilterEx(GetHandle(), WM_COPYDATA, MSGFLT_ALLOW,
+                                nullptr);
+    ChangeWindowMessageFilterEx(GetHandle(), TaskbarShell::kWmQueryElevated,
+                                MSGFLT_ALLOW, nullptr);
+
     taskbar_shell_ = std::make_unique<TaskbarShell>();
     taskbar_shell_->Initialize(flutter_controller_->engine(), tex_registrar,
                                GetHandle(), desktop_capture_.get());
     UpdateCaptureBounds();
   }
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() { this->Show(); });
-
-  flutter_controller_->ForceRedraw();
+  if (IsStandardChromeWindow()) {
+    flutter_controller_->ForceRedraw();
+    RevealWindowOnce();
+  } else {
+    // Avoid FlutterEngine::SetNextFrameCallback (upstream unlocked race in
+    // flutter_windows.dll can throw std::bad_function_call). Dart signals
+    // kWmFirstFrameReady on its first post-frame callback, with a 250 ms
+    // fallback timer so the taskbar always becomes visible.
+    SetTimer(GetHandle(), kFirstFrameShowTimerId, 250, nullptr);
+    flutter_controller_->ForceRedraw();
+  }
 
   return true;
+}
+
+void FlutterWindow::RevealWindowOnce() {
+  if (window_shown_ || !GetHandle()) {
+    return;
+  }
+  window_shown_ = true;
+  KillTimer(GetHandle(), kFirstFrameShowTimerId);
+  this->Show();
 }
 
 void FlutterWindow::SetupSettingsChannel() {
@@ -170,6 +197,34 @@ void FlutterWindow::SetupSettingsChannel() {
           HWND taskbar =
               FindWindowW(nullptr, TaskbarShell::kTaskbarWindowTitle);
           result->Success(flutter::EncodableValue(taskbar != nullptr));
+          return;
+        }
+
+        if (method == "getEverythingStatus") {
+          auto state = settings_async_state_;
+          HWND hwnd = GetHandle();
+          std::thread([state, hwnd, res = std::move(result)]() mutable {
+            flutter::EncodableMap map;
+            map[flutter::EncodableValue("running")] =
+                flutter::EncodableValue(EverythingSearch::IsEverythingRunning());
+            map[flutter::EncodableValue("installed")] = flutter::EncodableValue(
+                !EverythingSearch::FindEverythingExePath().empty());
+            auto payload = flutter::EncodableValue(std::move(map));
+            if (!state || !state->alive.load(std::memory_order_acquire)) {
+              return;
+            }
+            {
+              std::lock_guard<std::mutex> lock(state->mutex);
+              if (!state->alive.load(std::memory_order_acquire)) {
+                return;
+              }
+              state->pending.push_back(
+                  PendingSettingsResult{std::move(res), std::move(payload)});
+            }
+            if (hwnd && IsWindow(hwnd)) {
+              PostMessageW(hwnd, kWmSettingsAsyncResult, 0, 0);
+            }
+          }).detach();
           return;
         }
 
@@ -237,12 +292,149 @@ void FlutterWindow::SetupSettingsChannel() {
               std::get_if<flutter::EncodableMap>(call.arguments());
           const bool enabled = ExtractBoolMap(args, "enabled", false);
           const bool use_task = ExtractBoolMap(args, "useScheduledTask", false);
+          const bool run_elevated = ExtractBoolMap(args, "runElevated", false);
           auto state = settings_async_state_;
           HWND hwnd = GetHandle();
-          std::thread([state, hwnd, enabled, use_task,
+          std::thread([state, hwnd, enabled, use_task, run_elevated,
                        res = std::move(result)]() mutable {
             auto payload = flutter::EncodableValue(
-                TaskbarShell::ApplyStartupSettings(enabled, use_task));
+                TaskbarShell::ApplyStartupSettings(enabled, use_task,
+                                                   run_elevated));
+            if (!state || !state->alive.load(std::memory_order_acquire)) {
+              return;
+            }
+            {
+              std::lock_guard<std::mutex> lock(state->mutex);
+              if (!state->alive.load(std::memory_order_acquire)) {
+                return;
+              }
+              state->pending.push_back(
+                  PendingSettingsResult{std::move(res), std::move(payload)});
+            }
+            if (hwnd && IsWindow(hwnd)) {
+              PostMessageW(hwnd, kWmSettingsAsyncResult, 0, 0);
+            }
+          }).detach();
+          return;
+        }
+
+        if (method == "getElevationStatus") {
+          const auto info = process_elevation::QueryWindowElevationInfo(
+              TaskbarShell::kTaskbarWindowTitle,
+              TaskbarShell::kWmQueryElevated);
+          flutter::EncodableMap map;
+          map[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
+          map[flutter::EncodableValue("isElevated")] =
+              flutter::EncodableValue(info.running && info.elevated);
+          map[flutter::EncodableValue("taskbarRunning")] =
+              flutter::EncodableValue(info.running);
+          map[flutter::EncodableValue("settingsElevated")] =
+              flutter::EncodableValue(
+                  process_elevation::IsCurrentProcessElevated());
+          map[flutter::EncodableValue("reason")] =
+              flutter::EncodableValue(std::string());
+          result->Success(flutter::EncodableValue(std::move(map)));
+          return;
+        }
+
+        if (method == "relaunchWithElevation") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          const bool elevated = ExtractBoolMap(args, "elevated", true);
+          auto state = settings_async_state_;
+          HWND hwnd = GetHandle();
+          std::thread([state, hwnd, elevated,
+                       res = std::move(result)]() mutable {
+            const auto before = process_elevation::QueryWindowElevationInfo(
+                TaskbarShell::kTaskbarWindowTitle,
+                TaskbarShell::kWmQueryElevated);
+            {
+              char buf[192] = {};
+              std::snprintf(
+                  buf, sizeof(buf),
+                  "Settings relaunch request: targetElevated=%d beforeRunning=%d beforeElevated=%d beforePid=%lu",
+                  elevated ? 1 : 0, before.running ? 1 : 0,
+                  before.elevated ? 1 : 0, before.pid);
+              process_elevation::LogRelaunchEvent(buf);
+            }
+
+            auto launch = process_elevation::RelaunchSelfWithElevationEx(
+                elevated, L"--replace-running");
+            bool ok = false;
+            std::string reason;
+            process_elevation::WindowElevationInfo after{};
+
+            if (!launch.launched) {
+              reason = (launch.win32_error == ERROR_CANCELLED)
+                           ? "cancelled"
+                           : "launchFailed";
+              after = process_elevation::QueryWindowElevationInfo(
+                  TaskbarShell::kTaskbarWindowTitle,
+                  TaskbarShell::kWmQueryElevated);
+            } else {
+              const ULONGLONG deadline = GetTickCount64() + 12000;
+              bool process_exited = false;
+              while (GetTickCount64() < deadline) {
+                after = process_elevation::QueryWindowElevationInfo(
+                    TaskbarShell::kTaskbarWindowTitle,
+                    TaskbarShell::kWmQueryElevated);
+                const bool is_new_instance =
+                    !before.running || after.hwnd != before.hwnd ||
+                    after.pid != before.pid || before.elevated != elevated;
+                if (after.running && after.elevated == elevated &&
+                    is_new_instance) {
+                  ok = true;
+                  break;
+                }
+                if (launch.process_handle &&
+                    WaitForSingleObject(launch.process_handle, 0) ==
+                        WAIT_OBJECT_0) {
+                  // Re-check once after exit in case another helper already
+                  // handed off, otherwise report early termination.
+                  Sleep(150);
+                  after = process_elevation::QueryWindowElevationInfo(
+                      TaskbarShell::kTaskbarWindowTitle,
+                      TaskbarShell::kWmQueryElevated);
+                  if (after.running && after.elevated == elevated) {
+                    ok = true;
+                  } else {
+                    process_exited = true;
+                  }
+                  break;
+                }
+                Sleep(120);
+              }
+              if (!ok) {
+                reason = process_exited ? "processExited" : "timeout";
+              }
+            }
+
+            if (launch.process_handle) {
+              CloseHandle(launch.process_handle);
+            }
+
+            {
+              char buf[192] = {};
+              std::snprintf(
+                  buf, sizeof(buf),
+                  "Settings relaunch done: ok=%d reason=%s afterRunning=%d afterElevated=%d afterPid=%lu",
+                  ok ? 1 : 0, reason.c_str(), after.running ? 1 : 0,
+                  after.elevated ? 1 : 0, after.pid);
+              process_elevation::LogRelaunchEvent(buf);
+            }
+
+            flutter::EncodableMap map;
+            map[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
+            map[flutter::EncodableValue("isElevated")] =
+                flutter::EncodableValue(after.running && after.elevated);
+            map[flutter::EncodableValue("taskbarRunning")] =
+                flutter::EncodableValue(after.running);
+            map[flutter::EncodableValue("settingsElevated")] =
+                flutter::EncodableValue(
+                    process_elevation::IsCurrentProcessElevated());
+            map[flutter::EncodableValue("reason")] =
+                flutter::EncodableValue(reason);
+            auto payload = flutter::EncodableValue(std::move(map));
             if (!state || !state->alive.load(std::memory_order_acquire)) {
               return;
             }
@@ -345,6 +537,12 @@ void FlutterWindow::SetupSettingsChannel() {
             ShowWindow(GetHandle(),
                        IsZoomed(GetHandle()) ? SW_RESTORE : SW_MAXIMIZE);
           }
+          result->Success();
+          return;
+        }
+
+        if (method == "notifyFirstFrameReady") {
+          RevealWindowOnce();
           result->Success();
           return;
         }
@@ -538,6 +736,12 @@ void FlutterWindow::SetupInstallerChannel() {
           return;
         }
 
+        if (method == "notifyFirstFrameReady") {
+          RevealWindowOnce();
+          result->Success();
+          return;
+        }
+
         if (method == "closeWindow") {
           if (GetHandle()) {
             PostMessageW(GetHandle(), WM_CLOSE, 0, 0);
@@ -592,6 +796,9 @@ void FlutterWindow::DrainInstallerProgressEvents() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (GetHandle()) {
+    KillTimer(GetHandle(), kFirstFrameShowTimerId);
+  }
   if (settings_async_state_) {
     settings_async_state_->alive.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(settings_async_state_->mutex);
@@ -729,6 +936,13 @@ FlutterWindow::MessageHandler(HWND hwnd,
         }
         break;
 
+      case TaskbarShell::kWmQueryElevated:
+        return process_elevation::IsCurrentProcessElevated() ? 1 : 0;
+
+      case TaskbarShell::kWmFirstFrameReady:
+        RevealWindowOnce();
+        return 0;
+
       case TaskbarShell::kWmOverflowFallback:
         if (taskbar_shell_) {
           taskbar_shell_->OnOverflowFallbackMessage();
@@ -785,7 +999,18 @@ FlutterWindow::MessageHandler(HWND hwnd,
         }
         break;
 
+      case TaskbarShell::kWmSearchResultsUpdated:
+        if (taskbar_shell_) {
+          taskbar_shell_->OnSearchResultsUpdatedMessage();
+          return 0;
+        }
+        break;
+
       case WM_TIMER:
+        if (wparam == kFirstFrameShowTimerId) {
+          RevealWindowOnce();
+          return 0;
+        }
         if (taskbar_shell_) {
           if (wparam == TaskbarShell::kWinEventTimerId) {
             taskbar_shell_->OnWinEventDebounceTimer();
@@ -809,6 +1034,10 @@ FlutterWindow::MessageHandler(HWND hwnd,
           }
           if (wparam == TaskbarShell::kOverlayRevealTimerId) {
             taskbar_shell_->OnOverlayRevealTimer();
+            return 0;
+          }
+          if (wparam == TaskbarShell::kOverlayRevealPresentTimerId) {
+            taskbar_shell_->OnOverlayRevealPresentTimer();
             return 0;
           }
           if (wparam == TaskbarShell::kOverlayCloseFallbackTimerId) {

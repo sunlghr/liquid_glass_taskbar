@@ -273,6 +273,9 @@ class StartupStatus {
   const StartupStatus({
     this.enabled = false,
     this.useScheduledTask = false,
+    this.runElevated = false,
+    this.isElevated = false,
+    this.taskbarRunning = false,
     this.ok = true,
   });
 
@@ -280,13 +283,45 @@ class StartupStatus {
     return StartupStatus(
       enabled: (map['enabled'] as bool?) ?? false,
       useScheduledTask: (map['useScheduledTask'] as bool?) ?? false,
+      runElevated: (map['runElevated'] as bool?) ?? false,
+      isElevated: (map['isElevated'] as bool?) ?? false,
+      taskbarRunning: (map['taskbarRunning'] as bool?) ?? false,
       ok: (map['ok'] as bool?) ?? true,
     );
   }
 
   final bool enabled;
   final bool useScheduledTask;
+  final bool runElevated;
+  final bool isElevated;
+  final bool taskbarRunning;
   final bool ok;
+}
+
+class ElevationStatus {
+  const ElevationStatus({
+    this.ok = true,
+    this.isElevated = false,
+    this.taskbarRunning = false,
+    this.settingsElevated = false,
+    this.reason = '',
+  });
+
+  factory ElevationStatus.fromMap(Map<Object?, Object?> map) {
+    return ElevationStatus(
+      ok: (map['ok'] as bool?) ?? true,
+      isElevated: (map['isElevated'] as bool?) ?? false,
+      taskbarRunning: (map['taskbarRunning'] as bool?) ?? false,
+      settingsElevated: (map['settingsElevated'] as bool?) ?? false,
+      reason: (map['reason'] as String?) ?? '',
+    );
+  }
+
+  final bool ok;
+  final bool isElevated;
+  final bool taskbarRunning;
+  final bool settingsElevated;
+  final String reason;
 }
 
 class AudioOutputDevice {
@@ -487,6 +522,92 @@ class StartMenuData {
   final List<StartMenuAppItem> apps;
 }
 
+class EverythingStatus {
+  const EverythingStatus({
+    this.running = false,
+    this.installed = false,
+  });
+
+  factory EverythingStatus.fromMap(Map<Object?, Object?> map) {
+    return EverythingStatus(
+      running: (map['running'] as bool?) ?? false,
+      installed: (map['installed'] as bool?) ?? false,
+    );
+  }
+
+  final bool running;
+  final bool installed;
+}
+
+class EverythingSearchItem {
+  const EverythingSearchItem({
+    required this.name,
+    required this.parentPath,
+    required this.fullPath,
+    required this.isFolder,
+    this.sizeBytes = -1,
+    this.modifiedSec = 0,
+    this.iconSlot = -1,
+  });
+
+  factory EverythingSearchItem.fromMap(Map<Object?, Object?> map) {
+    return EverythingSearchItem(
+      name: (map['name'] as String?) ?? '',
+      parentPath: (map['parentPath'] as String?) ?? '',
+      fullPath: (map['fullPath'] as String?) ?? '',
+      isFolder: (map['isFolder'] as bool?) ?? false,
+      sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? -1,
+      modifiedSec: (map['modifiedSec'] as num?)?.toInt() ?? 0,
+      iconSlot: (map['iconSlot'] as num?)?.toInt() ?? -1,
+    );
+  }
+
+  final String name;
+  final String parentPath;
+  final String fullPath;
+  final bool isFolder;
+  final int sizeBytes;
+  final int modifiedSec;
+  final int iconSlot;
+}
+
+class EverythingSearchResponse {
+  const EverythingSearchResponse({
+    this.requestId = 0,
+    this.query = '',
+    this.everythingRunning = false,
+    this.succeeded = false,
+    this.totalCount = 0,
+    this.items = const [],
+  });
+
+  factory EverythingSearchResponse.fromMap(Map<Object?, Object?> map) {
+    final rawItems = map['items'];
+    final items = rawItems is List<Object?>
+        ? rawItems
+            .whereType<Map<Object?, Object?>>()
+            .map(EverythingSearchItem.fromMap)
+            .where((e) => e.name.isNotEmpty)
+            .toList(growable: false)
+        : const <EverythingSearchItem>[];
+    return EverythingSearchResponse(
+      requestId: (map['requestId'] as num?)?.toInt() ?? 0,
+      query: (map['query'] as String?) ?? '',
+      everythingRunning: (map['everythingRunning'] as bool?) ?? false,
+      succeeded: (map['succeeded'] as bool?) ?? false,
+      totalCount: (map['totalCount'] as num?)?.toInt() ?? 0,
+      items: items,
+    );
+  }
+
+  final int requestId;
+  final String query;
+  final bool everythingRunning;
+  final bool succeeded;
+  final int totalCount;
+  final List<EverythingSearchItem> items;
+}
+
 class BackdropInfo {
   const BackdropInfo({
     this.textureId = -1,
@@ -506,6 +627,9 @@ class BackdropInfo {
     this.iconAtlasTextureId = -1,
     this.iconAtlasCols = 16,
     this.iconAtlasRows = 16,
+    this.searchAtlasTextureId = -1,
+    this.searchAtlasCols = 8,
+    this.searchAtlasRows = 8,
   });
 
   factory BackdropInfo.fromMap(Map<Object?, Object?> map) {
@@ -527,6 +651,10 @@ class BackdropInfo {
       iconAtlasTextureId: (map['iconAtlasTextureId'] as num?)?.toInt() ?? -1,
       iconAtlasCols: (map['iconAtlasCols'] as num?)?.toInt() ?? 16,
       iconAtlasRows: (map['iconAtlasRows'] as num?)?.toInt() ?? 16,
+      searchAtlasTextureId:
+          (map['searchAtlasTextureId'] as num?)?.toInt() ?? -1,
+      searchAtlasCols: (map['searchAtlasCols'] as num?)?.toInt() ?? 8,
+      searchAtlasRows: (map['searchAtlasRows'] as num?)?.toInt() ?? 8,
     );
   }
 
@@ -547,13 +675,16 @@ class BackdropInfo {
   final int iconAtlasTextureId;
   final int iconAtlasCols;
   final int iconAtlasRows;
+  final int searchAtlasTextureId;
+  final int searchAtlasCols;
+  final int searchAtlasRows;
 }
 
 enum GlassTuningPreset {
-  crystal('通透水晶', '极低模糊，高亮棱镜折射动态壁纸'),
-  ios27('iOS 27 原生', '均衡霜雾与清晰弯曲高光'),
-  frosted('柔焦磨砂', '柔和背景漫反射，图标阅读更稳'),
-  obsidian('深邃曜石', '暗色液态玻璃质感，适合深色桌面');
+  crystal('通透水晶', '清澈高折射'),
+  ios27('iOS 27 原生', '均衡通透'),
+  frosted('柔焦磨砂', '柔和漫反射'),
+  obsidian('深邃曜石', '深色玻璃');
 
   const GlassTuningPreset(this.label, this.subtitle);
 
@@ -588,11 +719,13 @@ class GlassTuningConfig {
     this.lensPinchStrength = 0.45,
     this.enableJellyPhysics = true,
     // System & window behavior
-    this.hideNativeTaskbar = false,
+    this.hideNativeTaskbar = true,
     this.excludeFromCapture = true,
     this.alignSystemFlyouts = true,
     this.enableHoverTooltip = true,
     this.useLiquidTray = true,
+    this.enableEverythingSearch = true,
+    this.interceptWinS = true,
     this.enableClashHotkeyControl = true,
     this.clashHotkeyRule = '',
     this.clashHotkeyGlobal = '',
@@ -632,6 +765,8 @@ class GlassTuningConfig {
   final bool alignSystemFlyouts;
   final bool enableHoverTooltip;
   final bool useLiquidTray;
+  final bool enableEverythingSearch;
+  final bool interceptWinS;
   final bool enableClashHotkeyControl;
   final String clashHotkeyRule;
   final String clashHotkeyGlobal;
@@ -666,6 +801,8 @@ class GlassTuningConfig {
     bool? alignSystemFlyouts,
     bool? enableHoverTooltip,
     bool? useLiquidTray,
+    bool? enableEverythingSearch,
+    bool? interceptWinS,
     bool? enableClashHotkeyControl,
     String? clashHotkeyRule,
     String? clashHotkeyGlobal,
@@ -698,6 +835,9 @@ class GlassTuningConfig {
       alignSystemFlyouts: alignSystemFlyouts ?? this.alignSystemFlyouts,
       enableHoverTooltip: enableHoverTooltip ?? this.enableHoverTooltip,
       useLiquidTray: useLiquidTray ?? this.useLiquidTray,
+      enableEverythingSearch:
+          enableEverythingSearch ?? this.enableEverythingSearch,
+      interceptWinS: interceptWinS ?? this.interceptWinS,
       enableClashHotkeyControl:
           enableClashHotkeyControl ?? this.enableClashHotkeyControl,
       clashHotkeyRule: clashHotkeyRule ?? this.clashHotkeyRule,
@@ -785,11 +925,13 @@ class GlassTuningConfig {
         'hoverMagnification': hoverMagnification,
         'lensPinchStrength': lensPinchStrength,
         'enableJellyPhysics': enableJellyPhysics,
-        'hideNativeTaskbar': hideNativeTaskbar,
+        'hideNativeTaskbar': true,
         'excludeFromCapture': excludeFromCapture,
-        'alignSystemFlyouts': alignSystemFlyouts,
+        'alignSystemFlyouts': true,
         'enableHoverTooltip': enableHoverTooltip,
-        'useLiquidTray': useLiquidTray,
+        'useLiquidTray': true,
+        'enableEverythingSearch': enableEverythingSearch,
+        'interceptWinS': interceptWinS,
         'enableClashHotkeyControl': enableClashHotkeyControl,
         'clashHotkeyRule': clashHotkeyRule,
         'clashHotkeyGlobal': clashHotkeyGlobal,
@@ -834,11 +976,13 @@ class GlassTuningConfig {
       hoverMagnification: readDouble('hoverMagnification', 1.16, 1.0, 1.35),
       lensPinchStrength: readDouble('lensPinchStrength', 0.45, 0.0, 1.0),
       enableJellyPhysics: readBool('enableJellyPhysics', true),
-      hideNativeTaskbar: readBool('hideNativeTaskbar', false),
+      hideNativeTaskbar: true,
       excludeFromCapture: readBool('excludeFromCapture', true),
-      alignSystemFlyouts: readBool('alignSystemFlyouts', true),
+      alignSystemFlyouts: true,
       enableHoverTooltip: readBool('enableHoverTooltip', true),
-      useLiquidTray: readBool('useLiquidTray', true),
+      useLiquidTray: true,
+      enableEverythingSearch: readBool('enableEverythingSearch', true),
+      interceptWinS: readBool('interceptWinS', true),
       enableClashHotkeyControl: readBool('enableClashHotkeyControl', true),
       clashHotkeyRule: ((map['clashHotkeyRule'] as String?) ?? '').trim(),
       clashHotkeyGlobal: ((map['clashHotkeyGlobal'] as String?) ?? '').trim(),

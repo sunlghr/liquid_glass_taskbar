@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "process_elevation.h"
 #include "taskbar_shell.h"
 
 namespace {
@@ -77,7 +78,13 @@ bool ShouldSkipPayloadFile(const std::filesystem::path& rel_path) {
 bool GracefullyStopRunningTaskbar() {
   bool requested = false;
   if (HWND taskbar = FindWindowW(nullptr, TaskbarShell::kTaskbarWindowTitle)) {
-    PostMessageW(taskbar, WM_CLOSE, 0, 0);
+    // Prefer WM_COPYDATA("quit") because the taskbar allows it across UIPI
+    // even when running elevated while the installer/uninstaller is Medium IL.
+    if (!process_elevation::SendCopyDataToWindow(
+            TaskbarShell::kTaskbarWindowTitle, TaskbarShell::kCopyDataCommand,
+            "quit")) {
+      PostMessageW(taskbar, WM_CLOSE, 0, 0);
+    }
     requested = true;
   }
   if (HWND settings =

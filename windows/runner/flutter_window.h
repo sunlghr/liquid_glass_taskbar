@@ -30,6 +30,7 @@ class FlutterWindow : public Win32Window {
  public:
   static constexpr UINT kWmSettingsAsyncResult = WM_APP + 51;
   static constexpr UINT kWmInstallerProgress = WM_APP + 52;
+  static constexpr UINT_PTR kFirstFrameShowTimerId = 4101;
 
   explicit FlutterWindow(
       const flutter::DartProject& project,
@@ -68,6 +69,7 @@ class FlutterWindow : public Win32Window {
     return mode_ != AppWindowMode::kTaskbar;
   }
 
+  void RevealWindowOnce();
   void UpdateCaptureBounds();
   void SetupSettingsChannel();
   void SetupInstallerChannel();
@@ -77,6 +79,7 @@ class FlutterWindow : public Win32Window {
   flutter::DartProject project_;
   AppWindowMode mode_ = AppWindowMode::kTaskbar;
   InstallerLaunchConfig installer_cfg_;
+  bool window_shown_ = false;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<DesktopCapture> desktop_capture_;
   std::unique_ptr<TaskbarShell> taskbar_shell_;

@@ -8,10 +8,12 @@ project(runner LANGUAGES CXX)
 # Any new source files that you add to the application should be added here.
 add_executable(${BINARY_NAME} WIN32
   "desktop_capture.cpp"
+  "everything_search.cpp"
   "flutter_window.cpp"
   "installer_backend.cpp"
   "json_value.cpp"
   "main.cpp"
+  "process_elevation.cpp"
   "shell_panels.cpp"
   "taskbar_shell.cpp"
   "taskbar_tooltip.cpp"
@@ -43,6 +45,7 @@ target_link_options(${BINARY_NAME} PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE
+  "advapi32.lib"
   "dbghelp.lib"
   "dwmapi.lib"
   "gdiplus.lib"
@@ -50,6 +53,8 @@ target_link_libraries(${BINARY_NAME} PRIVATE
   "powrprof.lib"
   "runtimeobject.lib"
   "secur32.lib"
+  "taskschd.lib"
+  "userenv.lib"
   "windowscodecs.lib"
   "wlanapi.lib"
   "imm32.lib"

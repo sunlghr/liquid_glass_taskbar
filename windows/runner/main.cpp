@@ -1,17 +1,68 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <sddl.h>
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <exception>
 #include <string>
 #include <vector>
 
 #include "flutter_window.h"
 #include "installer_backend.h"
+#include "process_elevation.h"
 #include "taskbar_shell.h"
 #include "utils.h"
 
 namespace {
+
+constexpr wchar_t kMainInstanceMutexName[] =
+    L"Local\\LiquidGlassTaskbar_MainInstance";
+
+struct MutexAcquireResult {
+  HANDLE handle = nullptr;
+  bool already_running = false;
+};
+
+// Creates or opens the single-instance mutex with an explicit DACL + Medium
+// integrity label so Medium-IL and High-IL instances can always see each other
+// cleanly without ERROR_ACCESS_DENIED bypassing the guard.
+MutexAcquireResult TryAcquireMainInstanceMutex() {
+  MutexAcquireResult res;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  SECURITY_ATTRIBUTES sa{};
+  SECURITY_ATTRIBUTES* sa_ptr = nullptr;
+  if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:(A;;GA;;;AU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &sd, nullptr)) {
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    sa_ptr = &sa;
+  }
+
+  SetLastError(ERROR_SUCCESS);
+  HANDLE h = CreateMutexW(sa_ptr, FALSE, kMainInstanceMutexName);
+  DWORD err = GetLastError();
+  if (sd) {
+    LocalFree(sd);
+  }
+
+  if (!h) {
+    if (err == ERROR_ACCESS_DENIED) {
+      res.already_running = true;
+    }
+    return res;
+  }
+  if (err == ERROR_ALREADY_EXISTS) {
+    CloseHandle(h);
+    res.already_running = true;
+    return res;
+  }
+
+  res.handle = h;
+  return res;
+}
 
 std::wstring Utf8ArgToWide(const std::string& utf8) {
   if (utf8.empty()) return {};
@@ -48,6 +99,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
     CreateAndAttachConsole();
   }
 
+  TaskbarShell::InstallCrashHandlers();
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   std::vector<std::string> command_line_arguments = GetCommandLineArguments();
@@ -60,6 +112,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
   const bool is_uninstall_mode =
       std::find(command_line_arguments.begin(), command_line_arguments.end(),
                 "--uninstall") != command_line_arguments.end();
+  const bool replace_running =
+      std::find(command_line_arguments.begin(), command_line_arguments.end(),
+                "--replace-running") != command_line_arguments.end();
 
   AppWindowMode mode = AppWindowMode::kTaskbar;
   if (is_uninstall_mode) {
@@ -99,12 +154,90 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
       return EXIT_SUCCESS;
     }
   } else {
-    single_instance_mutex =
-        CreateMutexW(nullptr, FALSE, L"Local\\LiquidGlassTaskbar_MainInstance");
-    if (single_instance_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-      CloseHandle(single_instance_mutex);
-      ::CoUninitialize();
-      return EXIT_SUCCESS;
+    if (replace_running) {
+      const ULONGLONG start_ms = GetTickCount64();
+      const ULONGLONG deadline = start_ms + 12000;
+      const ULONGLONG fallback_quit_at = start_ms + 4000;
+      ULONGLONG last_send_ms = 0;
+
+      HWND old_hwnd = FindWindowW(nullptr, TaskbarShell::kTaskbarWindowTitle);
+      DWORD old_pid = 0;
+      HANDLE old_proc = nullptr;
+      if (old_hwnd) {
+        GetWindowThreadProcessId(old_hwnd, &old_pid);
+        if (old_pid != 0 && old_pid != GetCurrentProcessId()) {
+          old_proc = OpenProcess(SYNCHRONIZE, FALSE, old_pid);
+        }
+      }
+      {
+        char buf[160] = {};
+        std::snprintf(buf, sizeof(buf),
+                      "--replace-running start: oldHwnd=%p oldPid=%lu",
+                      old_hwnd, old_pid);
+        process_elevation::LogRelaunchEvent(buf);
+      }
+
+      while (true) {
+        auto attempt = TryAcquireMainInstanceMutex();
+        if (attempt.handle) {
+          single_instance_mutex = attempt.handle;
+          char buf[160] = {};
+          std::snprintf(buf, sizeof(buf),
+                        "--replace-running acquired mutex in %llu ms",
+                        static_cast<unsigned long long>(GetTickCount64() -
+                                                        start_ms));
+          process_elevation::LogRelaunchEvent(buf);
+          break;
+        }
+        if (!attempt.already_running) {
+          process_elevation::LogRelaunchEvent(
+              "--replace-running mutex not already_running; continuing");
+          break;
+        }
+
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+          process_elevation::LogRelaunchEvent(
+              "--replace-running timed out waiting for mutex (12000 ms); exiting");
+          if (old_proc) {
+            CloseHandle(old_proc);
+          }
+          ::CoUninitialize();
+          return EXIT_SUCCESS;
+        }
+
+        if (last_send_ms == 0 || (now - last_send_ms) >= 250) {
+          HWND cur_hwnd =
+              FindWindowW(nullptr, TaskbarShell::kTaskbarWindowTitle);
+          if (cur_hwnd && IsWindow(cur_hwnd)) {
+            const char* cmd =
+                (now >= fallback_quit_at) ? "quit" : "quit_replace";
+            process_elevation::SendCopyDataToWindow(
+                TaskbarShell::kTaskbarWindowTitle,
+                TaskbarShell::kCopyDataCommand, cmd);
+          }
+          last_send_ms = now;
+        }
+
+        if (old_proc) {
+          if (WaitForSingleObject(old_proc, 50) == WAIT_OBJECT_0) {
+            CloseHandle(old_proc);
+            old_proc = nullptr;
+          }
+        } else {
+          Sleep(50);
+        }
+      }
+      if (old_proc) {
+        CloseHandle(old_proc);
+      }
+    } else {
+      auto attempt = TryAcquireMainInstanceMutex();
+      if (attempt.already_running) {
+        ::CoUninitialize();
+        return EXIT_SUCCESS;
+      }
+      single_instance_mutex = attempt.handle;
     }
   }
 
@@ -166,7 +299,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
     ::MSG msg;
     while (::GetMessage(&msg, nullptr, 0, 0)) {
       ::TranslateMessage(&msg);
-      ::DispatchMessage(&msg);
+      try {
+        ::DispatchMessage(&msg);
+      } catch (const std::exception& e) {
+        process_elevation::LogRelaunchEvent(
+            std::string("Caught std::exception in chrome DispatchMessage: ") +
+            e.what());
+      }
     }
     ::CoUninitialize();
     return EXIT_SUCCESS;
@@ -186,6 +325,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
   Win32Window::Size size(static_cast<unsigned int>(init_w),
                          static_cast<unsigned int>(init_h));
   if (!window.Create(TaskbarShell::kTaskbarWindowTitle, origin, size)) {
+    TaskbarShell::RestoreNativeTaskbar(true);
+    if (single_instance_mutex) {
+      CloseHandle(single_instance_mutex);
+    }
     ::CoUninitialize();
     return EXIT_FAILURE;
   }
@@ -194,10 +337,17 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
   ::MSG msg;
   while (::GetMessage(&msg, nullptr, 0, 0)) {
     ::TranslateMessage(&msg);
-    ::DispatchMessage(&msg);
+    try {
+      ::DispatchMessage(&msg);
+    } catch (const std::exception& e) {
+      process_elevation::LogRelaunchEvent(
+          std::string("Caught std::exception in DispatchMessage: ") + e.what());
+    }
   }
 
-  TaskbarShell::RestoreNativeTaskbar(true);
+  if (!TaskbarShell::ShouldSuppressRestoreOnExit()) {
+    TaskbarShell::RestoreNativeTaskbar(true);
+  }
   if (single_instance_mutex) {
     CloseHandle(single_instance_mutex);
   }

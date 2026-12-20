@@ -9,6 +9,7 @@
 
 #include "taskbar_shell.h"
 #include "json_value.h"
+#include "process_elevation.h"
 #include "shell_panels.h"
 
 #include <dbghelp.h>
@@ -22,9 +23,11 @@
 #include <powrprof.h>
 #include <propsys.h>
 #include <psapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shldisp.h>
 #include <shlobj.h>
+#include <taskschd.h>
 #include <uiautomation.h>
 
 #include <algorithm>
@@ -36,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <exception>
 
 #ifndef DWMWA_CLOAKED
 #define DWMWA_CLOAKED 14
@@ -64,6 +68,7 @@
 namespace {
 
 std::atomic<bool> g_native_taskbar_hidden{false};
+std::atomic<bool> g_suppress_restore_on_exit{false};
 std::atomic<bool> g_has_saved_primary_exstyle{false};
 std::atomic<LONG_PTR> g_saved_primary_exstyle{0};
 std::atomic<bool> g_handling_crash{false};
@@ -230,9 +235,64 @@ bool SetRegistryRunEntry(bool enabled) {
   return ok;
 }
 
-bool HasScheduledTaskEntry() {
-  // Fast <0.1ms registry lookup in Windows Task Scheduler TaskCache (avoids
-  // spawning schtasks.exe which takes ~1-3s per query).
+std::wstring EscapeXmlText(const std::wstring& input) {
+  std::wstring out;
+  out.reserve(input.size() + 16);
+  for (wchar_t ch : input) {
+    switch (ch) {
+      case L'&':
+        out += L"&amp;";
+        break;
+      case L'<':
+        out += L"&lt;";
+        break;
+      case L'>':
+        out += L"&gt;";
+        break;
+      case L'"':
+        out += L"&quot;";
+        break;
+      case L'\'':
+        out += L"&apos;";
+        break;
+      default:
+        out.push_back(ch);
+        break;
+    }
+  }
+  return out;
+}
+
+std::wstring GetCurrentUserSidString() {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token) {
+    return {};
+  }
+  DWORD len = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+  std::wstring sid_str;
+  if (len > 0) {
+    std::vector<uint8_t> buf(len);
+    if (GetTokenInformation(token, TokenUser, buf.data(), len, &len)) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(buf.data());
+      LPWSTR raw_sid = nullptr;
+      if (user->User.Sid && ConvertSidToStringSidW(user->User.Sid, &raw_sid) &&
+          raw_sid) {
+        sid_str.assign(raw_sid);
+        LocalFree(raw_sid);
+      }
+    }
+  }
+  CloseHandle(token);
+  return sid_str;
+}
+
+void QueryScheduledTaskState(bool* out_exists, bool* out_highest) {
+  if (out_exists) *out_exists = false;
+  if (out_highest) *out_highest = false;
+
+  // Fast <0.1ms registry pre-check in TaskCache so non-existent tasks avoid
+  // COM activation completely.
   HKEY key = nullptr;
   const std::wstring tree_path =
       std::wstring(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\"
@@ -241,35 +301,196 @@ bool HasScheduledTaskEntry() {
   const LSTATUS st = RegOpenKeyExW(
       HKEY_LOCAL_MACHINE, tree_path.c_str(), 0,
       KEY_READ | KEY_WOW64_64KEY, &key);
+  bool registry_confirmed = false;
   if (st == ERROR_SUCCESS) {
     RegCloseKey(key);
-    return true;
+    registry_confirmed = true;
+  } else if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
+    return;
   }
-  if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
-    return false;
+
+  // Query Task Scheduler 2.0 COM for exact existence and RunLevel.
+  const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool should_uninit = (co_hr == S_OK || co_hr == S_FALSE);
+  bool com_resolved = false;
+
+  if (SUCCEEDED(co_hr) || co_hr == RPC_E_CHANGED_MODE) {
+    Microsoft::WRL::ComPtr<ITaskService> service;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TaskScheduler, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&service))) &&
+        service) {
+      VARIANT empty;
+      VariantInit(&empty);
+      if (SUCCEEDED(service->Connect(empty, empty, empty, empty))) {
+        BSTR root_path = SysAllocString(L"\\");
+        Microsoft::WRL::ComPtr<ITaskFolder> root_folder;
+        if (root_path &&
+            SUCCEEDED(service->GetFolder(root_path, &root_folder)) &&
+            root_folder) {
+          BSTR task_name = SysAllocString(kScheduledTaskName);
+          Microsoft::WRL::ComPtr<IRegisteredTask> reg_task;
+          const HRESULT get_hr =
+              task_name ? root_folder->GetTask(task_name, &reg_task) : E_FAIL;
+          if (task_name) SysFreeString(task_name);
+
+          if (SUCCEEDED(get_hr) && reg_task) {
+            if (out_exists) *out_exists = true;
+            Microsoft::WRL::ComPtr<ITaskDefinition> def;
+            Microsoft::WRL::ComPtr<IPrincipal> principal;
+            TASK_RUNLEVEL_TYPE run_level = TASK_RUNLEVEL_LUA;
+            if (SUCCEEDED(reg_task->get_Definition(&def)) && def &&
+                SUCCEEDED(def->get_Principal(&principal)) && principal &&
+                SUCCEEDED(principal->get_RunLevel(&run_level))) {
+              if (out_highest) {
+                *out_highest = (run_level == TASK_RUNLEVEL_HIGHEST);
+              }
+            }
+            com_resolved = true;
+          } else if (get_hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+                     get_hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
+            if (out_exists) *out_exists = false;
+            if (out_highest) *out_highest = false;
+            com_resolved = true;
+          } else if (get_hr == E_ACCESSDENIED && registry_confirmed) {
+            // Admin-created HighestAvailable task unreadable from Medium IL.
+            if (out_exists) *out_exists = true;
+            if (out_highest) *out_highest = true;
+            com_resolved = true;
+          }
+        }
+        if (root_path) SysFreeString(root_path);
+      }
+    }
   }
-  // Fallback only if TaskCache registry key access is restricted by policy.
-  DWORD code = 1;
-  const std::wstring cmd =
-      std::wstring(L"schtasks.exe /Query /TN \"") + kScheduledTaskName + L"\"";
-  return RunHiddenProcess(cmd, &code) && code == 0;
+
+  if (should_uninit) {
+    CoUninitialize();
+  }
+
+  if (!com_resolved && registry_confirmed) {
+    if (out_exists) *out_exists = true;
+  }
 }
 
-bool SetScheduledTaskEntry(bool enabled) {
+bool HasScheduledTaskEntry() {
+  bool exists = false;
+  QueryScheduledTaskState(&exists, nullptr);
+  return exists;
+}
+
+bool WriteUtf16LeFile(const std::wstring& path, const std::wstring& content) {
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const uint16_t bom = 0xFEFFu;
+  DWORD written = 0;
+  BOOL ok = WriteFile(file, &bom, sizeof(bom), &written, nullptr);
+  if (ok && !content.empty()) {
+    const DWORD bytes =
+        static_cast<DWORD>(content.size() * sizeof(wchar_t));
+    ok = WriteFile(file, content.data(), bytes, &written, nullptr) &&
+         written == bytes;
+  }
+  CloseHandle(file);
+  if (!ok) {
+    DeleteFileW(path.c_str());
+  }
+  return ok != FALSE;
+}
+
+bool SetScheduledTaskEntry(bool enabled, bool run_elevated) {
   if (enabled) {
     const std::wstring exe = GetCurrentExePath();
     if (exe.empty()) {
       return false;
     }
-    const std::wstring params =
-        std::wstring(L"/Create /F /SC ONLOGON /TN \"") + kScheduledTaskName +
-        L"\" /TR \"\\\"" + exe + L"\\\"\" /RL LIMITED";
-    DWORD code = 1;
-    if (RunHiddenProcess(L"schtasks.exe " + params, &code) && code == 0) {
-      return true;
+    const std::wstring sid = GetCurrentUserSidString();
+    const size_t slash = exe.find_last_of(L"\\/");
+    const std::wstring work_dir =
+        (slash == std::wstring::npos) ? L"" : exe.substr(0, slash);
+
+    // Build a clean Task Scheduler 1.2 XML definition so laptops on battery
+    // still auto-start and Windows never kills the taskbar after 72 hours.
+    const std::wstring run_level =
+        run_elevated ? L"HighestAvailable" : L"LeastPrivilege";
+    std::wstring xml;
+    xml.reserve(1600);
+    xml += L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n";
+    xml += L"<Task version=\"1.2\" "
+           L"xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n";
+    xml += L"  <RegistrationInfo>\r\n";
+    xml += L"    <Description>Liquid Glass Bar Logon Launcher</Description>\r\n";
+    xml += L"  </RegistrationInfo>\r\n";
+    xml += L"  <Triggers>\r\n";
+    xml += L"    <LogonTrigger>\r\n";
+    xml += L"      <Enabled>true</Enabled>\r\n";
+    if (!sid.empty()) {
+      xml += L"      <UserId>" + EscapeXmlText(sid) + L"</UserId>\r\n";
     }
-    // Retry elevated if system policy requires admin to create ONLOGON tasks.
-    return RunElevatedHidden(L"schtasks.exe", params, &code) && code == 0;
+    xml += L"    </LogonTrigger>\r\n";
+    xml += L"  </Triggers>\r\n";
+    xml += L"  <Principals>\r\n";
+    xml += L"    <Principal id=\"Author\">\r\n";
+    if (!sid.empty()) {
+      xml += L"      <UserId>" + EscapeXmlText(sid) + L"</UserId>\r\n";
+    }
+    xml += L"      <LogonType>InteractiveToken</LogonType>\r\n";
+    xml += L"      <RunLevel>" + run_level + L"</RunLevel>\r\n";
+    xml += L"    </Principal>\r\n";
+    xml += L"  </Principals>\r\n";
+    xml += L"  <Settings>\r\n";
+    xml += L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n";
+    xml += L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n";
+    xml += L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n";
+    xml += L"    <AllowHardTerminate>false</AllowHardTerminate>\r\n";
+    xml += L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n";
+    xml += L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n";
+    xml += L"    <IdleSettings>\r\n";
+    xml += L"      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n";
+    xml += L"      <RestartOnIdle>false</RestartOnIdle>\r\n";
+    xml += L"    </IdleSettings>\r\n";
+    xml += L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n";
+    xml += L"    <Enabled>true</Enabled>\r\n";
+    xml += L"    <Hidden>false</Hidden>\r\n";
+    xml += L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n";
+    xml += L"    <WakeToRun>false</WakeToRun>\r\n";
+    xml += L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n";
+    xml += L"    <Priority>5</Priority>\r\n";
+    xml += L"  </Settings>\r\n";
+    xml += L"  <Actions Context=\"Author\">\r\n";
+    xml += L"    <Exec>\r\n";
+    xml += L"      <Command>" + EscapeXmlText(exe) + L"</Command>\r\n";
+    if (!work_dir.empty()) {
+      xml += L"      <WorkingDirectory>" + EscapeXmlText(work_dir) +
+             L"</WorkingDirectory>\r\n";
+    }
+    xml += L"    </Exec>\r\n";
+    xml += L"  </Actions>\r\n";
+    xml += L"</Task>\r\n";
+
+    const std::wstring xml_path = GetAppDataDir() + L"\\startup_task.xml";
+    if (!WriteUtf16LeFile(xml_path, xml)) {
+      return false;
+    }
+
+    const std::wstring params =
+        std::wstring(L"/Create /F /TN \"") + kScheduledTaskName +
+        L"\" /XML \"" + xml_path + L"\"";
+    DWORD code = 1;
+    bool ok = false;
+    if (run_elevated && !process_elevation::IsCurrentProcessElevated()) {
+      ok = RunElevatedHidden(L"schtasks.exe", params, &code) && code == 0;
+    } else {
+      ok = RunHiddenProcess(L"schtasks.exe " + params, &code) && code == 0;
+      if (!ok) {
+        ok = RunElevatedHidden(L"schtasks.exe", params, &code) && code == 0;
+      }
+    }
+    DeleteFileW(xml_path.c_str());
+    return ok;
   } else {
     if (!HasScheduledTaskEntry()) {
       return true;
@@ -472,13 +693,14 @@ void WriteCrashDiagnostics(EXCEPTION_POINTERS* info) {
       header, sizeof(header),
       "LiquidGlassTaskbar Crash Report\r\n"
       "Time: %04u-%02u-%02u %02u:%02u:%02u.%03u\r\n"
-      "PID: %lu, TID: %lu\r\n"
+      "PID: %lu, TID: %lu, Elevated: %d\r\n"
       "ExceptionCode: 0x%08lX, Flags: 0x%08lX\r\n"
       "ExceptionAddress: %s\r\n"
       "NumParams: %lu, Param0: 0x%llX, Param1: 0x%llX\r\n"
       "Stack Trace:\r\n",
       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
       st.wMilliseconds, GetCurrentProcessId(), GetCurrentThreadId(),
+      process_elevation::IsCurrentProcessElevated() ? 1 : 0,
       rec->ExceptionCode, rec->ExceptionFlags,
       format_addr(reinterpret_cast<DWORD64>(rec->ExceptionAddress)).c_str(),
       rec->NumberParameters,
@@ -526,7 +748,9 @@ void WriteCrashDiagnostics(EXCEPTION_POINTERS* info) {
 }
 
 void __cdecl OnAtExitRestoreTaskbar() {
-  RestoreTaskbarWindowsImpl();
+  if (!g_suppress_restore_on_exit.load(std::memory_order_acquire)) {
+    RestoreTaskbarWindowsImpl();
+  }
 }
 
 LONG WINAPI OnUnhandledExceptionRestoreTaskbar(EXCEPTION_POINTERS* info) {
@@ -538,6 +762,24 @@ LONG WINAPI OnUnhandledExceptionRestoreTaskbar(EXCEPTION_POINTERS* info) {
     return g_prev_exception_filter(info);
   }
   return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void OnCppTerminate() {
+  std::string what_msg = "std::terminate called";
+  if (auto ex = std::current_exception()) {
+    try {
+      std::rethrow_exception(ex);
+    } catch (const std::exception& e) {
+      what_msg = std::string("std::terminate: ") + e.what();
+    } catch (...) {
+      what_msg = "std::terminate: unknown C++ exception";
+    }
+  }
+  process_elevation::LogRelaunchEvent(what_msg);
+  RestoreTaskbarWindowsImpl();
+  // Raise a non-continuable exception so the unhandled filter writes a dump.
+  RaiseException(0xE04C4754u, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+  std::abort();
 }
 
 std::string WideToUtf8(const std::wstring& wide) {
@@ -909,37 +1151,71 @@ TaskbarShell::~TaskbarShell() {
   Shutdown();
 }
 
+void TaskbarShell::InstallCrashHandlers() {
+  static std::atomic<bool> installed{false};
+  if (installed.exchange(true)) {
+    return;
+  }
+  std::atexit(OnAtExitRestoreTaskbar);
+  if (!g_prev_exception_filter) {
+    g_prev_exception_filter =
+        SetUnhandledExceptionFilter(OnUnhandledExceptionRestoreTaskbar);
+  }
+  std::set_terminate(OnCppTerminate);
+}
+
 void TaskbarShell::RestoreNativeTaskbar(bool force) {
   RestoreTaskbarWindowsImpl(force);
 }
 
+bool TaskbarShell::ShouldSuppressRestoreOnExit() {
+  return g_suppress_restore_on_exit.load(std::memory_order_acquire);
+}
+
+void TaskbarShell::SetSuppressRestoreOnExit(bool suppress) {
+  g_suppress_restore_on_exit.store(suppress, std::memory_order_release);
+}
+
 flutter::EncodableMap TaskbarShell::QueryStartupStatus() {
-  const bool has_task = HasScheduledTaskEntry();
+  bool has_task = false;
+  bool task_highest = false;
+  QueryScheduledTaskState(&has_task, &task_highest);
   const bool has_reg = HasRegistryRunEntry();
+  bool taskbar_running = false;
+  const bool taskbar_elevated = process_elevation::QueryWindowElevation(
+      kTaskbarWindowTitle, kWmQueryElevated, &taskbar_running);
+
   flutter::EncodableMap map;
   map[flutter::EncodableValue("enabled")] =
       flutter::EncodableValue(has_task || has_reg);
   map[flutter::EncodableValue("useScheduledTask")] =
       flutter::EncodableValue(has_task);
+  map[flutter::EncodableValue("runElevated")] =
+      flutter::EncodableValue(has_task && task_highest);
+  map[flutter::EncodableValue("isElevated")] =
+      flutter::EncodableValue(taskbar_elevated);
+  map[flutter::EncodableValue("taskbarRunning")] =
+      flutter::EncodableValue(taskbar_running);
   map[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
   return map;
 }
 
 flutter::EncodableMap TaskbarShell::ApplyStartupSettings(
     bool enabled,
-    bool use_scheduled_task) {
+    bool use_scheduled_task,
+    bool run_elevated) {
   bool ok = true;
   if (!enabled) {
-    ok = SetRegistryRunEntry(false) && SetScheduledTaskEntry(false);
-  } else if (use_scheduled_task) {
-    ok = SetScheduledTaskEntry(true);
+    ok = SetRegistryRunEntry(false) && SetScheduledTaskEntry(false, false);
+  } else if (use_scheduled_task || run_elevated) {
+    ok = SetScheduledTaskEntry(true, run_elevated);
     if (ok) {
       SetRegistryRunEntry(false);
     }
   } else {
     ok = SetRegistryRunEntry(true);
     if (ok) {
-      SetScheduledTaskEntry(false);
+      SetScheduledTaskEntry(false, false);
     }
   }
 
@@ -1006,17 +1282,18 @@ bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
   }
 
   shutting_down_.store(false, std::memory_order_release);
+  g_suppress_restore_on_exit.store(false, std::memory_order_release);
   engine_ = engine;
   self_hwnd_ = hwnd;
   tex_registrar_ = tex_registrar;
   capture_ = capture;
   active_instance_ = this;
 
-  std::atexit(OnAtExitRestoreTaskbar);
-  if (!g_prev_exception_filter) {
-    g_prev_exception_filter =
-        SetUnhandledExceptionFilter(OnUnhandledExceptionRestoreTaskbar);
-  }
+  ChangeWindowMessageFilterEx(self_hwnd_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+  ChangeWindowMessageFilterEx(self_hwnd_, kWmQueryElevated, MSGFLT_ALLOW,
+                              nullptr);
+
+  InstallCrashHandlers();
 
   CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                    IID_PPV_ARGS(&wic_factory_));
@@ -1044,12 +1321,30 @@ bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
 
   std::string initial_json = LoadConfigJson();
   if (!initial_json.empty()) {
-    ApplyLayoutConfigFromJson(initial_json, true);
+    ApplyLayoutConfigFromJson(initial_json, false);
   }
+
+  // Always-on desktop integration behaviors (native taskbar hidden, flyout
+  // alignment, and Liquid Glass system tray).
+  align_system_flyouts_ = true;
+  use_liquid_tray_ = true;
 
   StartStatusWorker();
   StartPanelWorker();
-  SetUseLiquidTray(use_liquid_tray_);
+  everything_search_.Start(
+      tex_registrar_, [this](EverythingSearchResult res) {
+        if (shutting_down_.load(std::memory_order_acquire)) return;
+        {
+          std::lock_guard<std::mutex> lock(search_result_mutex_);
+          staged_search_result_ = std::move(res);
+          has_staged_search_result_ = true;
+        }
+        if (self_hwnd_ && !shutting_down_.load(std::memory_order_acquire)) {
+          PostMessageW(self_hwnd_, kWmSearchResultsUpdated, 0, 0);
+        }
+      });
+  SetUseLiquidTray(true);
+  SetNativeTaskbarHidden(true);
   InstallWinEventHooks();
   InstallGlobalHotkeyHook();
   RegisterPowerAndSessionNotifications();
@@ -1067,6 +1362,9 @@ void TaskbarShell::Shutdown() {
   pending_overlay_reveal_ = false;
   pending_volume_reveal_ = false;
   pending_overlay_result_.reset();
+  if (capture_) {
+    capture_->ClearOverlayConsumeNotify();
+  }
   tray_proxy_.Stop();
   tray_icon_slots_.clear();
   UnregisterPowerAndSessionNotifications();
@@ -1081,9 +1379,11 @@ void TaskbarShell::Shutdown() {
     KillTimer(self_hwnd_, kOverflowWatchTimerId);
     KillTimer(self_hwnd_, kFullscreenCheckTimerId);
     KillTimer(self_hwnd_, kOverlayRevealTimerId);
+    KillTimer(self_hwnd_, kOverlayRevealPresentTimerId);
     KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
   }
 
+  everything_search_.Stop();
   StopPanelWorker();
   StopStatusWorker();
   if (overflow_thread_.joinable()) {
@@ -1091,8 +1391,10 @@ void TaskbarShell::Shutdown() {
   }
 
   tooltip_.Shutdown();
-  SetNativeTaskbarHidden(false);
-  RestoreNativeTaskbar(true);
+  if (!g_suppress_restore_on_exit.load(std::memory_order_acquire)) {
+    SetNativeTaskbarHidden(false);
+    RestoreNativeTaskbar(true);
+  }
 
   if (channel_) {
     channel_->SetMethodCallHandler(nullptr);
@@ -1394,11 +1696,14 @@ void TaskbarShell::ApplyLayoutConfigFromJson(const std::string& json,
     bottom_margin_logical_ =
         std::clamp(static_cast<int>(std::lround(d_val)), 4, 36);
   }
-  if (root.GetBool("alignSystemFlyouts", &b_val)) {
-    align_system_flyouts_ = b_val;
+  // Desktop integration features 1, 3, and 4 are always enabled by default
+  // (native taskbar remains restored automatically on normal exit or crash).
+  align_system_flyouts_ = true;
+  if (!use_liquid_tray_) {
+    SetUseLiquidTray(true);
   }
-  if (root.GetBool("useLiquidTray", &b_val)) {
-    SetUseLiquidTray(b_val);
+  if (root.GetBool("interceptWinS", &b_val)) {
+    intercept_search_ = b_val;
   }
   bool clash_cfg_changed = false;
   {
@@ -1430,9 +1735,8 @@ void TaskbarShell::ApplyLayoutConfigFromJson(const std::string& json,
   if (root.GetBool("excludeFromCapture", &b_val)) {
     SetExcludeFromCapture(b_val);
   }
-  if (apply_native_taskbar_toggle &&
-      root.GetBool("hideNativeTaskbar", &b_val)) {
-    SetNativeTaskbarHidden(b_val);
+  if (apply_native_taskbar_toggle && !native_taskbar_hidden_) {
+    SetNativeTaskbarHidden(true);
     return;  // SetNativeTaskbarHidden calls LayoutFloatingWindow(true).
   }
   LayoutFloatingWindow(true);
@@ -2054,36 +2358,28 @@ void TaskbarShell::HandleMethodCall(
     }
     if (action == "screenshot") {
       ClearContextMenuRegion();
-      ShellExecuteW(nullptr, L"open", L"ms-screenclip:", nullptr, nullptr,
-                    SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-screenclip:");
     } else if (action == "project") {
       ClearContextMenuRegion();
-      ShellExecuteW(nullptr, L"open", L"DisplaySwitch.exe", nullptr, nullptr,
-                    SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"DisplaySwitch.exe");
     } else if (action == "bluetooth") {
       ClearContextMenuRegion();
-      ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr,
-                    nullptr, SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:bluetooth");
     } else if (action == "nightLight") {
       ClearContextMenuRegion();
-      ShellExecuteW(nullptr, L"open", L"ms-settings:nightlight", nullptr,
-                    nullptr, SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:nightlight");
     } else if (action == "wifiSettings") {
       ClearContextMenuRegion();
-      ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr,
-                    nullptr, SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:network-wifi");
     } else if (action == "networkSettings") {
       ClearContextMenuRegion();
-      ShellExecuteW(nullptr, L"open", L"ms-settings:network", nullptr, nullptr,
-                    SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:network");
     } else if (action == "soundSettings") {
       ClearContextMenuRegion();
-      ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr,
-                    SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:sound");
     } else if (action == "powerSettings") {
       ClearContextMenuRegion();
-      ShellExecuteW(nullptr, L"open", L"ms-settings:powersleep", nullptr,
-                    nullptr, SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:powersleep");
     }
     result->Success();
     return;
@@ -2130,8 +2426,7 @@ void TaskbarShell::HandleMethodCall(
   if (method == "openTaskManager") {
     tooltip_.Hide();
     ClearContextMenuRegion();
-    ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr,
-                  SW_SHOWNORMAL);
+    process_elevation::LaunchUnelevated(L"taskmgr.exe");
     result->Success();
     return;
   }
@@ -2222,6 +2517,164 @@ void TaskbarShell::HandleMethodCall(
     return;
   }
 
+  if (method == "getEverythingStatus") {
+    flutter::EncodableMap status;
+    status[flutter::EncodableValue("running")] =
+        flutter::EncodableValue(EverythingSearch::IsEverythingRunning());
+    status[flutter::EncodableValue("installed")] = flutter::EncodableValue(
+        !EverythingSearch::FindEverythingExePath().empty());
+    result->Success(flutter::EncodableValue(std::move(status)));
+    return;
+  }
+
+  if (method == "searchEverything") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    int64_t request_id = 0;
+    std::string query;
+    std::string filter = "all";
+    std::string sort_mode = "runCount";
+    int64_t max_results = 40;
+    if (args) {
+      ExtractInt64Arg(args, "requestId", &request_id);
+      ExtractInt64Arg(args, "maxResults", &max_results);
+      auto q_it = args->find(flutter::EncodableValue("query"));
+      if (q_it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&q_it->second)) {
+          query = *s;
+        }
+      }
+      auto f_it = args->find(flutter::EncodableValue("filter"));
+      if (f_it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&f_it->second)) {
+          filter = *s;
+        }
+      }
+      auto s_it = args->find(flutter::EncodableValue("sort"));
+      if (s_it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&s_it->second)) {
+          sort_mode = *s;
+        }
+      }
+    }
+    everything_search_.RequestSearch(
+        request_id, query, filter, sort_mode,
+        static_cast<int>(std::clamp<int64_t>(max_results, 1, 100)));
+    result->Success();
+    return;
+  }
+
+  if (method == "openSearchResult") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string path;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("path"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          path = *s;
+        }
+      }
+    }
+    const bool ok =
+        !path.empty() && EverythingSearch::OpenResultPath(Utf8ToWide(path));
+    result->Success(flutter::EncodableValue(ok));
+    return;
+  }
+
+  if (method == "revealSearchResult") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string path;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("path"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          path = *s;
+        }
+      }
+    }
+    const bool ok = !path.empty() &&
+                    EverythingSearch::RevealResultInExplorer(Utf8ToWide(path));
+    result->Success(flutter::EncodableValue(ok));
+    return;
+  }
+
+  if (method == "launchEverything") {
+    result->Success(
+        flutter::EncodableValue(EverythingSearch::LaunchEverythingBackground()));
+    return;
+  }
+
+  if (method == "openInEverything") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string query;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("query"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          query = *s;
+        }
+      }
+    }
+    result->Success(flutter::EncodableValue(
+        EverythingSearch::OpenInEverythingWindow(Utf8ToWide(query))));
+    return;
+  }
+
+  if (method == "getElevationStatus") {
+    flutter::EncodableMap map;
+    map[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
+    map[flutter::EncodableValue("isElevated")] =
+        flutter::EncodableValue(process_elevation::IsCurrentProcessElevated());
+    map[flutter::EncodableValue("taskbarRunning")] =
+        flutter::EncodableValue(true);
+    map[flutter::EncodableValue("settingsElevated")] =
+        flutter::EncodableValue(process_elevation::IsCurrentProcessElevated());
+    map[flutter::EncodableValue("reason")] =
+        flutter::EncodableValue(std::string());
+    result->Success(flutter::EncodableValue(std::move(map)));
+    return;
+  }
+
+  if (method == "relaunchWithElevation") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    bool elevated = true;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("elevated"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          elevated = *b;
+        }
+      }
+    }
+    auto launch = process_elevation::RelaunchSelfWithElevationEx(
+        elevated, L"--replace-running");
+    if (launch.process_handle) {
+      CloseHandle(launch.process_handle);
+    }
+    std::string reason;
+    if (!launch.launched) {
+      reason = (launch.win32_error == ERROR_CANCELLED) ? "cancelled"
+                                                       : "launchFailed";
+    }
+    flutter::EncodableMap map;
+    map[flutter::EncodableValue("ok")] =
+        flutter::EncodableValue(launch.launched);
+    map[flutter::EncodableValue("isElevated")] =
+        flutter::EncodableValue(process_elevation::IsCurrentProcessElevated());
+    map[flutter::EncodableValue("taskbarRunning")] =
+        flutter::EncodableValue(true);
+    map[flutter::EncodableValue("reason")] = flutter::EncodableValue(reason);
+    result->Success(flutter::EncodableValue(std::move(map)));
+    return;
+  }
+
+  if (method == "notifyFirstFrameReady") {
+    if (self_hwnd_) {
+      PostMessageW(self_hwnd_, kWmFirstFrameReady, 0, 0);
+    }
+    result->Success();
+    return;
+  }
+
   if (method == "quitApp") {
     tooltip_.Hide();
     SetNativeTaskbarHidden(false);
@@ -2275,6 +2728,12 @@ flutter::EncodableMap TaskbarShell::BuildBackdropMetricsMap() const {
       flutter::EncodableValue(kIconAtlasCols);
   map[flutter::EncodableValue("iconAtlasRows")] =
       flutter::EncodableValue(kIconAtlasRows);
+  map[flutter::EncodableValue("searchAtlasTextureId")] =
+      flutter::EncodableValue(everything_search_.atlas_texture_id());
+  map[flutter::EncodableValue("searchAtlasCols")] =
+      flutter::EncodableValue(EverythingSearch::kAtlasCols);
+  map[flutter::EncodableValue("searchAtlasRows")] =
+      flutter::EncodableValue(EverythingSearch::kAtlasRows);
   return map;
 }
 
@@ -2562,56 +3021,52 @@ void TaskbarShell::UpdateCaptureActiveHeight() {
 void TaskbarShell::ScheduleNextFrameReveal(uint64_t target_generation) {
   if (self_hwnd_) {
     KillTimer(self_hwnd_, kOverlayRevealTimerId);
+    KillTimer(self_hwnd_, kOverlayRevealPresentTimerId);
     SetTimer(self_hwnd_, kOverlayRevealTimerId, 140, nullptr);
   }
   target_reveal_generation_ = target_generation;
-  reveal_rearm_count_ = 0;
   ++reveal_callback_seq_;
   reveal_waiting_ = true;
-  if (engine_ && !shutting_down_.load(std::memory_order_acquire)) {
-    ArmRevealFrameCallback();
-  } else {
+  if (shutting_down_.load(std::memory_order_acquire) || !self_hwnd_) {
     CommitPendingReveals();
-  }
-}
-
-void TaskbarShell::ArmRevealFrameCallback() {
-  if (!engine_ || shutting_down_.load(std::memory_order_acquire) ||
-      !reveal_waiting_ || next_frame_cb_armed_) {
     return;
   }
-  // Never call FlutterEngine::SetNextFrameCallback re-entrantly from inside
-  // the callback itself (Flutter's cpp_client_wrapper resets
-  // next_frame_callback_ = nullptr AFTER invoking the lambda, which would wipe
-  // a re-entrantly registered callback and throw std::bad_function_call on the
-  // next frame). Defer all re-arm / commit work via PostMessageW instead.
-  next_frame_cb_armed_ = true;
-  engine_->SetNextFrameCallback([this]() {
-    next_frame_cb_armed_ = false;
-    if (!shutting_down_.load(std::memory_order_acquire) && self_hwnd_ &&
-        reveal_waiting_) {
-      PostMessageW(self_hwnd_, kWmRevealFrameReady, 0, 0);
-    }
-  });
+  if (capture_ && target_generation > 0) {
+    // Wait for the raster thread to sample |target_generation| via an atomic
+    // PostMessage hook instead of FlutterEngine::SetNextFrameCallback.
+    capture_->SetOverlayConsumeNotify(target_generation, self_hwnd_,
+                                      kWmRevealFrameReady);
+  } else {
+    SetTimer(self_hwnd_, kOverlayRevealPresentTimerId, 16, nullptr);
+  }
 }
 
 void TaskbarShell::OnRevealFrameReadyMessage() {
   if (shutting_down_.load(std::memory_order_acquire) || !reveal_waiting_) {
     return;
   }
-  // An already-in-flight frame (e.g. from hover/tap animation) may finish
-  // presenting BEFORE Flutter's raster thread has sampled our newly captured
-  // desktop snapshot. Re-arm asynchronously (strictly outside FlutterEngine's
-  // callback invocation) until the raster thread consumes target_generation.
   if (capture_ && target_reveal_generation_ > 0 &&
-      capture_->GetOverlayConsumedGeneration() < target_reveal_generation_ &&
-      reveal_rearm_count_ < 8) {
-    ++reveal_rearm_count_;
-    ArmRevealFrameCallback();
+      capture_->GetOverlayConsumedGeneration() < target_reveal_generation_) {
+    capture_->SetOverlayConsumeNotify(target_reveal_generation_, self_hwnd_,
+                                      kWmRevealFrameReady);
     return;
   }
-  // Wait one DWM composition sync so the newly presented SwapChain front
-  // buffer is guaranteed latched in DWM before SetWindowRgn exposes it.
+  // Allow one frame (~16 ms) for the rasterized SwapChain buffer to present
+  // before DwmFlush + SetWindowRgn exposes the overlay region.
+  if (self_hwnd_) {
+    SetTimer(self_hwnd_, kOverlayRevealPresentTimerId, 16, nullptr);
+  } else {
+    CommitPendingReveals();
+  }
+}
+
+void TaskbarShell::OnOverlayRevealPresentTimer() {
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kOverlayRevealPresentTimerId);
+  }
+  if (shutting_down_.load(std::memory_order_acquire) || !reveal_waiting_) {
+    return;
+  }
   DwmFlush();
   CommitPendingReveals();
 }
@@ -2630,11 +3085,14 @@ void TaskbarShell::OnOverlayCloseFallbackTimer() {
 void TaskbarShell::CommitPendingReveals() {
   if (self_hwnd_) {
     KillTimer(self_hwnd_, kOverlayRevealTimerId);
+    KillTimer(self_hwnd_, kOverlayRevealPresentTimerId);
+  }
+  if (capture_) {
+    capture_->ClearOverlayConsumeNotify();
   }
   ++reveal_callback_seq_;
   reveal_waiting_ = false;
   target_reveal_generation_ = 0;
-  reveal_rearm_count_ = 0;
 
   const bool do_overlay = pending_overlay_reveal_;
   const bool do_volume = pending_volume_reveal_;
@@ -2656,7 +3114,22 @@ void TaskbarShell::CommitPendingReveals() {
         if ((ex & WS_EX_NOACTIVATE) != 0) {
           SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
         }
-        SetForegroundWindow(self_hwnd_);
+        HWND fg = GetForegroundWindow();
+        if (fg != self_hwnd_) {
+          const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+          const DWORD cur_tid = GetCurrentThreadId();
+          const bool attached =
+              (fg_tid != 0 && fg_tid != cur_tid) &&
+              (AttachThreadInput(fg_tid, cur_tid, TRUE) != FALSE);
+          BringWindowToTop(self_hwnd_);
+          SetForegroundWindow(self_hwnd_);
+          if (attached) {
+            AttachThreadInput(fg_tid, cur_tid, FALSE);
+          }
+        }
+        if (HWND child = GetWindow(self_hwnd_, GW_CHILD)) {
+          SetFocus(child);
+        }
       } else if ((ex & WS_EX_NOACTIVATE) == 0) {
         SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
       }
@@ -2742,9 +3215,12 @@ void TaskbarShell::ClearContextMenuRegion() {
     ++reveal_callback_seq_;
     reveal_waiting_ = false;
     target_reveal_generation_ = 0;
-    reveal_rearm_count_ = 0;
+    if (capture_) {
+      capture_->ClearOverlayConsumeNotify();
+    }
     if (self_hwnd_) {
       KillTimer(self_hwnd_, kOverlayRevealTimerId);
+      KillTimer(self_hwnd_, kOverlayRevealPresentTimerId);
     }
   }
   const bool was_open = context_menu_open_;
@@ -2811,9 +3287,12 @@ void TaskbarShell::ClearVolumePopupRegion() {
     ++reveal_callback_seq_;
     reveal_waiting_ = false;
     target_reveal_generation_ = 0;
-    reveal_rearm_count_ = 0;
+    if (capture_) {
+      capture_->ClearOverlayConsumeNotify();
+    }
     if (self_hwnd_) {
       KillTimer(self_hwnd_, kOverlayRevealTimerId);
+      KillTimer(self_hwnd_, kOverlayRevealPresentTimerId);
     }
   }
   if (!volume_popup_open_) {
@@ -2901,6 +3380,35 @@ LRESULT CALLBACK TaskbarShell::ContextMenuMouseProc(int code,
           return CallNextHookEx(nullptr, code, wparam, lparam);
         }
         if (wparam != WM_LBUTTONUP) {
+          // Clicking an IME candidate window (e.g. Microsoft Pinyin / Sogou /
+          // WeType / Rime) floating outside the popup bounds must NOT dismiss
+          // a focusable search or Start Menu overlay.
+          if (self->overlay_allows_focus_) {
+            HWND under = WindowFromPoint(ms->pt);
+            HWND root = under ? GetAncestor(under, GA_ROOT) : nullptr;
+            if (root && root != self->self_hwnd_) {
+              const std::wstring cls = GetWindowClassNameStr(root);
+              const std::wstring exe = GetProcessExeLower(root);
+              const bool is_ime_popup =
+                  (exe == L"textinputhost.exe" || exe == L"ctfmon.exe" ||
+                   exe.find(L"sogou") != std::wstring::npos ||
+                   exe.find(L"wetype") != std::wstring::npos ||
+                   exe.find(L"weasel") != std::wstring::npos ||
+                   exe.find(L"baiduime") != std::wstring::npos ||
+                   exe.find(L"qqpinyin") != std::wstring::npos ||
+                   exe.find(L"qqpy") != std::wstring::npos ||
+                   cls.find(L"IME") != std::wstring::npos ||
+                   cls.find(L"Candidate") != std::wstring::npos ||
+                   cls.find(L"CiceroUI") != std::wstring::npos ||
+                   cls.find(L"Sogou") != std::wstring::npos ||
+                   cls.find(L"WeType") != std::wstring::npos ||
+                   cls.find(L"Weasel") != std::wstring::npos ||
+                   cls == L"IPTip_Main_Window");
+              if (is_ime_popup) {
+                return CallNextHookEx(nullptr, code, wparam, lparam);
+              }
+            }
+          }
           self->tray_rightclick_menu_active_ = false;
           self->tray_rightclick_pid_ = 0;
           PostMessageW(self->self_hwnd_, kWmDismissContextMenu, 0, 0);
@@ -2920,6 +3428,13 @@ LRESULT CALLBACK TaskbarShell::ContextMenuKeyProc(int code,
     if (self && self->context_menu_open_ && self->self_hwnd_) {
       const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
       if (ks && ks->vkCode == VK_ESCAPE) {
+        // When a focusable popup (Everything Search / Start Menu / WinX) owns
+        // foreground focus, let the active IME and Flutter key handler process
+        // Escape (cancel IME composition -> clear query -> dismiss popup).
+        if (self->overlay_allows_focus_ &&
+            GetForegroundWindow() == self->self_hwnd_) {
+          return CallNextHookEx(nullptr, code, wparam, lparam);
+        }
         PostMessageW(self->self_hwnd_, kWmDismissContextMenu, 0, 0);
       }
     }
@@ -3041,6 +3556,11 @@ LRESULT CALLBACK TaskbarShell::GlobalHotkeyProc(int code,
                      0);
         return 1;
       }
+      if (vk == 'S' && self->intercept_search_) {
+        InjectWinSuppressDummyKey();
+        PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeySearch, 0);
+        return 1;
+      }
     }
   }
 
@@ -3063,6 +3583,9 @@ void TaskbarShell::OnGlobalHotkeyMessage(WPARAM hotkey_id) {
     case kHotkeyStartMenu:
       name = "startMenu";
       break;
+    case kHotkeySearch:
+      name = "search";
+      break;
     default:
       return;
   }
@@ -3076,9 +3599,10 @@ void TaskbarShell::OnGlobalHotkeyMessage(WPARAM hotkey_id) {
 void TaskbarShell::ExecuteWinXAction(const std::string& action) {
   auto launch = [](const wchar_t* verb, const wchar_t* file,
                    const wchar_t* params = nullptr) -> bool {
-    HINSTANCE r =
-        ShellExecuteW(nullptr, verb, file, params, nullptr, SW_SHOWNORMAL);
-    return reinterpret_cast<intptr_t>(r) > 32;
+    return process_elevation::LaunchUnelevated(
+        file ? std::wstring(file) : std::wstring(),
+        params ? std::wstring(params) : std::wstring(), L"",
+        verb ? std::wstring(verb) : std::wstring(L"open"), SW_SHOWNORMAL);
   };
 
   if (action == "appsFeatures") {
@@ -3325,6 +3849,12 @@ void TaskbarShell::OnCopyData(const COPYDATASTRUCT* cds) {
     } else if (payload == "quit") {
       tooltip_.Hide();
       SetNativeTaskbarHidden(false);
+      if (self_hwnd_) {
+        PostMessageW(self_hwnd_, WM_CLOSE, 0, 0);
+      }
+    } else if (payload == "quit_replace") {
+      tooltip_.Hide();
+      SetSuppressRestoreOnExit(true);
       if (self_hwnd_) {
         PostMessageW(self_hwnd_, WM_CLOSE, 0, 0);
       }
@@ -5503,8 +6033,7 @@ void TaskbarShell::OpenWindowLocation(int64_t hwnd_val,
     return;
   }
   const std::wstring params = L"/select,\"" + exe_path + L"\"";
-  ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr,
-                SW_SHOWNORMAL);
+  process_elevation::LaunchUnelevated(L"explorer.exe", params);
 }
 
 int TaskbarShell::EnsurePinnedAppIconSlot(PinnedAppEntry* entry) {
@@ -5806,9 +6335,7 @@ void TaskbarShell::LaunchAppPath(const std::string& exe_path_utf8) {
   // single-instance IPC handoff can cleanly show and focus its window.
   AllowSetForegroundWindow(ASFW_ANY);
   const std::wstring working_dir = ExtractParentDir(launch_path);
-  ShellExecuteW(nullptr, L"open", launch_path.c_str(), nullptr,
-                working_dir.empty() ? nullptr : working_dir.c_str(),
-                SW_SHOWNORMAL);
+  process_elevation::LaunchUnelevated(launch_path, L"", working_dir);
 }
 
 int TaskbarShell::EnsureStartAppIconSlot(const std::wstring& path_key,
@@ -6218,6 +6745,58 @@ void TaskbarShell::OnControlCenterUpdatedMessage() {
   }
 }
 
+void TaskbarShell::OnSearchResultsUpdatedMessage() {
+  EverythingSearchResult res{};
+  {
+    std::lock_guard<std::mutex> lock(search_result_mutex_);
+    if (!has_staged_search_result_) return;
+    res = std::move(staged_search_result_);
+    has_staged_search_result_ = false;
+  }
+  if (!channel_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  flutter::EncodableList list;
+  list.reserve(res.items.size());
+  for (const auto& item : res.items) {
+    flutter::EncodableMap m;
+    m[flutter::EncodableValue("name")] =
+        flutter::EncodableValue(WideToUtf8(item.name));
+    m[flutter::EncodableValue("parentPath")] =
+        flutter::EncodableValue(WideToUtf8(item.parent_path));
+    m[flutter::EncodableValue("fullPath")] =
+        flutter::EncodableValue(WideToUtf8(item.full_path));
+    m[flutter::EncodableValue("isFolder")] =
+        flutter::EncodableValue(item.is_folder);
+    m[flutter::EncodableValue("sizeBytes")] =
+        flutter::EncodableValue(item.size_bytes);
+    m[flutter::EncodableValue("modifiedSec")] =
+        flutter::EncodableValue(item.modified_sec);
+    m[flutter::EncodableValue("iconSlot")] =
+        flutter::EncodableValue(item.icon_slot);
+    list.push_back(flutter::EncodableValue(std::move(m)));
+  }
+
+  flutter::EncodableMap payload;
+  payload[flutter::EncodableValue("requestId")] =
+      flutter::EncodableValue(res.request_id);
+  payload[flutter::EncodableValue("query")] =
+      flutter::EncodableValue(res.query);
+  payload[flutter::EncodableValue("everythingRunning")] =
+      flutter::EncodableValue(res.everything_running);
+  payload[flutter::EncodableValue("succeeded")] =
+      flutter::EncodableValue(res.succeeded);
+  payload[flutter::EncodableValue("totalCount")] =
+      flutter::EncodableValue(static_cast<int64_t>(res.total_count));
+  payload[flutter::EncodableValue("items")] =
+      flutter::EncodableValue(std::move(list));
+
+  channel_->InvokeMethod(
+      "onEverythingSearchResults",
+      std::make_unique<flutter::EncodableValue>(std::move(payload)));
+}
+
 void TaskbarShell::OnStartAppsUpdatedMessage() {
   if (shutting_down_.load(std::memory_order_acquire)) {
     return;
@@ -6384,8 +6963,7 @@ void TaskbarShell::OpenSystemUri(const std::string& uri) {
   if (wide_uri.empty()) {
     return;
   }
-  ShellExecuteW(nullptr, L"open", wide_uri.c_str(), nullptr, nullptr,
-                SW_SHOWNORMAL);
+  process_elevation::LaunchUnelevated(wide_uri);
 }
 
 void TaskbarShell::LaunchNewInstanceForWindow(int64_t hwnd_val) {
@@ -6397,8 +6975,8 @@ void TaskbarShell::LaunchNewInstanceForWindow(int64_t hwnd_val) {
   if (exe_path.empty()) {
     return;
   }
-  ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, nullptr,
-                SW_SHOWNORMAL);
+  const std::wstring working_dir = ExtractParentDir(exe_path);
+  process_elevation::LaunchUnelevated(exe_path, L"", working_dir);
 }
 
 void TaskbarShell::ShowWindowContextMenu(int64_t hwnd_val,
@@ -6472,15 +7050,14 @@ void TaskbarShell::ShowWindowContextMenu(int64_t hwnd_val,
       break;
     case kCmdNewInstance:
       if (!exe_path.empty()) {
-        ShellExecuteW(nullptr, L"open", exe_path.c_str(), nullptr, nullptr,
-                      SW_SHOWNORMAL);
+        process_elevation::LaunchUnelevated(exe_path, L"",
+                                            ExtractParentDir(exe_path));
       }
       break;
     case kCmdOpenLocation:
       if (!exe_path.empty()) {
         std::wstring params = L"/select,\"" + exe_path + L"\"";
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(),
-                      nullptr, SW_SHOWNORMAL);
+        process_elevation::LaunchUnelevated(L"explorer.exe", params);
       }
       break;
     case kCmdClose:
@@ -6533,12 +7110,10 @@ void TaskbarShell::ShowTaskbarContextMenu(double anchor_x_logical) {
 
   switch (cmd) {
     case kCmdTaskManager:
-      ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr,
-                    SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"taskmgr.exe");
       break;
     case kCmdWinTaskbarSettings:
-      ShellExecuteW(nullptr, L"open", L"ms-settings:taskbar", nullptr, nullptr,
-                    SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:taskbar");
       break;
     case kCmdShowDesktop:
       SendWinCombo('D');
@@ -6621,24 +7196,19 @@ void TaskbarShell::ShowTrayContextMenu(const std::string& area,
       QueueMuteToggle();
       break;
     case kCmdSoundSettings:
-      ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr,
-                    SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:sound");
       break;
     case kCmdVolumeMixer:
-      ShellExecuteW(nullptr, L"open", L"ms-settings:apps-volume", nullptr,
-                    nullptr, SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:apps-volume");
       break;
     case kCmdNetworkSettings:
-      ShellExecuteW(nullptr, L"open", L"ms-settings:network", nullptr, nullptr,
-                    SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:network");
       break;
     case kCmdDateTimeSettings:
-      ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime", nullptr,
-                    nullptr, SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:dateandtime");
       break;
     case kCmdNotificationSettings:
-      ShellExecuteW(nullptr, L"open", L"ms-settings:notifications", nullptr,
-                    nullptr, SW_SHOWNORMAL);
+      process_elevation::LaunchUnelevated(L"ms-settings:notifications");
       break;
     default:
       break;

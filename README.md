@@ -29,6 +29,7 @@
 
 ### 3. 全套液态玻璃桌面弹窗与系统集成
 - **开始菜单**（`liquid_start_menu.dart`）
+- **Everything 全盘搜索框**（`liquid_everything_search.dart`、`everything_search.cpp`）：零外置 DLL 直连 Everything IPC2，支持任务栏搜索图标与 `Win+S` 全局呼出、分类筛选、排序切换及本地应用混排
 - **控制中心**（`liquid_control_center.dart`）
 - **音量弹窗与音频输出设备切换**（`liquid_volume_popup.dart`）
 - **系统托盘与溢出面板代理**（`system_tray_area.dart`、`liquid_tray_overflow.dart`、`tray_proxy.cpp`）
@@ -84,6 +85,7 @@ shaders/
   taskbar_indicator_lens.frag           任务栏指示器透镜着色器
 windows/runner/
   desktop_capture.*                     桌面背景采集
+  everything_search.*                   Everything IPC2 后台全盘搜索与搜索图标图集
   taskbar_shell.*                       任务栏壳与窗口枚举管理
   shell_panels.*                        系统面板协同与对齐
   tray_proxy.*                          系统托盘代理

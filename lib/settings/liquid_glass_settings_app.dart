@@ -46,12 +46,12 @@ const List<_SidebarGroup> _kSidebarGroups = [
       _SidebarEntry(
         section: _SettingsSection.appearance,
         title: '外观预设',
-        subtitle: '风格预设、深浅模式与玻璃着色',
+        subtitle: '预设与色调',
       ),
       _SidebarEntry(
         section: _SettingsSection.optics,
         title: '光学材质',
-        subtitle: '折射率、模糊磨砂、色散棱镜与高光',
+        subtitle: '折射、磨砂与高光',
       ),
     ],
   ),
@@ -61,12 +61,12 @@ const List<_SidebarGroup> _kSidebarGroups = [
       _SidebarEntry(
         section: _SettingsSection.layout,
         title: '胶囊与图标',
-        subtitle: '悬浮任务栏尺寸、圆角边距与图标排版',
+        subtitle: '尺寸、圆角与间距',
       ),
       _SidebarEntry(
         section: _SettingsSection.motion,
         title: '透镜动效',
-        subtitle: '悬停光学放大、果冻弹性与提示标签',
+        subtitle: '放大倍率与弹性反馈',
       ),
     ],
   ),
@@ -76,12 +76,12 @@ const List<_SidebarGroup> _kSidebarGroups = [
       _SidebarEntry(
         section: _SettingsSection.desktop,
         title: '桌面集成',
-        subtitle: '原版任务栏隐藏、采样剔除与弹窗对齐',
+        subtitle: '捕获、搜索与代理控制',
       ),
       _SidebarEntry(
         section: _SettingsSection.startup,
         title: '启动与管理',
-        subtitle: '开机自启、计划任务及任务栏快捷操作',
+        subtitle: '权限、自启与维护',
       ),
     ],
   ),
@@ -113,9 +113,14 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
   bool _taskbarConnected = false;
   bool _launchAtStartup = false;
   bool _startupUseScheduledTask = false;
+  bool _startupRunElevated = false;
+  bool _taskbarElevated = false;
   bool _startupBusy = false;
+  bool _elevationBusy = false;
+  String? _elevationFeedback;
   ClashHotkeyStatus _clashHotkeys = const ClashHotkeyStatus();
   bool _clashHotkeysLoading = false;
+  EverythingStatus _everythingStatus = const EverythingStatus();
   Timer? _saveDebounce;
   Timer? _statusTimer;
 
@@ -156,6 +161,14 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     unawaited(NativeBridge.instance.setWindowDarkMode(parsed.isDarkGlass));
     unawaited(_loadStartupStatus());
     unawaited(_loadClashHotkeys());
+    unawaited(_loadEverythingStatus());
+  }
+
+  Future<void> _loadEverythingStatus() async {
+    if (!widget.enableNativeBridge) return;
+    final status = await NativeBridge.instance.getEverythingStatus();
+    if (!mounted) return;
+    setState(() => _everythingStatus = status);
   }
 
   Future<void> _loadClashHotkeys() async {
@@ -193,17 +206,24 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     setState(() {
       _launchAtStartup = startup.enabled;
       _startupUseScheduledTask = startup.useScheduledTask;
+      _startupRunElevated = startup.runElevated;
+      _taskbarElevated = startup.isElevated;
+      _taskbarConnected = startup.taskbarRunning;
     });
   }
 
   Future<void> _updateStartup({
     required bool enabled,
     required bool useScheduledTask,
+    required bool runElevated,
   }) async {
     if (_startupBusy) return;
+    final effectiveScheduled = enabled && (useScheduledTask || runElevated);
+    final effectiveElevated = enabled && effectiveScheduled && runElevated;
     setState(() {
       _launchAtStartup = enabled;
-      _startupUseScheduledTask = enabled ? useScheduledTask : false;
+      _startupUseScheduledTask = effectiveScheduled;
+      _startupRunElevated = effectiveElevated;
       _startupBusy = true;
     });
 
@@ -214,20 +234,70 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
 
     final result = await NativeBridge.instance.setStartupSettings(
       enabled: enabled,
-      useScheduledTask: enabled && useScheduledTask,
+      useScheduledTask: effectiveScheduled,
+      runElevated: effectiveElevated,
     );
     if (!mounted) return;
     setState(() {
       _launchAtStartup = result.enabled;
       _startupUseScheduledTask = result.useScheduledTask;
+      _startupRunElevated = result.runElevated;
+      _taskbarElevated = result.isElevated;
+      _taskbarConnected = result.taskbarRunning;
       _startupBusy = false;
     });
   }
 
+  Future<void> _relaunchWithElevation(bool elevated) async {
+    if (_elevationBusy) return;
+    setState(() {
+      _elevationBusy = true;
+      _elevationFeedback = null;
+    });
+
+    if (!widget.enableNativeBridge) {
+      setState(() {
+        _taskbarElevated = elevated;
+        _elevationBusy = false;
+      });
+      return;
+    }
+
+    final res = await NativeBridge.instance.relaunchWithElevation(
+      elevated: elevated,
+    );
+    if (!mounted) return;
+    final succeeded =
+        res.ok && res.taskbarRunning && res.isElevated == elevated;
+    setState(() {
+      _taskbarElevated = res.taskbarRunning && res.isElevated;
+      _taskbarConnected = res.taskbarRunning;
+      _elevationBusy = false;
+      if (succeeded) {
+        _elevationFeedback = elevated ? '已切换至管理员权限' : '已切换至标准权限';
+      } else {
+        _elevationFeedback = switch (res.reason) {
+          'cancelled' => '已取消授权',
+          'processExited' => '重启过程中任务栏异常退出，请查看日志',
+          'timeout' => '重启等待超时，请稍候或重试',
+          _ => '切换失败，请重试',
+        };
+      }
+    });
+  }
+
   Future<void> _refreshConnection() async {
-    final connected = await NativeBridge.instance.getTaskbarConnected();
-    if (!mounted || connected == _taskbarConnected) return;
-    setState(() => _taskbarConnected = connected);
+    if (_elevationBusy) return;
+    final status = await NativeBridge.instance.getElevationStatus();
+    if (!mounted || _elevationBusy) return;
+    final nextElevated = status.taskbarRunning && status.isElevated;
+    if (status.taskbarRunning != _taskbarConnected ||
+        nextElevated != _taskbarElevated) {
+      setState(() {
+        _taskbarConnected = status.taskbarRunning;
+        _taskbarElevated = nextElevated;
+      });
+    }
   }
 
   void _updateConfig(GlassTuningConfig next, {bool immediate = false}) {
@@ -789,7 +859,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         children: [
           _SwitchRow(
             title: '深色液态玻璃',
-            subtitle: '切换深邃暗色折射玻璃与浅色高亮图标文字',
             value: _config.isDarkGlass,
             isDark: isDark,
             fg: fg,
@@ -802,7 +871,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '着色不透明度',
-            subtitle: '叠加在玻璃表层的半透明着色比例',
             value: _config.tintAlpha,
             min: 0.0,
             max: 0.65,
@@ -826,7 +894,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         children: [
           _SliderRow(
             title: '折射率',
-            subtitle: '控制边缘透镜对动态壁纸的弯曲折射强度',
             value: _config.refractiveIndex,
             min: 1.00,
             max: 1.55,
@@ -839,7 +906,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '背景模糊',
-            subtitle: '数值越低动态壁纸纹理越清晰通透',
             value: _config.blur,
             min: 0.0,
             max: 10.0,
@@ -852,7 +918,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '磨砂浓度',
-            subtitle: '柔和化复杂壁纸背景，提升图标对比度',
             value: _config.frostOpacity,
             min: 0.0,
             max: 0.85,
@@ -870,14 +935,13 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         ],
       ),
       const SizedBox(height: 22),
-      _SectionTitle('高级质感微调', subFg),
+      _SectionTitle('质感微调', subFg),
       const SizedBox(height: 10),
       _GlassSurfaceCard(
         isDark: isDark,
         children: [
           _SliderRow(
             title: '玻璃厚度',
-            subtitle: '决定液态边缘曲面的光学体积感',
             value: _config.thickness,
             min: 8.0,
             max: 56.0,
@@ -890,7 +954,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '色散棱镜',
-            subtitle: '玻璃边缘 RGB 彩虹色散效果',
             value: _config.chromaticAberration,
             min: 0.0,
             max: 0.60,
@@ -904,7 +967,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '镜面高光',
-            subtitle: '顶部菲涅尔边缘高光亮度',
             value: _config.lightIntensity,
             min: 0.0,
             max: 0.80,
@@ -917,7 +979,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '色彩饱和度',
-            subtitle: '增强透过液态玻璃呈现的壁纸鲜艳度',
             value: _config.saturation,
             min: 0.80,
             max: 1.80,
@@ -934,14 +995,13 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
 
   List<Widget> _buildLayoutSection(bool isDark, Color fg, Color subFg) {
     return [
-      _SectionTitle('胶囊尺寸与位置', subFg),
+      _SectionTitle('胶囊尺寸', subFg),
       const SizedBox(height: 10),
       _GlassSurfaceCard(
         isDark: isDark,
         children: [
           _SwitchRow(
             title: '自适应屏幕宽度',
-            subtitle: '根据当前显示器分辨率自动匹配胶囊宽度',
             value: _config.autoWidth,
             isDark: isDark,
             fg: fg,
@@ -952,7 +1012,7 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '胶囊宽度',
-            subtitle: _config.autoWidth ? '关闭“自适应屏幕宽度”后可手动调节' : '自定义悬浮胶囊逻辑宽度',
+            subtitle: _config.autoWidth ? '自适应已开启' : null,
             value: _config.capsuleWidth,
             min: 680.0,
             max: 2000.0,
@@ -966,7 +1026,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '胶囊高度',
-            subtitle: '调节悬浮任务栏整体厚度',
             value: _config.capsuleHeight,
             min: 48.0,
             max: 74.0,
@@ -979,7 +1038,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '圆角半径',
-            subtitle: '控制超椭圆胶囊边角弧度',
             value: _config.cornerRadius,
             min: 12.0,
             max: 32.0,
@@ -992,7 +1050,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '底部悬浮间距',
-            subtitle: '任务栏与屏幕底部的留白高度',
             value: _config.bottomMargin,
             min: 4.0,
             max: 36.0,
@@ -1011,8 +1068,7 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         isDark: isDark,
         children: [
           _SliderRow(
-            title: '任务栏图标大小',
-            subtitle: '同步调节开始、搜索与应用图标尺寸',
+            title: '图标大小',
             value: _config.iconSize,
             min: 18.0,
             max: 32.0,
@@ -1025,7 +1081,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '图标间距',
-            subtitle: '调整相邻图标槽位之间的留白密度',
             value: _config.iconSpacing,
             min: 0.0,
             max: 24.0,
@@ -1038,7 +1093,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '呼出菜单大小',
-            subtitle: '整体缩放右键菜单、控制中心、Win+X、开始菜单与音量浮窗',
             value: _config.popupScale,
             min: 0.75,
             max: 1.25,
@@ -1055,14 +1109,13 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
 
   List<Widget> _buildMotionSection(bool isDark, Color fg, Color subFg) {
     return [
-      _SectionTitle('液态透镜动效', subFg),
+      _SectionTitle('液态透镜', subFg),
       const SizedBox(height: 10),
       _GlassSurfaceCard(
         isDark: isDark,
         children: [
           _SliderRow(
             title: '悬停放大倍率',
-            subtitle: '悬浮液滴划过图标时的光学放大比例',
             value: _config.hoverMagnification,
             min: 1.00,
             max: 1.35,
@@ -1076,7 +1129,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SliderRow(
             title: '透镜捏合强度',
-            subtitle: '悬停液滴边缘的曲面折射挤压程度',
             value: _config.lensPinchStrength,
             min: 0.0,
             max: 1.0,
@@ -1090,7 +1142,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _SwitchRow(
             title: '果冻弹性形变',
-            subtitle: '切换应用与拖动划过时启用弹簧拉伸效果',
             value: _config.enableJellyPhysics,
             isDark: isDark,
             fg: fg,
@@ -1110,7 +1161,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         children: [
           _SwitchRow(
             title: '图标悬停提示标签',
-            subtitle: '悬停应用图标时在任务栏上方弹出悬浮标题',
             value: _config.enableHoverTooltip,
             isDark: isDark,
             fg: fg,
@@ -1133,21 +1183,8 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         isDark: isDark,
         children: [
           _SwitchRow(
-            title: '隐藏原版 Windows 任务栏',
-            subtitle: '透明穿透隐藏原生任务栏，退出或异常时自动恢复',
-            value: _config.hideNativeTaskbar,
-            isDark: isDark,
-            fg: fg,
-            subFg: subFg,
-            onChanged: (v) => _updateConfig(
-              _config.copyWith(hideNativeTaskbar: v),
-              immediate: true,
-            ),
-          ),
-          _CardDivider(isDark: isDark),
-          _SwitchRow(
             title: '捕获时剔除自身窗口',
-            subtitle: '开启时实时折射动态壁纸；关闭后允许截图捕获任务栏，并自动冻结当前干净背景避免玻璃重影',
+            subtitle: '关闭后允许截屏捕获任务栏，并冻结背景以防重影',
             value: _config.excludeFromCapture,
             isDark: isDark,
             fg: fg,
@@ -1157,43 +1194,56 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
               immediate: true,
             ),
           ),
-          _CardDivider(isDark: isDark),
+        ],
+      ),
+      const SizedBox(height: 22),
+      _SectionTitle('Everything 搜索', subFg),
+      const SizedBox(height: 10),
+      _GlassSurfaceCard(
+        isDark: isDark,
+        children: [
           _SwitchRow(
-            title: '系统菜单对齐点击位置',
-            subtitle: '自动将开始、搜索、Win+X、快捷设置与托盘收纳对齐至按钮正上方',
-            value: _config.alignSystemFlyouts,
+            title: 'Everything 快捷搜索',
+            subtitle: !widget.enableNativeBridge
+                ? null
+                : (_everythingStatus.running
+                    ? 'Everything 运行中'
+                    : (_everythingStatus.installed
+                        ? '已安装，未运行'
+                        : '未检测到 Everything')),
+            value: _config.enableEverythingSearch,
             isDark: isDark,
             fg: fg,
             subFg: subFg,
             onChanged: (v) => _updateConfig(
-              _config.copyWith(alignSystemFlyouts: v),
+              _config.copyWith(enableEverythingSearch: v),
               immediate: true,
             ),
           ),
           _CardDivider(isDark: isDark),
           _SwitchRow(
-            title: '液态玻璃系统托盘',
-            subtitle: '以液态玻璃托盘面板接管系统隐藏图标区，保留右上角原生托盘一键兜底',
-            value: _config.useLiquidTray,
+            title: '接管 Win+S 快捷键',
+            subtitle: '全屏应用时自动让行',
+            value: _config.interceptWinS,
+            enabled: _config.enableEverythingSearch,
             isDark: isDark,
             fg: fg,
             subFg: subFg,
             onChanged: (v) => _updateConfig(
-              _config.copyWith(useLiquidTray: v),
+              _config.copyWith(interceptWinS: v),
               immediate: true,
             ),
           ),
         ],
       ),
       const SizedBox(height: 22),
-      _SectionTitle('Clash Verge Rev 快捷键控制', subFg),
+      _SectionTitle('Clash Verge 代理控制', subFg),
       const SizedBox(height: 10),
       _GlassSurfaceCard(
         isDark: isDark,
         children: [
           _SwitchRow(
-            title: '启用快捷键切换代理模式',
-            subtitle: '在 Win+A 控制中心通过模拟全局快捷键切换规则 / 全局 / 直连模式',
+            title: '代理模式快捷切换',
             value: _config.enableClashHotkeyControl,
             isDark: isDark,
             fg: fg,
@@ -1206,7 +1256,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _HotkeyCaptureRow(
             title: '规则模式快捷键',
-            subtitle: '对应 clash_mode_rule，留空将自动读取 Clash Verge Rev 配置',
             value: _config.clashHotkeyRule,
             detectedFallback: _clashHotkeys.ruleHotkey,
             enabled: _config.enableClashHotkeyControl,
@@ -1221,7 +1270,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _HotkeyCaptureRow(
             title: '全局模式快捷键',
-            subtitle: '对应 clash_mode_global，留空将自动读取 Clash Verge Rev 配置',
             value: _config.clashHotkeyGlobal,
             detectedFallback: _clashHotkeys.globalHotkey,
             enabled: _config.enableClashHotkeyControl,
@@ -1236,7 +1284,6 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           _CardDivider(isDark: isDark),
           _HotkeyCaptureRow(
             title: '直连模式快捷键',
-            subtitle: '对应 clash_mode_direct，留空将自动读取 Clash Verge Rev 配置',
             value: _config.clashHotkeyDirect,
             detectedFallback: _clashHotkeys.directHotkey,
             enabled: _config.enableClashHotkeyControl,
@@ -1266,8 +1313,148 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
   }
 
   List<Widget> _buildStartupSection(bool isDark, Color fg, Color subFg) {
+    final bool taskbarOffline =
+        widget.enableNativeBridge && !_taskbarConnected && !_elevationBusy;
+    final Color statusColor = taskbarOffline
+        ? subFg
+        : (_taskbarElevated
+            ? const Color(0xFF34C759)
+            : const Color(0xFFFF9F0A));
     return [
-      _SectionTitle('启动管理', subFg),
+      _SectionTitle('运行权限', subFg),
+      const SizedBox(height: 10),
+      _GlassSurfaceCard(
+        isDark: isDark,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: statusColor.withValues(
+                          alpha: isDark ? 0.18 : 0.12,
+                        ),
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      child: Icon(
+                        taskbarOffline
+                            ? Icons.power_off_rounded
+                            : (_taskbarElevated
+                                ? Icons.verified_user_rounded
+                                : Icons.shield_outlined),
+                        size: 18,
+                        color: statusColor,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            taskbarOffline
+                                ? '任务栏未运行'
+                                : (_taskbarElevated ? '管理员权限' : '标准权限'),
+                            style: TextStyle(
+                              color: fg,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            taskbarOffline
+                                ? '启动任务栏后可切换'
+                                : (_taskbarElevated
+                                    ? '支持操控高权限窗口，子应用自动降权'
+                                    : '提权后可操控高权限窗口'),
+                            style: TextStyle(
+                              color: subFg,
+                              fontSize: 11.5,
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: statusColor.withValues(
+                          alpha: isDark ? 0.20 : 0.14,
+                        ),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: statusColor.withValues(alpha: 0.42),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: Text(
+                        taskbarOffline
+                            ? '未运行'
+                            : (_taskbarElevated ? '管理员' : '标准'),
+                        style: TextStyle(
+                          color: statusColor,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _GlassActionButton(
+                        icon: _elevationBusy
+                            ? Icons.hourglass_top_rounded
+                            : (_taskbarElevated
+                                ? Icons.person_outline_rounded
+                                : Icons.admin_panel_settings_rounded),
+                        label: _elevationBusy
+                            ? '正在重启…'
+                            : (_taskbarElevated
+                                ? '切换为标准权限'
+                                : '以管理员身份重启'),
+                        isDark: isDark,
+                        fg: _taskbarElevated ? fg : const Color(0xFF0A84FF),
+                        onTap: () {
+                          if (!_elevationBusy) {
+                            _relaunchWithElevation(!_taskbarElevated);
+                          }
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                if (_elevationFeedback != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _elevationFeedback!,
+                    style: TextStyle(
+                      color: subFg,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 22),
+      _SectionTitle('开机启动', subFg),
       const SizedBox(height: 10),
       _GlassSurfaceCard(
         isDark: isDark,
@@ -1276,9 +1463,9 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
             title: '开机自动启动',
             subtitle: _launchAtStartup
                 ? (_startupUseScheduledTask
-                    ? '当前方式：Windows 计划任务（登录后优先拉起）'
-                    : '当前方式：系统注册表启动项')
-                : '登录 Windows 桌面后自动启动液态玻璃任务栏',
+                    ? (_startupRunElevated ? '计划任务 · 管理员' : '计划任务')
+                    : '注册表')
+                : null,
             value: _launchAtStartup,
             enabled: !_startupBusy,
             isDark: isDark,
@@ -1287,12 +1474,13 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
             onChanged: (v) => _updateStartup(
               enabled: v,
               useScheduledTask: v ? _startupUseScheduledTask : false,
+              runElevated: v ? _startupRunElevated : false,
             ),
           ),
           _CardDivider(isDark: isDark),
           _SwitchRow(
-            title: '使用计划任务更早启动',
-            subtitle: '通过 ONLOGON 计划任务比常规启动项更早加载，减少开机等待',
+            title: '使用计划任务启动',
+            subtitle: '登录后更早加载',
             value: _startupUseScheduledTask,
             enabled: _launchAtStartup && !_startupBusy,
             isDark: isDark,
@@ -1301,19 +1489,35 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
             onChanged: (v) => _updateStartup(
               enabled: true,
               useScheduledTask: v,
+              runElevated: v ? _startupRunElevated : false,
+            ),
+          ),
+          _CardDivider(isDark: isDark),
+          _SwitchRow(
+            title: '以管理员权限静默自启',
+            subtitle: '免 UAC，自动启用计划任务',
+            value: _startupRunElevated,
+            enabled: !_startupBusy,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onChanged: (v) => _updateStartup(
+              enabled: v ? true : _launchAtStartup,
+              useScheduledTask: v ? true : _startupUseScheduledTask,
+              runElevated: v,
             ),
           ),
         ],
       ),
       const SizedBox(height: 22),
-      _SectionTitle('快捷操作', subFg),
+      _SectionTitle('操作', subFg),
       const SizedBox(height: 10),
       Row(
         children: [
           Expanded(
             child: _GlassActionButton(
               icon: Icons.center_focus_strong_rounded,
-              label: '重新居中任务栏',
+              label: '重新居中',
               isDark: isDark,
               fg: fg,
               onTap: () {
@@ -1327,7 +1531,7 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           Expanded(
             child: _GlassActionButton(
               icon: Icons.restart_alt_rounded,
-              label: '恢复默认参数',
+              label: '恢复默认',
               isDark: isDark,
               fg: fg,
               onTap: _resetAll,
@@ -1337,7 +1541,7 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           Expanded(
             child: _GlassActionButton(
               icon: Icons.power_settings_new_rounded,
-              label: '安全退出任务栏',
+              label: '退出任务栏',
               isDark: isDark,
               fg: const Color(0xFFFF453A),
               destructive: true,
@@ -1791,17 +1995,17 @@ class _CardDivider extends StatelessWidget {
 class _SwitchRow extends StatelessWidget {
   const _SwitchRow({
     required this.title,
-    required this.subtitle,
     required this.value,
     required this.isDark,
     required this.fg,
     required this.subFg,
     required this.onChanged,
+    this.subtitle,
     this.enabled = true,
   });
 
   final String title;
-  final String subtitle;
+  final String? subtitle;
   final bool value;
   final bool isDark;
   final Color fg;
@@ -1811,15 +2015,20 @@ class _SwitchRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasSubtitle = subtitle != null && subtitle!.isNotEmpty;
     return Opacity(
       opacity: enabled ? 1.0 : 0.45,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+        padding: EdgeInsets.symmetric(
+          horizontal: 18,
+          vertical: hasSubtitle ? 12 : 11,
+        ),
         child: Row(
           children: [
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
                     title,
@@ -1829,11 +2038,13 @@ class _SwitchRow extends StatelessWidget {
                       fontWeight: FontWeight.w500,
                     ),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    style: TextStyle(color: subFg, fontSize: 12),
-                  ),
+                  if (hasSubtitle) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle!,
+                      style: TextStyle(color: subFg, fontSize: 12),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1860,7 +2071,6 @@ class _SwitchRow extends StatelessWidget {
 class _SliderRow extends StatelessWidget {
   const _SliderRow({
     required this.title,
-    required this.subtitle,
     required this.value,
     required this.min,
     required this.max,
@@ -1869,11 +2079,12 @@ class _SliderRow extends StatelessWidget {
     required this.fg,
     required this.subFg,
     required this.onChanged,
+    this.subtitle,
     this.enabled = true,
   });
 
   final String title;
-  final String subtitle;
+  final String? subtitle;
   final double value;
   final double min;
   final double max;
@@ -1886,10 +2097,11 @@ class _SliderRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasSubtitle = subtitle != null && subtitle!.isNotEmpty;
     return Opacity(
       opacity: enabled ? 1.0 : 0.45,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 13, 18, 8),
+        padding: EdgeInsets.fromLTRB(18, hasSubtitle ? 12 : 11, 18, 7),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1898,6 +2110,7 @@ class _SliderRow extends StatelessWidget {
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         title,
@@ -1907,11 +2120,13 @@ class _SliderRow extends StatelessWidget {
                           fontWeight: FontWeight.w500,
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        subtitle,
-                        style: TextStyle(color: subFg, fontSize: 12),
-                      ),
+                      if (hasSubtitle) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle!,
+                          style: TextStyle(color: subFg, fontSize: 12),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -2012,7 +2227,7 @@ class _PresetGlassCardState extends State<_PresetGlassCard> {
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
           curve: Curves.easeOutCubic,
-          height: 122,
+          height: 102,
           padding: const EdgeInsets.all(13),
           decoration: BoxDecoration(
             color: fillColor,
@@ -2227,7 +2442,6 @@ class _WindowControlButtonState extends State<_WindowControlButton> {
 class _HotkeyCaptureRow extends StatefulWidget {
   const _HotkeyCaptureRow({
     required this.title,
-    required this.subtitle,
     required this.value,
     required this.detectedFallback,
     required this.enabled,
@@ -2238,7 +2452,6 @@ class _HotkeyCaptureRow extends StatefulWidget {
   });
 
   final String title;
-  final String subtitle;
   final String value;
   final String detectedFallback;
   final bool enabled;
@@ -2394,7 +2607,7 @@ class _HotkeyCaptureRowState extends State<_HotkeyCaptureRow> {
         ? '请按下组合键…'
         : (hasCustom
             ? widget.value
-            : (hasAuto ? '自动: ${widget.detectedFallback}' : '点击录制 / 自动读取'));
+            : (hasAuto ? '自动: ${widget.detectedFallback}' : '自动读取'));
 
     final borderColor = _recording
         ? const Color(0xFF0A84FF)
@@ -2419,27 +2632,20 @@ class _HotkeyCaptureRowState extends State<_HotkeyCaptureRow> {
     return Opacity(
       opacity: widget.enabled ? 1.0 : 0.45,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+        padding: const EdgeInsets.symmetric(
+          horizontal: 18,
+          vertical: 10,
+        ),
         child: Row(
           children: [
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    widget.title,
-                    style: TextStyle(
-                      color: widget.fg,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    widget.subtitle,
-                    style: TextStyle(color: widget.subFg, fontSize: 12),
-                  ),
-                ],
+              child: Text(
+                widget.title,
+                style: TextStyle(
+                  color: widget.fg,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ),
             const SizedBox(width: 14),
@@ -2554,21 +2760,21 @@ class _ClashHotkeyStatusFooter extends StatelessWidget {
     final String statusText;
     if (!nativeBridgeEnabled) {
       dotColor = subFg.withValues(alpha: 0.55);
-      statusText = '留空时自动读取 Clash Verge Rev 的 verge.yaml 全局快捷键（Esc 取消，Backspace 恢复自动）';
+      statusText = '留空时自动读取本地全局快捷键';
     } else if (status.clashRunning && status.globalHotkeyEnabled) {
       if (status.hasAnyDetectedHotkey) {
         dotColor = const Color(0xFF22C55E);
-        statusText = '已检测到 Clash Verge Rev 及本地全局快捷键，留空即可自动生效';
+        statusText = '已读取本地全局快捷键';
       } else {
         dotColor = const Color(0xFFF59E0B);
-        statusText = 'Clash Verge Rev 运行中，暂未在 verge.yaml 中检测到模式快捷键';
+        statusText = '运行中，未配置模式快捷键';
       }
     } else if (status.clashRunning && !status.globalHotkeyEnabled) {
       dotColor = const Color(0xFFF59E0B);
-      statusText = '检测到 Clash Verge Rev，但全局快捷键开关未启用';
+      statusText = '全局快捷键未开启';
     } else {
       dotColor = subFg.withValues(alpha: 0.55);
-      statusText = '未检测到运行中的 Clash Verge Rev（请确认已启动并开启全局快捷键）';
+      statusText = 'Clash Verge 未运行';
     }
 
     Widget miniButton(String label, VoidCallback? onTap) {

@@ -10,6 +10,7 @@ import 'package:liquid_glass_taskbar/models/taskbar_models.dart';
 import 'package:liquid_glass_taskbar/settings/liquid_glass_settings_app.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_context_menu.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_control_center.dart';
+import 'package:liquid_glass_taskbar/widgets/liquid_everything_search.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_start_menu.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_taskbar_tab_strip.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_tray_overflow.dart';
@@ -298,8 +299,12 @@ void main() {
       popupScale: 1.15,
       refractiveIndex: 1.35,
       isDarkGlass: true,
+      hideNativeTaskbar: false,
       alignSystemFlyouts: false,
+      useLiquidTray: false,
       enableHoverTooltip: false,
+      enableEverythingSearch: false,
+      interceptWinS: false,
       enableClashHotkeyControl: false,
       clashHotkeyRule: 'Ctrl+Alt+R',
       clashHotkeyGlobal: 'Ctrl+Alt+G',
@@ -316,8 +321,19 @@ void main() {
     expect(restored.popupScale, closeTo(1.15, 0.001));
     expect(restored.refractiveIndex, 1.35);
     expect(restored.isDarkGlass, isTrue);
-    expect(restored.alignSystemFlyouts, isFalse);
+    // Desktop integration items 1, 3, 4 are always forced on.
+    expect(restored.hideNativeTaskbar, isTrue);
+    expect(restored.alignSystemFlyouts, isTrue);
+    expect(restored.useLiquidTray, isTrue);
+    final forcedFromLegacy = GlassTuningConfig.tryParseJson(
+      '{"hideNativeTaskbar":false,"alignSystemFlyouts":false,"useLiquidTray":false}',
+    );
+    expect(forcedFromLegacy.hideNativeTaskbar, isTrue);
+    expect(forcedFromLegacy.alignSystemFlyouts, isTrue);
+    expect(forcedFromLegacy.useLiquidTray, isTrue);
     expect(restored.enableHoverTooltip, isFalse);
+    expect(restored.enableEverythingSearch, isFalse);
+    expect(restored.interceptWinS, isFalse);
     expect(restored.enableClashHotkeyControl, isFalse);
     expect(restored.clashHotkeyRule, 'Ctrl+Alt+R');
     expect(restored.clashHotkeyGlobal, 'Ctrl+Alt+G');
@@ -361,35 +377,44 @@ void main() {
     // Switch to "胶囊与图标"
     await tester.tap(find.text('胶囊与图标').first);
     await tester.pumpAndSettle();
-    expect(find.text('胶囊尺寸与位置'), findsOneWidget);
+    expect(find.text('胶囊尺寸'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('呼出菜单大小'),
       200,
       scrollable: find.byType(Scrollable).last,
     );
-    expect(find.text('任务栏图标大小'), findsOneWidget);
+    expect(find.text('图标大小'), findsOneWidget);
     expect(find.text('图标间距'), findsOneWidget);
     expect(find.text('呼出菜单大小'), findsOneWidget);
 
     // Switch to "桌面集成"
     await tester.tap(find.text('桌面集成').first);
     await tester.pumpAndSettle();
-    expect(find.text('隐藏原版 Windows 任务栏'), findsOneWidget);
-    expect(find.text('液态玻璃系统托盘'), findsOneWidget);
+    expect(find.text('隐藏原版 Windows 任务栏'), findsNothing);
+    expect(find.text('系统菜单对齐点击位置'), findsNothing);
+    expect(find.text('液态玻璃系统托盘'), findsNothing);
+    expect(find.text('捕获时剔除自身窗口'), findsOneWidget);
     expect(find.text('Clash Verge Rev 外部控制'), findsNothing);
+    await tester.scrollUntilVisible(
+      find.text('Everything 搜索'),
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
+    expect(find.text('Everything 快捷搜索'), findsOneWidget);
+    expect(find.text('接管 Win+S 快捷键'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('直连模式快捷键'),
       200,
       scrollable: find.byType(Scrollable).last,
     );
-    expect(find.text('Clash Verge Rev 快捷键控制'), findsOneWidget);
-    expect(find.text('启用快捷键切换代理模式'), findsOneWidget);
+    expect(find.text('Clash Verge 代理控制'), findsOneWidget);
+    expect(find.text('代理模式快捷切换'), findsOneWidget);
     expect(find.text('规则模式快捷键'), findsOneWidget);
     expect(find.text('全局模式快捷键'), findsOneWidget);
     expect(find.text('直连模式快捷键'), findsOneWidget);
 
     // Record a custom hotkey (Ctrl+Alt+R) on 规则模式快捷键
-    await tester.tap(find.text('点击录制 / 自动读取').first);
+    await tester.tap(find.text('自动读取').first);
     await tester.pump();
     expect(find.text('请按下组合键…'), findsOneWidget);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
@@ -404,8 +429,10 @@ void main() {
     // Switch to "启动与管理"
     await tester.tap(find.text('启动与管理').first);
     await tester.pumpAndSettle();
+    expect(find.text('运行权限'), findsOneWidget);
     expect(find.text('开机自动启动'), findsOneWidget);
-    expect(find.text('使用计划任务更早启动'), findsOneWidget);
+    expect(find.text('使用计划任务启动'), findsOneWidget);
+    expect(find.text('以管理员权限静默自启'), findsOneWidget);
   });
 
   testWidgets(
@@ -922,5 +949,317 @@ void main() {
     await tester.pump(const Duration(milliseconds: 350));
     await mouse.removePointer();
     expect(find.byType(LiquidWindowPreviewPanel), findsNothing);
+  });
+
+  testWidgets(
+      'Taskbar Search button opens dedicated LiquidEverythingSearch distinct from Start Menu, supports filters, sort, keyboard flow, and offline fallback',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // 1. Clicking taskbar Search icon opens LiquidEverythingSearch (NOT LiquidStartMenu)
+    await tester.pumpWidget(
+      const LiquidGlassTaskbarApp(
+        enableNativeBridge: false,
+        initialStartMenuData: StartMenuData(
+          userName: 'Tester',
+          apps: [
+            StartMenuAppItem(
+              name: 'Visual Studio Code',
+              shortcutPath: r'C:\Start\VSCode.lnk',
+              targetPath: r'C:\Apps\Code.exe',
+            ),
+          ],
+        ),
+        initialEverythingStatus: EverythingStatus(
+          running: true,
+          installed: true,
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final stripRect = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+    const slotW = 48.0;
+    const trackW = 2 * slotW + 8.0;
+    final searchSlotCenter = Offset(
+      stripRect.center.dx - trackW / 2 + 4.0 + 1 * slotW + slotW / 2,
+      stripRect.center.dy,
+    );
+    await tester.tapAt(searchSlotCenter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+
+    expect(find.byType(LiquidEverythingSearch), findsOneWidget);
+    expect(find.byType(LiquidStartMenu), findsNothing);
+    expect(find.text('Everything 就绪'), findsOneWidget);
+    expect(find.text('快速启动'), findsOneWidget);
+
+    // 2. Standalone interactive flow: query, hybrid results, filter, sort, keyboard open & reveal
+    final queries = <(String, String, String)>[];
+    final opened = <(String, String)>[];
+    final revealed = <String>[];
+    var launchedEverything = 0;
+
+    var liveResponse = const EverythingSearchResponse(everythingRunning: true);
+    late StateSetter setHostState;
+
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: StatefulBuilder(
+                builder: (context, setState) {
+                  setHostState = setState;
+                  return LiquidEverythingSearch(
+                    isDarkGlass: true,
+                    startMenuData: const StartMenuData(
+                      apps: [
+                        StartMenuAppItem(
+                          name: 'Report Viewer',
+                          shortcutPath: r'C:\Start\ReportViewer.lnk',
+                          targetPath: r'C:\Apps\ReportViewer.exe',
+                        ),
+                      ],
+                    ),
+                    pinnedWindows: const [],
+                    everythingStatus: const EverythingStatus(
+                      running: true,
+                      installed: true,
+                    ),
+                    searchResponse: liveResponse,
+                    recentQueries: const ['invoice'],
+                    iconAtlasTextureId: -1,
+                    iconAtlasCols: 16,
+                    iconAtlasRows: 16,
+                    searchAtlasTextureId: -1,
+                    searchAtlasCols: 8,
+                    searchAtlasRows: 8,
+                    onQueryChanged: (q, f, s) => queries.add((q, f, s)),
+                    onOpenPath: (p, rec) => opened.add((p, rec)),
+                    onRevealPath: revealed.add,
+                    onLaunchEverything: () => launchedEverything++,
+                    onOpenInEverything: (_) {},
+                    onDismiss: () {},
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('invoice'), findsOneWidget);
+
+    // Regression test: character-by-character English typing & Everything
+    // response updates must NEVER unmount EditableText or drop input focus.
+    final editableBefore =
+        tester.state<EditableTextState>(find.byType(EditableText));
+    final focusNode = editableBefore.widget.focusNode;
+    expect(focusNode.hasFocus, isTrue);
+
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: 'r',
+        selection: TextSelection.collapsed(offset: 1),
+      ),
+    );
+    await tester.pump();
+    expect(
+      identical(
+        editableBefore,
+        tester.state<EditableTextState>(find.byType(EditableText)),
+      ),
+      isTrue,
+    );
+    expect(focusNode.hasFocus, isTrue);
+
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(queries.last, ('r', 'all', 'runCount'));
+    setHostState(() {
+      liveResponse = const EverythingSearchResponse(
+        requestId: 1,
+        query: 'r',
+        everythingRunning: true,
+        succeeded: true,
+        totalCount: 99,
+        items: [],
+      );
+    });
+    await tester.pump();
+    expect(find.text('99 项'), findsOneWidget);
+    expect(
+      identical(
+        editableBefore,
+        tester.state<EditableTextState>(find.byType(EditableText)),
+      ),
+      isTrue,
+    );
+    expect(focusNode.hasFocus, isTrue);
+
+    // Second character while count badge disappears & spinner returns:
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: 're',
+        selection: TextSelection.collapsed(offset: 2),
+      ),
+    );
+    await tester.pump();
+    expect(
+      identical(
+        editableBefore,
+        tester.state<EditableTextState>(find.byType(EditableText)),
+      ),
+      isTrue,
+    );
+    expect(focusNode.hasFocus, isTrue);
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(queries.last, ('re', 'all', 'runCount'));
+
+    // Regression test: Pinyin IME composition must keep focus, defer IPC search
+    // until committed, and never hijack Enter/Escape mid-composition.
+    final queriesBeforeIme = queries.length;
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: "ni'hao",
+        selection: TextSelection.collapsed(offset: 6),
+        composing: TextRange(start: 0, end: 6),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(
+      identical(
+        editableBefore,
+        tester.state<EditableTextState>(find.byType(EditableText)),
+      ),
+      isTrue,
+    );
+    expect(focusNode.hasFocus, isTrue);
+    expect(queries.length, queriesBeforeIme);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(opened, isEmpty);
+
+    // Committing Pinyin -> Chinese dispatches search cleanly while keeping focus.
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '你好',
+        selection: TextSelection.collapsed(offset: 2),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(focusNode.hasFocus, isTrue);
+    expect(queries.last, ('你好', 'all', 'runCount'));
+
+    // Enter query -> debounces 65ms and emits search callback
+    await tester.enterText(find.byType(TextField), 'report');
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(queries.last, ('report', 'all', 'runCount'));
+    expect(focusNode.hasFocus, isTrue);
+
+    // Deliver Everything results -> shows both local app & Everything file
+    setHostState(() {
+      liveResponse = const EverythingSearchResponse(
+        requestId: 2,
+        query: 'report',
+        everythingRunning: true,
+        succeeded: true,
+        totalCount: 42,
+        items: [
+          EverythingSearchItem(
+            name: 'Q4_report.pdf',
+            parentPath: r'D:\Docs\Finance',
+            fullPath: r'D:\Docs\Finance\Q4_report.pdf',
+            isFolder: false,
+            sizeBytes: 245760,
+            modifiedSec: 1797733392,
+          ),
+        ],
+      );
+    });
+    await tester.pump();
+    expect(find.text('42 项'), findsOneWidget);
+    expect(find.text(r'D:\Docs\Finance'), findsOneWidget);
+    expect(focusNode.hasFocus, isTrue);
+
+    // ArrowDown moves selection from local app (index 0) to Everything PDF (index 1)
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(opened.last, (r'D:\Docs\Finance\Q4_report.pdf', 'report'));
+
+    // Switch filter to 文档 -> immediate search with 'docs'
+    await tester.tap(find.text('文档'));
+    await tester.pump();
+    expect(queries.last, ('report', 'docs', 'runCount'));
+
+    // Cycle sort -> immediate search with 'dateModified'
+    await tester.tap(find.text('频率优先'));
+    await tester.pump();
+    expect(find.text('最近修改'), findsOneWidget);
+    expect(queries.last, ('report', 'docs', 'dateModified'));
+
+    // Press Enter -> opens selected Everything PDF item
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(opened.last, (r'D:\Docs\Finance\Q4_report.pdf', 'report'));
+
+    // Press Ctrl+Enter -> reveals in Explorer
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(revealed.last, r'D:\Docs\Finance\Q4_report.pdf');
+
+    // Offline state shows Everything launch prompt
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidEverythingSearch(
+                isDarkGlass: true,
+                startMenuData: const StartMenuData(),
+                pinnedWindows: const [],
+                everythingStatus: const EverythingStatus(
+                  running: false,
+                  installed: true,
+                ),
+                searchResponse: const EverythingSearchResponse(),
+                recentQueries: const [],
+                iconAtlasTextureId: -1,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                searchAtlasTextureId: -1,
+                searchAtlasCols: 8,
+                searchAtlasRows: 8,
+                onQueryChanged: (_, _, _) {},
+                onOpenPath: (_, _) {},
+                onRevealPath: (_) {},
+                onLaunchEverything: () => launchedEverything++,
+                onOpenInEverything: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('启动 Everything'), findsOneWidget);
+    await tester.tap(find.text('启动 Everything'));
+    await tester.pump();
+    expect(launchedEverything, 1);
   });
 }
