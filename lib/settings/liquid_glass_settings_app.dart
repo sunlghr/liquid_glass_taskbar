@@ -115,6 +115,9 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
   bool _startupUseScheduledTask = false;
   bool _startupRunElevated = false;
   bool _taskbarElevated = false;
+  String _captureBackend = 'magnification';
+  bool _screenshotVisible = true;
+  bool _retryCaptureBusy = false;
   bool _startupBusy = false;
   bool _elevationBusy = false;
   String? _elevationFeedback;
@@ -160,6 +163,7 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     });
     unawaited(NativeBridge.instance.setWindowDarkMode(parsed.isDarkGlass));
     unawaited(_loadStartupStatus());
+    unawaited(_refreshConnection());
     unawaited(_loadClashHotkeys());
     unawaited(_loadEverythingStatus());
   }
@@ -272,6 +276,8 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     setState(() {
       _taskbarElevated = res.taskbarRunning && res.isElevated;
       _taskbarConnected = res.taskbarRunning;
+      _captureBackend = res.captureBackend;
+      _screenshotVisible = res.taskbarRunning && res.screenshotVisible;
       _elevationBusy = false;
       if (succeeded) {
         _elevationFeedback = elevated ? '已切换至管理员权限' : '已切换至标准权限';
@@ -291,12 +297,31 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     final status = await NativeBridge.instance.getElevationStatus();
     if (!mounted || _elevationBusy) return;
     final nextElevated = status.taskbarRunning && status.isElevated;
+    final nextBackend =
+        status.taskbarRunning ? status.captureBackend : 'offline';
+    final nextVisible = status.taskbarRunning && status.screenshotVisible;
     if (status.taskbarRunning != _taskbarConnected ||
-        nextElevated != _taskbarElevated) {
+        nextElevated != _taskbarElevated ||
+        nextBackend != _captureBackend ||
+        nextVisible != _screenshotVisible) {
       setState(() {
         _taskbarConnected = status.taskbarRunning;
         _taskbarElevated = nextElevated;
+        _captureBackend = nextBackend;
+        _screenshotVisible = nextVisible;
       });
+    }
+  }
+
+  Future<void> _retryMagnificationCapture() async {
+    if (_retryCaptureBusy || !widget.enableNativeBridge) return;
+    setState(() => _retryCaptureBusy = true);
+    await NativeBridge.instance.sendTaskbarCommand('retry_mag');
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+    if (!mounted) return;
+    await _refreshConnection();
+    if (mounted) {
+      setState(() => _retryCaptureBusy = false);
     }
   }
 
@@ -1300,6 +1325,11 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         : (_taskbarElevated
             ? const Color(0xFF34C759)
             : const Color(0xFFFF9F0A));
+    final bool captureOk =
+        !taskbarOffline && _captureBackend == 'magnification' && _screenshotVisible;
+    final Color captureColor = taskbarOffline
+        ? subFg
+        : (captureOk ? const Color(0xFF34C759) : const Color(0xFFFF9F0A));
     return [
       _SectionTitle('运行权限', subFg),
       const SizedBox(height: 10),
@@ -1426,6 +1456,125 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
                       color: subFg,
                       fontSize: 11.5,
                     ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 22),
+      _SectionTitle('截屏兼容', subFg),
+      const SizedBox(height: 10),
+      _GlassSurfaceCard(
+        isDark: isDark,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: captureColor.withValues(
+                          alpha: isDark ? 0.18 : 0.12,
+                        ),
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      child: Icon(
+                        taskbarOffline
+                            ? Icons.screenshot_monitor_rounded
+                            : (captureOk
+                                ? Icons.screenshot_monitor_rounded
+                                : Icons.visibility_off_rounded),
+                        size: 18,
+                        color: captureColor,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            taskbarOffline
+                                ? '任务栏未运行'
+                                : (captureOk ? '截图可见' : '截图不可见'),
+                            style: TextStyle(
+                              color: fg,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            taskbarOffline
+                                ? '启动后自动检测'
+                                : (captureOk
+                                    ? 'Magnification'
+                                    : 'GDI 兼容模式'),
+                            style: TextStyle(
+                              color: subFg,
+                              fontSize: 11.5,
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: captureColor.withValues(
+                          alpha: isDark ? 0.20 : 0.14,
+                        ),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: captureColor.withValues(alpha: 0.42),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: Text(
+                        taskbarOffline
+                            ? '未运行'
+                            : (captureOk ? '正常' : '已降级'),
+                        style: TextStyle(
+                          color: captureColor,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (!taskbarOffline && !captureOk) ...[
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _GlassActionButton(
+                          icon: _retryCaptureBusy
+                              ? Icons.hourglass_top_rounded
+                              : Icons.refresh_rounded,
+                          label: _retryCaptureBusy ? '正在检测…' : '重新检测',
+                          isDark: isDark,
+                          fg: const Color(0xFF0A84FF),
+                          onTap: () {
+                            if (!_retryCaptureBusy) {
+                              _retryMagnificationCapture();
+                            }
+                          },
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ],

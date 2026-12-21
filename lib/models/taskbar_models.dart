@@ -304,6 +304,8 @@ class ElevationStatus {
     this.isElevated = false,
     this.taskbarRunning = false,
     this.settingsElevated = false,
+    this.captureBackend = '',
+    this.screenshotVisible = true,
     this.reason = '',
   });
 
@@ -313,6 +315,8 @@ class ElevationStatus {
       isElevated: (map['isElevated'] as bool?) ?? false,
       taskbarRunning: (map['taskbarRunning'] as bool?) ?? false,
       settingsElevated: (map['settingsElevated'] as bool?) ?? false,
+      captureBackend: (map['captureBackend'] as String?) ?? '',
+      screenshotVisible: (map['screenshotVisible'] as bool?) ?? true,
       reason: (map['reason'] as String?) ?? '',
     );
   }
@@ -321,6 +325,8 @@ class ElevationStatus {
   final bool isElevated;
   final bool taskbarRunning;
   final bool settingsElevated;
+  final String captureBackend;
+  final bool screenshotVisible;
   final String reason;
 }
 

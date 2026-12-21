@@ -51,6 +51,7 @@ class TaskbarShell {
   static constexpr UINT kWmQueryElevated = WM_APP + 21;
   static constexpr UINT kWmFirstFrameReady = WM_APP + 22;
   static constexpr UINT kWmCaptureBackendChanged = WM_APP + 23;
+  static constexpr UINT kWmQueryCaptureMode = WM_APP + 24;
 
   static constexpr WPARAM kHotkeyWinX = 1;
   static constexpr WPARAM kHotkeyQuickSettings = 2;

@@ -86,6 +86,15 @@ class DesktopCapture {
   // its filter list on the now-visible HWND and verify zero self-capture echo.
   void NotifyTargetWindowShown();
 
+  // Marks that Flutter has actually rendered its first visible frame
+  // (notifyFirstFrameReady from Dart), unlocking the Mag-vs-BitBlt exclusion
+  // self-check so cold-boot transparent frames never trigger false fallback.
+  void NotifyFirstFrameRendered();
+
+  // Requests the worker thread to re-initialize the Magnification backend in
+  // place if it previously degraded to GDI.
+  void RequestRetryMagnification();
+
   // Updates the target physical screen rectangle (client area of target_hwnd).
   void UpdateCaptureRect(const RECT& client_screen_rect);
 
@@ -329,6 +338,9 @@ class DesktopCapture {
   bool worker_initialized_ = false;
 
   std::atomic<bool> using_magnification_{false};
+  std::atomic<bool> first_frame_rendered_{false};
+  std::atomic<bool> retry_mag_requested_{false};
+  std::atomic<uint64_t> target_shown_since_ms_{0};
   std::atomic<HWND> fallback_notify_hwnd_{nullptr};
   std::atomic<UINT> fallback_notify_msg_{0};
 

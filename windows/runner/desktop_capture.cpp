@@ -437,6 +437,10 @@ void DesktopCapture::SetExcludedWindows(const std::vector<HWND>& hwnds) {
 }
 
 void DesktopCapture::NotifyTargetWindowShown() {
+  const uint64_t now = GetTickCount64();
+  uint64_t zero = 0;
+  target_shown_since_ms_.compare_exchange_strong(zero, now,
+                                                 std::memory_order_acq_rel);
   if (!using_magnification_.load(std::memory_order_acquire) ||
       shutting_down_.load(std::memory_order_acquire)) {
     return;
@@ -446,7 +450,28 @@ void DesktopCapture::NotifyTargetWindowShown() {
     ++filter_requested_epoch_;
     geometry_dirty_ = true;
   }
-  mag_verify_after_ms_.store(GetTickCount64() + 350, std::memory_order_release);
+  mag_verify_after_ms_.store(now + 450, std::memory_order_release);
+  unchanged_streak_.store(0, std::memory_order_release);
+  wake_cv_.notify_one();
+}
+
+void DesktopCapture::NotifyFirstFrameRendered() {
+  const bool was_set =
+      first_frame_rendered_.exchange(true, std::memory_order_acq_rel);
+  if (!was_set && using_magnification_.load(std::memory_order_acquire) &&
+      !shutting_down_.load(std::memory_order_acquire)) {
+    mag_verify_after_ms_.store(GetTickCount64() + 450,
+                               std::memory_order_release);
+    wake_cv_.notify_one();
+  }
+}
+
+void DesktopCapture::RequestRetryMagnification() {
+  if (shutting_down_.load(std::memory_order_acquire) ||
+      !running_.load(std::memory_order_acquire)) {
+    return;
+  }
+  retry_mag_requested_.store(true, std::memory_order_release);
   unchanged_streak_.store(0, std::memory_order_release);
   wake_cv_.notify_one();
 }
@@ -468,6 +493,9 @@ bool DesktopCapture::Start(FlutterDesktopTextureRegistrarRef registrar,
   margin_px_ = std::max(0, margin_px);
   shutting_down_.store(false, std::memory_order_release);
   using_magnification_.store(false, std::memory_order_release);
+  first_frame_rendered_.store(false, std::memory_order_release);
+  retry_mag_requested_.store(false, std::memory_order_release);
+  target_shown_since_ms_.store(0, std::memory_order_release);
 
   {
     std::lock_guard<std::mutex> lock(geom_mutex_);
@@ -1338,6 +1366,24 @@ bool DesktopCapture::VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
     return true;
   }
 
+  // Gate the self-check until Flutter has genuinely painted its first visible
+  // frame AND sampled at least 3 backdrop frames. During a cold OS logon boot,
+  // the 250 ms reveal fallback can show a still-transparent SwapChain before
+  // shaders finish compiling; comparing an empty transparent window against the
+  // backdrop yields 0.00% diff and must NOT be misclassified as self-capture.
+  const uint64_t shown_since =
+      target_shown_since_ms_.load(std::memory_order_acquire);
+  const bool cold_boot_grace_elapsed =
+      shown_since > 0 && (now - shown_since) >= 6000;
+  const bool first_frame_ready =
+      first_frame_rendered_.load(std::memory_order_acquire) ||
+      cold_boot_grace_elapsed;
+  const uint64_t consumed = GetConsumedGeneration();
+  if (!first_frame_ready || consumed < 3) {
+    mag_verify_after_ms_.store(now + 500, std::memory_order_release);
+    return true;
+  }
+
   // Only run the Mag-vs-BitBlt comparison when the taskbar capsule is actually
   // unobstructed on screen (not covered by a fullscreen game / topmost app),
   // otherwise both Mag and BitBlt see the covering window and look identical.
@@ -1425,23 +1471,27 @@ bool DesktopCapture::VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
   }
 
   // Self-capture leak detected (Mag output matches external BitBlt including
-  // the visible taskbar). First try also excluding child HWNDs (FLUTTERVIEW);
-  // if that still leaks, degrade safely to GDI + WDA_EXCLUDEFROMCAPTURE.
+  // the visible taskbar). Give transient cold-boot frames a grace retry first,
+  // then try excluding child HWNDs (FLUTTERVIEW), and degrade to GDI only if
+  // the leak persists across all stages.
   ++mag_leak_suspect_count_;
+  if (mag_leak_suspect_count_ == 1) {
+    mag_verify_after_ms_.store(now + 500, std::memory_order_release);
+    return true;
+  }
   if (!mag_include_children_) {
     mag_include_children_ = true;
     ApplyMagFilterListOnWorker(true, true);
-    mag_verify_after_ms_.store(GetTickCount64() + 250,
-                               std::memory_order_release);
+    mag_verify_after_ms_.store(now + 500, std::memory_order_release);
     return false;
   }
-  if (mag_leak_suspect_count_ >= 2) {
+  if (mag_leak_suspect_count_ >= 3) {
     process_elevation::LogRelaunchEvent(
         "[Mag] self-capture leak persisted after child exclusion; degrading to GDI");
     DegradeToGdiOnWorker();
     return false;
   }
-  mag_verify_after_ms_.store(GetTickCount64() + 250, std::memory_order_release);
+  mag_verify_after_ms_.store(now + 500, std::memory_order_release);
   return false;
 }
 
@@ -1873,6 +1923,44 @@ void DesktopCapture::WorkerLoop() {
          !shutting_down_.load(std::memory_order_acquire)) {
     PumpWorkerMessages();
 
+    // 0. Service explicit in-place Magnification retry requests from Settings.
+    if (retry_mag_requested_.exchange(false, std::memory_order_acq_rel)) {
+      if (!using_magnification_.load(std::memory_order_acquire)) {
+        process_elevation::LogRelaunchEvent(
+            "[Mag] Retry requested; attempting in-place Magnification recovery");
+        if (InitMagnificationOnWorker()) {
+          mag_exclusion_verified_ = false;
+          mag_leak_suspect_count_ = 0;
+          mag_verify_after_ms_.store(GetTickCount64() + 450,
+                                     std::memory_order_release);
+          {
+            std::lock_guard<std::mutex> lock(geom_mutex_);
+            geometry_dirty_ = true;
+          }
+          HWND notify_hwnd =
+              fallback_notify_hwnd_.load(std::memory_order_acquire);
+          UINT notify_msg =
+              fallback_notify_msg_.load(std::memory_order_acquire);
+          if (notify_hwnd && notify_msg != 0 && IsWindow(notify_hwnd)) {
+            PostMessageW(notify_hwnd, notify_msg, 1, 0);
+          }
+        } else {
+          process_elevation::LogRelaunchEvent(
+              "[Mag] Retry failed; staying on GDI fallback");
+        }
+      } else {
+        // Already on Magnification: simply refresh filter list & re-verify.
+        ApplyMagFilterListOnWorker(true, mag_include_children_);
+        HWND notify_hwnd =
+            fallback_notify_hwnd_.load(std::memory_order_acquire);
+        UINT notify_msg =
+            fallback_notify_msg_.load(std::memory_order_acquire);
+        if (notify_hwnd && notify_msg != 0 && IsWindow(notify_hwnd)) {
+          PostMessageW(notify_hwnd, notify_msg, 1, 0);
+        }
+      }
+    }
+
     // 1. Apply any pending excluded-window list updates promptly (even while
     //    frozen/paused) so SetExcludedWindows() never stalls.
     bool filter_pending = false;
@@ -1934,6 +2022,7 @@ void DesktopCapture::WorkerLoop() {
       wake_cv_.wait_for(lock, kPausedSleepInterval, [this]() {
         return !running_.load(std::memory_order_acquire) ||
                shutting_down_.load(std::memory_order_acquire) ||
+               retry_mag_requested_.load(std::memory_order_acquire) ||
                overlay_req_.pending ||
                (filter_requested_epoch_ > filter_applied_epoch_) ||
                (enabled_.load(std::memory_order_acquire) &&
@@ -1994,6 +2083,7 @@ void DesktopCapture::WorkerLoop() {
     wake_cv_.wait_for(lock, remaining, [this]() {
       return !running_.load(std::memory_order_acquire) ||
              shutting_down_.load(std::memory_order_acquire) ||
+             retry_mag_requested_.load(std::memory_order_acquire) ||
              geometry_dirty_ || overlay_req_.pending ||
              (filter_requested_epoch_ > filter_applied_epoch_);
     });

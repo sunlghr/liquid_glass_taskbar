@@ -78,6 +78,37 @@ constexpr GUID kGuidConsoleDisplayStateLocal = {
     0x47A0,
     {0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47}};
 
+struct CaptureModeStatus {
+  std::string backend = "offline";
+  bool screenshot_visible = false;
+};
+
+CaptureModeStatus QueryTaskbarCaptureMode(HWND taskbar_hwnd) {
+  CaptureModeStatus st;
+  if (!taskbar_hwnd || !IsWindow(taskbar_hwnd)) {
+    return st;
+  }
+  DWORD_PTR res = 0;
+  if (SendMessageTimeoutW(taskbar_hwnd, TaskbarShell::kWmQueryCaptureMode, 0, 0,
+                          SMTO_ABORTIFHUNG, 500, &res) != 0 &&
+      res != 0) {
+    const DWORD mode = static_cast<DWORD>(res & 0xFFu);
+    st.backend = (mode == 1) ? "magnification" : "gdi";
+    st.screenshot_visible = (res & 0x100u) != 0;
+    return st;
+  }
+  // Fallback if taskbar did not answer custom message (e.g. older build).
+  DWORD aff = WDA_NONE;
+  if (GetWindowDisplayAffinity(taskbar_hwnd, &aff)) {
+    st.screenshot_visible = (aff == WDA_NONE);
+    st.backend = st.screenshot_visible ? "magnification" : "gdi";
+  } else {
+    st.backend = "gdi";
+    st.screenshot_visible = false;
+  }
+  return st;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
@@ -131,10 +162,13 @@ bool FlutterWindow::OnCreate() {
     }
 
     // Allow Medium-IL settings/installer/relaunch processes to send config,
-    // commands, and elevation queries to an elevated taskbar instance.
+    // commands, elevation queries, and capture-mode queries to an elevated
+    // taskbar instance.
     ChangeWindowMessageFilterEx(GetHandle(), WM_COPYDATA, MSGFLT_ALLOW,
                                 nullptr);
     ChangeWindowMessageFilterEx(GetHandle(), TaskbarShell::kWmQueryElevated,
+                                MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(GetHandle(), TaskbarShell::kWmQueryCaptureMode,
                                 MSGFLT_ALLOW, nullptr);
 
     taskbar_shell_ = std::make_unique<TaskbarShell>();
@@ -325,6 +359,7 @@ void FlutterWindow::SetupSettingsChannel() {
           const auto info = process_elevation::QueryWindowElevationInfo(
               TaskbarShell::kTaskbarWindowTitle,
               TaskbarShell::kWmQueryElevated);
+          const auto cap = QueryTaskbarCaptureMode(info.hwnd);
           flutter::EncodableMap map;
           map[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
           map[flutter::EncodableValue("isElevated")] =
@@ -334,6 +369,10 @@ void FlutterWindow::SetupSettingsChannel() {
           map[flutter::EncodableValue("settingsElevated")] =
               flutter::EncodableValue(
                   process_elevation::IsCurrentProcessElevated());
+          map[flutter::EncodableValue("captureBackend")] =
+              flutter::EncodableValue(cap.backend);
+          map[flutter::EncodableValue("screenshotVisible")] =
+              flutter::EncodableValue(info.running && cap.screenshot_visible);
           map[flutter::EncodableValue("reason")] =
               flutter::EncodableValue(std::string());
           result->Success(flutter::EncodableValue(std::move(map)));
@@ -426,6 +465,7 @@ void FlutterWindow::SetupSettingsChannel() {
               process_elevation::LogRelaunchEvent(buf);
             }
 
+            const auto cap = QueryTaskbarCaptureMode(after.hwnd);
             flutter::EncodableMap map;
             map[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
             map[flutter::EncodableValue("isElevated")] =
@@ -435,6 +475,11 @@ void FlutterWindow::SetupSettingsChannel() {
             map[flutter::EncodableValue("settingsElevated")] =
                 flutter::EncodableValue(
                     process_elevation::IsCurrentProcessElevated());
+            map[flutter::EncodableValue("captureBackend")] =
+                flutter::EncodableValue(cap.backend);
+            map[flutter::EncodableValue("screenshotVisible")] =
+                flutter::EncodableValue(after.running &&
+                                        cap.screenshot_visible);
             map[flutter::EncodableValue("reason")] =
                 flutter::EncodableValue(reason);
             auto payload = flutter::EncodableValue(std::move(map));
@@ -942,7 +987,25 @@ FlutterWindow::MessageHandler(HWND hwnd,
       case TaskbarShell::kWmQueryElevated:
         return process_elevation::IsCurrentProcessElevated() ? 1 : 0;
 
+      case TaskbarShell::kWmQueryCaptureMode: {
+        const bool using_mag =
+            desktop_capture_ && desktop_capture_->IsUsingMagnification();
+        DWORD aff = WDA_NONE;
+        const bool screenshot_visible =
+            GetHandle() ? (GetWindowDisplayAffinity(GetHandle(), &aff) &&
+                           aff == WDA_NONE)
+                        : using_mag;
+        LRESULT packed = using_mag ? 1 : 2;
+        if (screenshot_visible) {
+          packed |= 0x100;
+        }
+        return packed;
+      }
+
       case TaskbarShell::kWmFirstFrameReady:
+        if (desktop_capture_) {
+          desktop_capture_->NotifyFirstFrameRendered();
+        }
         RevealWindowOnce();
         return 0;
 

@@ -2640,6 +2640,12 @@ void TaskbarShell::HandleMethodCall(
   }
 
   if (method == "getElevationStatus") {
+    const bool using_mag = capture_ && capture_->IsUsingMagnification();
+    DWORD aff = WDA_NONE;
+    const bool screenshot_visible =
+        self_hwnd_ ? (GetWindowDisplayAffinity(self_hwnd_, &aff) &&
+                      aff == WDA_NONE)
+                   : using_mag;
     flutter::EncodableMap map;
     map[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
     map[flutter::EncodableValue("isElevated")] =
@@ -2648,6 +2654,10 @@ void TaskbarShell::HandleMethodCall(
         flutter::EncodableValue(true);
     map[flutter::EncodableValue("settingsElevated")] =
         flutter::EncodableValue(process_elevation::IsCurrentProcessElevated());
+    map[flutter::EncodableValue("captureBackend")] =
+        flutter::EncodableValue(std::string(using_mag ? "magnification" : "gdi"));
+    map[flutter::EncodableValue("screenshotVisible")] =
+        flutter::EncodableValue(screenshot_visible);
     map[flutter::EncodableValue("reason")] =
         flutter::EncodableValue(std::string());
     result->Success(flutter::EncodableValue(std::move(map)));
@@ -3814,11 +3824,9 @@ void TaskbarShell::OnCaptureBackendChanged() {
   if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
     return;
   }
-  // Magnification degraded to GDI BitBlt at runtime: immediately apply
-  // WDA_EXCLUDEFROMCAPTURE to prevent self-capture glass mirror echo.
-  if (!capture_ || !capture_->IsUsingMagnification()) {
-    SetExcludeFromCapture(true);
-  }
+  // Synchronize WDA_NONE (Magnification) vs WDA_EXCLUDEFROMCAPTURE (GDI
+  // fallback) whenever the capture backend transitions in either direction.
+  SetExcludeFromCapture(true);
 }
 
 void TaskbarShell::SetExcludeFromCapture(bool exclude) {
@@ -3956,6 +3964,10 @@ void TaskbarShell::OnCopyData(const COPYDATASTRUCT* cds) {
             "onBackdropChanged",
             std::make_unique<flutter::EncodableValue>(
                 BuildBackdropMetricsMap()));
+      }
+    } else if (payload == "retry_mag") {
+      if (capture_) {
+        capture_->RequestRetryMagnification();
       }
     } else if (payload == "quit") {
       tooltip_.Hide();

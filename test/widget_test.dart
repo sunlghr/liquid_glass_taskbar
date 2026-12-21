@@ -430,6 +430,13 @@ void main() {
     await tester.tap(find.text('启动与管理').first);
     await tester.pumpAndSettle();
     expect(find.text('运行权限'), findsOneWidget);
+    expect(find.text('截屏兼容'), findsOneWidget);
+    expect(find.text('截图可见'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('以管理员权限静默自启'),
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
     expect(find.text('开机自动启动'), findsOneWidget);
     expect(find.text('使用计划任务启动'), findsOneWidget);
     expect(find.text('以管理员权限静默自启'), findsOneWidget);
