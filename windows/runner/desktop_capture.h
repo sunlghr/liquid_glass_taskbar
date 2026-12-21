@@ -238,6 +238,17 @@ class DesktopCapture {
     void Unload();
   };
 
+  struct MagChannel {
+    HWND host_hwnd = nullptr;
+    HWND mag_hwnd = nullptr;
+    bool host_visible = false;
+    bool has_captured_once = false;
+    int host_x = 0;
+    int host_y = 0;
+    int host_w = 0;
+    int host_h = 0;
+  };
+
   struct MagCaptureSink {
     uint32_t* dst = nullptr;
     const uint32_t* prev = nullptr;
@@ -276,15 +287,27 @@ class DesktopCapture {
   void PumpWorkerMessages();
   bool InitMagnificationOnWorker();
   void ShutdownMagnificationOnWorker();
-  bool RecreateMagControlOnWorker(int width, int height);
+  bool CreateMagHostOnWorker(MagChannel& channel,
+                             const RECT& monitor_rect,
+                             int width,
+                             int height);
+  void DestroyMagChannelOnWorker(MagChannel& channel);
+  bool RecreateMagControlOnWorker(MagChannel& channel, int width, int height);
+  bool ApplyMagFilterToChannelOnWorker(MagChannel& channel,
+                                       const std::vector<HWND>& hwnds,
+                                       bool force_recreate_control,
+                                       DWORD* out_err);
   bool ApplyMagFilterListOnWorker(bool force_recreate_control,
                                   bool include_target_children);
-  bool EnsureMagHostPlacementOnWorker(const RECT& monitor_rect,
-                                      int width,
-                                      int height);
+  bool EnsureMagChannelPlacementOnWorker(MagChannel& channel,
+                                         const RECT& monitor_rect,
+                                         int width,
+                                         int height,
+                                         bool* out_resized);
   bool VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
                                   const uint32_t* mag_rgba);
-  bool CaptureRectViaMagOnWorker(const RECT& monitor_rect,
+  bool CaptureRectViaMagOnWorker(MagChannel& channel,
+                                 const RECT& monitor_rect,
                                  const RECT& screen_rect,
                                  uint32_t* dst_rgba,
                                  const uint32_t* prev_rgba,
@@ -358,20 +381,16 @@ class DesktopCapture {
   std::thread worker_thread_;
 
   // Worker-thread-exclusive Magnification resources (never touched off-thread).
+  // Separate bottom-bar and overlay channels avoid resizing the live bar
+  // magnifier whenever a popup opens or closes.
   MagApi mag_api_{};
   bool mag_initialized_ = false;
-  bool mag_has_captured_once_ = false;
-  bool mag_host_visible_ = false;
   bool mag_include_children_ = false;
   bool mag_exclusion_verified_ = false;
   int mag_leak_suspect_count_ = 0;
   std::atomic<uint64_t> mag_verify_after_ms_{0};
-  HWND mag_host_hwnd_ = nullptr;
-  HWND mag_hwnd_ = nullptr;
-  int mag_host_x_ = 0;
-  int mag_host_y_ = 0;
-  int mag_host_w_ = 0;
-  int mag_host_h_ = 0;
+  MagChannel bar_mag_{};
+  MagChannel overlay_mag_{};
   int mag_consecutive_failures_ = 0;
   MagCaptureSink* active_mag_sink_ = nullptr;
 

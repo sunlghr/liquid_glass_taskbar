@@ -1,5 +1,6 @@
 #include "desktop_capture.h"
 
+#include <dwmapi.h>
 #include <objbase.h>
 
 #include <algorithm>
@@ -129,6 +130,43 @@ RECT GetMonitorRectForWindow(HWND hwnd) {
     return mi.rcMonitor;
   }
   return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+}
+
+// Fast grid probe (~64 samples) detecting all-black or lower-half-black DWM
+// surfaces that can occur if WC_MAGNIFIER is still reallocating after a resize.
+bool IsSampledBlackResizeArtifactRgba(const uint32_t* rgba,
+                                      int width,
+                                      int height) {
+  if (!rgba || width <= 0 || height <= 0) {
+    return false;
+  }
+  auto region_all_black = [&](int y_start, int y_end) -> bool {
+    const int rh = y_end - y_start;
+    if (rh <= 0) return false;
+    const int steps_x = std::min(width, 8);
+    const int steps_y = std::min(rh, 8);
+    for (int iy = 0; iy < steps_y; ++iy) {
+      const int y = y_start + ((iy * 2 + 1) * rh) / (steps_y * 2);
+      const uint32_t* row =
+          rgba + static_cast<size_t>(std::clamp(y, y_start, y_end - 1)) *
+                     static_cast<size_t>(width);
+      for (int ix = 0; ix < steps_x; ++ix) {
+        const int x = ((ix * 2 + 1) * width) / (steps_x * 2);
+        if ((row[std::clamp(x, 0, width - 1)] & 0x00FFFFFFu) != 0u) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  if (region_all_black(0, height)) {
+    return true;
+  }
+  if (height >= 128 && region_all_black(height / 2, height)) {
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -1207,33 +1245,125 @@ void DesktopCapture::PumpWorkerMessages() {
   }
 }
 
-bool DesktopCapture::RecreateMagControlOnWorker(int width, int height) {
-  if (!mag_host_hwnd_ || !IsWindow(mag_host_hwnd_) || !mag_initialized_) {
+bool DesktopCapture::CreateMagHostOnWorker(MagChannel& channel,
+                                           const RECT& monitor_rect,
+                                           int width,
+                                           int height) {
+  DestroyMagChannelOnWorker(channel);
+  HINSTANCE hinst = GetModuleHandleW(nullptr);
+  const int target_w = std::max(1, width);
+  const int target_h = std::max(1, height);
+
+  // Non-topmost, bottom-ordered, invisible (alpha=0), click-through tool window
+  // excluded from external capture. Only these invisible helpers carry
+  // WDA_EXCLUDEFROMCAPTURE; the visible taskbar itself stays WDA_NONE.
+  channel.host_hwnd = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      kMagHostWindowClass, L"", WS_POPUP, monitor_rect.left, monitor_rect.top,
+      target_w, target_h, nullptr, nullptr, hinst, nullptr);
+  if (!channel.host_hwnd) {
     return false;
   }
-  if (mag_hwnd_) {
-    DestroyWindow(mag_hwnd_);
-    mag_hwnd_ = nullptr;
+
+  SetLayeredWindowAttributes(channel.host_hwnd, 0, 0, LWA_ALPHA);
+  SetWindowDisplayAffinity(channel.host_hwnd, WDA_EXCLUDEFROMCAPTURE);
+  SetWindowPos(channel.host_hwnd, HWND_BOTTOM, monitor_rect.left,
+               monitor_rect.top, target_w, target_h, SWP_NOACTIVATE);
+  ShowWindow(channel.host_hwnd, SW_SHOWNOACTIVATE);
+  channel.host_visible = true;
+  channel.host_x = monitor_rect.left;
+  channel.host_y = monitor_rect.top;
+  channel.host_w = target_w;
+  channel.host_h = target_h;
+  return true;
+}
+
+void DesktopCapture::DestroyMagChannelOnWorker(MagChannel& channel) {
+  if (channel.mag_hwnd) {
+    DestroyWindow(channel.mag_hwnd);
+    channel.mag_hwnd = nullptr;
   }
-  mag_has_captured_once_ = false;
+  if (channel.host_hwnd) {
+    DestroyWindow(channel.host_hwnd);
+    channel.host_hwnd = nullptr;
+  }
+  channel.host_visible = false;
+  channel.has_captured_once = false;
+  channel.host_x = 0;
+  channel.host_y = 0;
+  channel.host_w = 0;
+  channel.host_h = 0;
+}
+
+bool DesktopCapture::RecreateMagControlOnWorker(MagChannel& channel,
+                                                int width,
+                                                int height) {
+  if (!channel.host_hwnd || !IsWindow(channel.host_hwnd) || !mag_initialized_) {
+    return false;
+  }
+  if (channel.mag_hwnd) {
+    DestroyWindow(channel.mag_hwnd);
+    channel.mag_hwnd = nullptr;
+  }
+  channel.has_captured_once = false;
+
+  const int target_w = std::max(1, width);
+  const int target_h = std::max(1, height);
+  if (channel.host_w != target_w || channel.host_h != target_h) {
+    SetWindowPos(channel.host_hwnd, HWND_BOTTOM, channel.host_x, channel.host_y,
+                 target_w, target_h, SWP_NOACTIVATE);
+    channel.host_w = target_w;
+    channel.host_h = target_h;
+  }
 
   HINSTANCE hinst = GetModuleHandleW(nullptr);
   // Deliberately omit MS_SHOWMAGNIFIEDCURSOR so the mouse cursor is never baked
   // into the taskbar's glass backdrop.
-  mag_hwnd_ = CreateWindowW(WC_MAGNIFIERW, L"LiquidGlassMag",
-                            WS_CHILD | WS_VISIBLE, 0, 0, std::max(1, width),
-                            std::max(1, height), mag_host_hwnd_, nullptr, hinst,
-                            nullptr);
-  if (!mag_hwnd_) {
+  channel.mag_hwnd = CreateWindowW(WC_MAGNIFIERW, L"LiquidGlassMag",
+                                   WS_CHILD | WS_VISIBLE, 0, 0, target_w,
+                                   target_h, channel.host_hwnd, nullptr, hinst,
+                                   nullptr);
+  if (!channel.mag_hwnd) {
     return false;
   }
   if (!mag_api_.set_image_scaling_callback(
-          mag_hwnd_, &DesktopCapture::MagImageScalingThunk)) {
-    DestroyWindow(mag_hwnd_);
-    mag_hwnd_ = nullptr;
+          channel.mag_hwnd, &DesktopCapture::MagImageScalingThunk)) {
+    DestroyWindow(channel.mag_hwnd);
+    channel.mag_hwnd = nullptr;
     return false;
   }
   return true;
+}
+
+bool DesktopCapture::ApplyMagFilterToChannelOnWorker(
+    MagChannel& channel,
+    const std::vector<HWND>& hwnds,
+    bool force_recreate_control,
+    DWORD* out_err) {
+  if (out_err) *out_err = 0;
+  if (!mag_initialized_ || !channel.host_hwnd || !IsWindow(channel.host_hwnd) ||
+      hwnds.empty()) {
+    return false;
+  }
+  // Recreating the lightweight WC_MAGNIFIER child when updating the filter
+  // list after frames have already been captured guarantees zero-frame lag
+  // for newly excluded HWNDs (e.g. TaskbarTooltip or newly-shown taskbar).
+  if (force_recreate_control && channel.has_captured_once) {
+    if (!RecreateMagControlOnWorker(channel, std::max(1, channel.host_w),
+                                    std::max(1, channel.host_h))) {
+      return false;
+    }
+  }
+  if (!channel.mag_hwnd || !IsWindow(channel.mag_hwnd)) {
+    return false;
+  }
+
+  SetLastError(0);
+  const BOOL ok = mag_api_.set_window_filter_list(
+      channel.mag_hwnd, MW_FILTERMODE_EXCLUDE,
+      static_cast<int>(hwnds.size()), const_cast<HWND*>(hwnds.data()));
+  if (out_err) *out_err = GetLastError();
+  return ok != FALSE;
 }
 
 bool DesktopCapture::ApplyMagFilterListOnWorker(bool force_recreate_control,
@@ -1246,68 +1376,70 @@ bool DesktopCapture::ApplyMagFilterListOnWorker(bool force_recreate_control,
     epoch = filter_requested_epoch_;
   }
 
-  bool ok = false;
+  bool bar_ok = false;
+  bool overlay_ok = true;
   DWORD filter_err = 0;
   int applied_count = 0;
-  if (mag_initialized_ && mag_host_hwnd_ && IsWindow(mag_host_hwnd_)) {
-    // Recreating the lightweight WC_MAGNIFIER child when updating the filter
-    // list after frames have already been captured guarantees zero-frame lag
-    // for newly excluded HWNDs (e.g. TaskbarTooltip or newly-shown taskbar).
-    if (force_recreate_control && mag_has_captured_once_) {
-      if (!RecreateMagControlOnWorker(std::max(64, mag_host_w_),
-                                      std::max(64, mag_host_h_))) {
-        return false;
+  if (mag_initialized_ && bar_mag_.host_hwnd && IsWindow(bar_mag_.host_hwnd)) {
+    std::vector<HWND> hwnds;
+    hwnds.reserve(kMagMaxFilterWindows);
+    auto push_unique = [&](HWND h) {
+      if (!h || !IsWindow(h) || h == bar_mag_.host_hwnd ||
+          h == bar_mag_.mag_hwnd || h == overlay_mag_.host_hwnd ||
+          h == overlay_mag_.mag_hwnd ||
+          static_cast<int>(hwnds.size()) >= kMagMaxFilterWindows) {
+        return;
+      }
+      if (std::find(hwnds.begin(), hwnds.end(), h) != hwnds.end()) {
+        return;
+      }
+      hwnds.push_back(h);
+    };
+    push_unique(target_hwnd_);
+    for (HWND h : list_copy) {
+      push_unique(h);
+    }
+    if (include_target_children && target_hwnd_ && IsWindow(target_hwnd_)) {
+      std::vector<HWND> children;
+      EnumChildWindows(
+          target_hwnd_,
+          [](HWND child, LPARAM lp) -> BOOL {
+            auto* out = reinterpret_cast<std::vector<HWND>*>(lp);
+            if (out) out->push_back(child);
+            return TRUE;
+          },
+          reinterpret_cast<LPARAM>(&children));
+      for (HWND child : children) {
+        push_unique(child);
       }
     }
-    if (mag_hwnd_ && IsWindow(mag_hwnd_)) {
-      HWND hwnds[kMagMaxFilterWindows]{};
-      int count = 0;
-      auto push_unique = [&](HWND h) {
-        if (!h || !IsWindow(h) || h == mag_host_hwnd_ || h == mag_hwnd_ ||
-            count >= kMagMaxFilterWindows) {
-          return;
-        }
-        for (int i = 0; i < count; ++i) {
-          if (hwnds[i] == h) return;
-        }
-        hwnds[count++] = h;
-      };
-      push_unique(target_hwnd_);
-      for (HWND h : list_copy) {
-        push_unique(h);
-      }
-      if (include_target_children && target_hwnd_ && IsWindow(target_hwnd_)) {
-        std::vector<HWND> children;
-        EnumChildWindows(
-            target_hwnd_,
-            [](HWND child, LPARAM lp) -> BOOL {
-              auto* out = reinterpret_cast<std::vector<HWND>*>(lp);
-              if (out) out->push_back(child);
-              return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&children));
-        for (HWND child : children) {
-          push_unique(child);
-        }
-      }
 
-      applied_count = count;
-      if (count > 0) {
-        SetLastError(0);
-        ok = mag_api_.set_window_filter_list(mag_hwnd_, MW_FILTERMODE_EXCLUDE,
-                                             count, hwnds) != FALSE;
-        filter_err = GetLastError();
+    applied_count = static_cast<int>(hwnds.size());
+    if (!hwnds.empty()) {
+      bar_ok = ApplyMagFilterToChannelOnWorker(
+          bar_mag_, hwnds, force_recreate_control, &filter_err);
+      if (overlay_mag_.host_hwnd && IsWindow(overlay_mag_.host_hwnd)) {
+        DWORD ov_err = 0;
+        overlay_ok = ApplyMagFilterToChannelOnWorker(
+            overlay_mag_, hwnds, force_recreate_control, &ov_err);
+        if (!overlay_ok) {
+          // Never keep an unfiltered overlay channel alive; fall back safely
+          // to sharing bar_mag_ (which still runs post-resize warmup).
+          DestroyMagChannelOnWorker(overlay_mag_);
+          if (filter_err == 0) filter_err = ov_err;
+        }
       }
     }
   }
 
   {
-    char buf[200] = {};
-    std::snprintf(buf, sizeof(buf),
-                  "[Mag] ApplyFilter count=%d ok=%d err=%lu targetVis=%d children=%d",
-                  applied_count, ok ? 1 : 0, filter_err,
-                  (target_hwnd_ && IsWindowVisible(target_hwnd_)) ? 1 : 0,
-                  include_target_children ? 1 : 0);
+    char buf[220] = {};
+    std::snprintf(
+        buf, sizeof(buf),
+        "[Mag] ApplyFilter count=%d barOk=%d ovOk=%d err=%lu targetVis=%d children=%d",
+        applied_count, bar_ok ? 1 : 0, overlay_ok ? 1 : 0, filter_err,
+        (target_hwnd_ && IsWindowVisible(target_hwnd_)) ? 1 : 0,
+        include_target_children ? 1 : 0);
     process_elevation::LogRelaunchEvent(buf);
   }
 
@@ -1318,14 +1450,17 @@ bool DesktopCapture::ApplyMagFilterListOnWorker(bool force_recreate_control,
     }
   }
   filter_applied_cv_.notify_all();
-  return ok;
+  return bar_ok;
 }
 
-bool DesktopCapture::EnsureMagHostPlacementOnWorker(const RECT& monitor_rect,
-                                                    int width,
-                                                    int height) {
-  if (!mag_host_hwnd_ || !IsWindow(mag_host_hwnd_) || !mag_hwnd_ ||
-      !IsWindow(mag_hwnd_)) {
+bool DesktopCapture::EnsureMagChannelPlacementOnWorker(MagChannel& channel,
+                                                       const RECT& monitor_rect,
+                                                       int width,
+                                                       int height,
+                                                       bool* out_resized) {
+  if (out_resized) *out_resized = false;
+  if (!channel.host_hwnd || !IsWindow(channel.host_hwnd) ||
+      !channel.mag_hwnd || !IsWindow(channel.mag_hwnd)) {
     return false;
   }
 
@@ -1334,21 +1469,22 @@ bool DesktopCapture::EnsureMagHostPlacementOnWorker(const RECT& monitor_rect,
   const int target_w = std::max(1, width);
   const int target_h = std::max(1, height);
 
-  if (!mag_host_visible_ || mag_host_x_ != target_x ||
-      mag_host_y_ != target_y || mag_host_w_ != target_w ||
-      mag_host_h_ != target_h) {
-    SetWindowPos(mag_host_hwnd_, HWND_BOTTOM, target_x, target_y, target_w,
+  if (!channel.host_visible || channel.host_x != target_x ||
+      channel.host_y != target_y || channel.host_w != target_w ||
+      channel.host_h != target_h) {
+    SetWindowPos(channel.host_hwnd, HWND_BOTTOM, target_x, target_y, target_w,
                  target_h, SWP_NOACTIVATE);
-    SetWindowPos(mag_hwnd_, nullptr, 0, 0, target_w, target_h,
+    SetWindowPos(channel.mag_hwnd, nullptr, 0, 0, target_w, target_h,
                  SWP_NOZORDER | SWP_NOACTIVATE);
-    if (!mag_host_visible_) {
-      ShowWindow(mag_host_hwnd_, SW_SHOWNOACTIVATE);
-      mag_host_visible_ = true;
+    if (!channel.host_visible) {
+      ShowWindow(channel.host_hwnd, SW_SHOWNOACTIVATE);
+      channel.host_visible = true;
     }
-    mag_host_x_ = target_x;
-    mag_host_y_ = target_y;
-    mag_host_w_ = target_w;
-    mag_host_h_ = target_h;
+    channel.host_x = target_x;
+    channel.host_y = target_y;
+    channel.host_w = target_w;
+    channel.host_h = target_h;
+    if (out_resized) *out_resized = true;
   }
   return true;
 }
@@ -1495,13 +1631,14 @@ bool DesktopCapture::VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
   return false;
 }
 
-bool DesktopCapture::CaptureRectViaMagOnWorker(const RECT& monitor_rect,
+bool DesktopCapture::CaptureRectViaMagOnWorker(MagChannel& channel,
+                                               const RECT& monitor_rect,
                                                const RECT& screen_rect,
                                                uint32_t* dst_rgba,
                                                const uint32_t* prev_rgba,
                                                bool* out_changed) {
   if (out_changed) *out_changed = false;
-  if (!mag_initialized_ || !mag_hwnd_ || !dst_rgba) {
+  if (!mag_initialized_ || !channel.mag_hwnd || !dst_rgba) {
     return false;
   }
 
@@ -1511,7 +1648,9 @@ bool DesktopCapture::CaptureRectViaMagOnWorker(const RECT& monitor_rect,
     return false;
   }
 
-  if (!EnsureMagHostPlacementOnWorker(monitor_rect, width, height)) {
+  bool resized = false;
+  if (!EnsureMagChannelPlacementOnWorker(channel, monitor_rect, width, height,
+                                         &resized)) {
     return false;
   }
 
@@ -1523,6 +1662,9 @@ bool DesktopCapture::CaptureRectViaMagOnWorker(const RECT& monitor_rect,
   }
   if (need_filter) {
     if (!ApplyMagFilterListOnWorker(true, mag_include_children_)) {
+      return false;
+    }
+    if (!channel.mag_hwnd || !IsWindow(channel.mag_hwnd)) {
       return false;
     }
   }
@@ -1537,23 +1679,55 @@ bool DesktopCapture::CaptureRectViaMagOnWorker(const RECT& monitor_rect,
     DesktopCapture* self;
     DesktopCapture* prev_tls;
     MagCaptureSink* prev_sink;
-    SinkGuard(DesktopCapture* s, MagCaptureSink* sk)
+    explicit SinkGuard(DesktopCapture* s)
         : self(s), prev_tls(tls_mag_capture), prev_sink(s->active_mag_sink_) {
       tls_mag_capture = s;
-      s->active_mag_sink_ = sk;
     }
     ~SinkGuard() {
       self->active_mag_sink_ = prev_sink;
       tls_mag_capture = prev_tls;
     }
-  } guard(this, &sink);
+  } guard(this);
 
-  const BOOL src_ok = mag_api_.set_window_source(mag_hwnd_, screen_rect);
+  if (resized) {
+    // Windows 11 DWM asynchronously reallocates WC_MAGNIFIER's internal
+    // surface after SetWindowPos resize: the first MagSetWindowSource call
+    // triggers that reallocation and frequently returns all-black or
+    // half-black stale pixels. Run one zero-copy warmup pass first
+    // (active_mag_sink_ == nullptr) so DWM commits the new surface size before
+    // the real capture.
+    active_mag_sink_ = nullptr;
+    mag_api_.set_window_source(channel.mag_hwnd, screen_rect);
+  }
+
+  active_mag_sink_ = &sink;
+  BOOL src_ok = mag_api_.set_window_source(channel.mag_hwnd, screen_rect);
   if (!src_ok || !sink.callback_received || !sink.format_valid) {
     return false;
   }
 
-  mag_has_captured_once_ = true;
+  // Defense-in-depth: if DWM still needed one extra composition beat after a
+  // resize or fresh control creation under heavy GPU load, flush once and
+  // recapture so frozen overlay snapshots never lock onto a transient
+  // all-black buffer.
+  if ((resized || !channel.has_captured_once) &&
+      IsSampledBlackResizeArtifactRgba(dst_rgba, width, height)) {
+    DwmFlush();
+    sink.callback_received = false;
+    sink.format_valid = false;
+    sink.changed = false;
+    src_ok = mag_api_.set_window_source(channel.mag_hwnd, screen_rect);
+    if (!src_ok || !sink.callback_received || !sink.format_valid) {
+      return false;
+    }
+    char buf[160] = {};
+    std::snprintf(buf, sizeof(buf),
+                  "[Mag] post-resize DwmFlush settle retry (%dx%d)",
+                  width, height);
+    process_elevation::LogRelaunchEvent(buf);
+  }
+
+  channel.has_captured_once = true;
   mag_consecutive_failures_ = 0;
   if (out_changed) {
     *out_changed = sink.changed;
@@ -1586,31 +1760,21 @@ bool DesktopCapture::InitMagnificationOnWorker() {
 
   const RECT mon_rect = GetMonitorRectForWindow(target_hwnd_);
   constexpr int kInitSize = 64;
-  // Non-topmost, bottom-ordered, invisible (alpha=0), click-through tool window
-  // excluded from external capture. Only this invisible helper carries
-  // WDA_EXCLUDEFROMCAPTURE; the visible taskbar itself stays WDA_NONE.
-  mag_host_hwnd_ = CreateWindowExW(
-      WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-      kMagHostWindowClass, L"", WS_POPUP, mon_rect.left, mon_rect.top,
-      kInitSize, kInitSize, nullptr, nullptr, hinst, nullptr);
-  if (!mag_host_hwnd_) {
+  if (!CreateMagHostOnWorker(bar_mag_, mon_rect, kInitSize, kInitSize) ||
+      !RecreateMagControlOnWorker(bar_mag_, kInitSize, kInitSize)) {
     ShutdownMagnificationOnWorker();
     return false;
   }
 
-  SetLayeredWindowAttributes(mag_host_hwnd_, 0, 0, LWA_ALPHA);
-  SetWindowDisplayAffinity(mag_host_hwnd_, WDA_EXCLUDEFROMCAPTURE);
-  SetWindowPos(mag_host_hwnd_, HWND_BOTTOM, mon_rect.left, mon_rect.top,
-               kInitSize, kInitSize, SWP_NOACTIVATE);
-  ShowWindow(mag_host_hwnd_, SW_SHOWNOACTIVATE);
-  mag_host_visible_ = true;
-  mag_host_x_ = mon_rect.left;
-  mag_host_y_ = mon_rect.top;
-  mag_host_w_ = kInitSize;
-  mag_host_h_ = kInitSize;
+  // Create a dedicated overlay Magnifier channel so opening/closing popups
+  // never resizes bar_mag_ (eliminating post-close black flashes on the bar
+  // and reusing the last popup size with zero resize warmup).
+  if (!CreateMagHostOnWorker(overlay_mag_, mon_rect, kInitSize, kInitSize) ||
+      !RecreateMagControlOnWorker(overlay_mag_, kInitSize, kInitSize)) {
+    DestroyMagChannelOnWorker(overlay_mag_);
+  }
 
-  if (!RecreateMagControlOnWorker(kInitSize, kInitSize) ||
-      !ApplyMagFilterListOnWorker(false, false)) {
+  if (!ApplyMagFilterListOnWorker(false, false)) {
     ShutdownMagnificationOnWorker();
     return false;
   }
@@ -1621,8 +1785,8 @@ bool DesktopCapture::InitMagnificationOnWorker() {
   RECT probe_rect{mon_rect.left, mon_rect.top, mon_rect.left + kInitSize,
                   mon_rect.top + kInitSize};
   bool probe_changed = false;
-  if (!CaptureRectViaMagOnWorker(mon_rect, probe_rect, probe_rgba.data(),
-                                 nullptr, &probe_changed)) {
+  if (!CaptureRectViaMagOnWorker(bar_mag_, mon_rect, probe_rect,
+                                 probe_rgba.data(), nullptr, &probe_changed)) {
     ShutdownMagnificationOnWorker();
     return false;
   }
@@ -1632,28 +1796,16 @@ bool DesktopCapture::InitMagnificationOnWorker() {
 }
 
 void DesktopCapture::ShutdownMagnificationOnWorker() {
-  if (mag_hwnd_) {
-    DestroyWindow(mag_hwnd_);
-    mag_hwnd_ = nullptr;
-  }
-  if (mag_host_hwnd_) {
-    DestroyWindow(mag_host_hwnd_);
-    mag_host_hwnd_ = nullptr;
-  }
+  DestroyMagChannelOnWorker(overlay_mag_);
+  DestroyMagChannelOnWorker(bar_mag_);
   if (mag_initialized_ && mag_api_.uninit) {
     mag_api_.uninit();
   }
   mag_initialized_ = false;
-  mag_has_captured_once_ = false;
-  mag_host_visible_ = false;
   mag_include_children_ = false;
   mag_exclusion_verified_ = false;
   mag_leak_suspect_count_ = 0;
   mag_verify_after_ms_.store(0, std::memory_order_release);
-  mag_host_x_ = 0;
-  mag_host_y_ = 0;
-  mag_host_w_ = 0;
-  mag_host_h_ = 0;
   mag_consecutive_failures_ = 0;
   mag_api_.Unload();
 }
@@ -1676,9 +1828,14 @@ void DesktopCapture::HandleMagFailureOnWorker() {
   ++mag_consecutive_failures_;
   if (mag_consecutive_failures_ == 3) {
     // Attempt one clean control recovery (handles DWM restarts / mode resets).
-    if (!RecreateMagControlOnWorker(std::max(64, mag_host_w_),
-                                    std::max(64, mag_host_h_)) ||
-        !ApplyMagFilterListOnWorker(false, mag_include_children_)) {
+    const bool bar_ok = RecreateMagControlOnWorker(
+        bar_mag_, std::max(64, bar_mag_.host_w), std::max(64, bar_mag_.host_h));
+    if (overlay_mag_.host_hwnd && IsWindow(overlay_mag_.host_hwnd)) {
+      RecreateMagControlOnWorker(overlay_mag_,
+                                 std::max(64, overlay_mag_.host_w),
+                                 std::max(64, overlay_mag_.host_h));
+    }
+    if (!bar_ok || !ApplyMagFilterListOnWorker(false, mag_include_children_)) {
       DegradeToGdiOnWorker();
     }
   } else if (mag_consecutive_failures_ >= 5) {
@@ -1702,17 +1859,29 @@ void DesktopCapture::ProcessOverlayRequestOnWorker(OverlayCaptureRequest& req) {
       frame->height = static_cast<size_t>(height);
       frame->pixels.resize(pixel_count * 4u);
 
+      MagChannel& ov_channel =
+          (overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd))
+              ? overlay_mag_
+              : bar_mag_;
       bool dummy_changed = false;
       bool ok = CaptureRectViaMagOnWorker(
-          req.monitor_rect, req.screen_cap,
+          ov_channel, req.monitor_rect, req.screen_cap,
           reinterpret_cast<uint32_t*>(frame->pixels.data()), nullptr,
           &dummy_changed);
       if (!ok) {
-        // Retry once after rebuilding the Magnifier control.
-        if (RecreateMagControlOnWorker(width, height) &&
+        // Retry once after rebuilding the Magnifier control at target size.
+        MagChannel& retry_channel =
+            (overlay_mag_.host_hwnd && IsWindow(overlay_mag_.host_hwnd))
+                ? overlay_mag_
+                : bar_mag_;
+        if (RecreateMagControlOnWorker(retry_channel, width, height) &&
             ApplyMagFilterListOnWorker(false, mag_include_children_)) {
+          MagChannel& active_channel =
+              (overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd))
+                  ? overlay_mag_
+                  : bar_mag_;
           ok = CaptureRectViaMagOnWorker(
-              req.monitor_rect, req.screen_cap,
+              active_channel, req.monitor_rect, req.screen_cap,
               reinterpret_cast<uint32_t*>(frame->pixels.data()), nullptr,
               &dummy_changed);
         }
@@ -1860,7 +2029,7 @@ bool DesktopCapture::CaptureBarOnWorker(const BarCaptureGeometry& geom,
 
     bool changed = false;
     if (CaptureRectViaMagOnWorker(
-            geom.monitor_rect, geom.capture_rect,
+            bar_mag_, geom.monitor_rect, geom.capture_rect,
             reinterpret_cast<uint32_t*>(frame->pixels.data()), prev_ptr,
             &changed)) {
       if (!mag_exclusion_verified_) {

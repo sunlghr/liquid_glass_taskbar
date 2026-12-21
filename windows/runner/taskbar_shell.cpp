@@ -3254,15 +3254,15 @@ void TaskbarShell::SetOverlayPanelRegion(
     stale->Success();
   }
 
-  if (rect_changed) {
-    int exclude_bottom_px = 0;
-    RECT exact_rc{};
-    const bool can_reuse_snapshot =
-        had_overlay && capture_ &&
-        ComputeActiveOverlayClientRect(&exclude_bottom_px, &exact_rc, false) &&
-        capture_->OverlaySnapshotCovers(exclude_bottom_px, exact_rc);
+  int exclude_bottom_px = 0;
+  RECT exact_rc{};
+  const bool snapshot_covers =
+      had_overlay && capture_ &&
+      ComputeActiveOverlayClientRect(&exclude_bottom_px, &exact_rc, false) &&
+      capture_->OverlaySnapshotCovers(exclude_bottom_px, exact_rc);
 
-    if (can_reuse_snapshot) {
+  if (rect_changed || !snapshot_covers) {
+    if (snapshot_covers) {
       // Existing overlay strip snapshot already covers the new bounds: update
       // SetWindowRgn immediately with zero recapture, zero GPU texture churn,
       // and zero UI-thread stalls.
@@ -3370,7 +3370,13 @@ void TaskbarShell::SetVolumePopupRegion(double left_logical,
   volume_popup_width_logical_ = width_logical;
   volume_popup_height_logical_ = height_logical;
   volume_popup_radius_logical_ = std::clamp(radius_logical, 8.0, 32.0);
-  if (rect_changed) {
+  int exclude_bottom_px = 0;
+  RECT exact_rc{};
+  const bool snapshot_covers =
+      had_overlay && capture_ &&
+      ComputeActiveOverlayClientRect(&exclude_bottom_px, &exact_rc, false) &&
+      capture_->OverlaySnapshotCovers(exclude_bottom_px, exact_rc);
+  if (rect_changed || !snapshot_covers) {
     const uint64_t target_gen = CaptureSnapshotForActiveOverlay(had_overlay);
     pending_volume_reveal_ = true;
     ScheduleNextFrameReveal(target_gen);
