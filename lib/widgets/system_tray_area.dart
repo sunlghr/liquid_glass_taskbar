@@ -14,6 +14,7 @@ class SystemTrayArea extends StatefulWidget {
     required this.onOpenTrayOverflow,
     required this.onOpenQuickSettings,
     required this.onOpenNotifications,
+    this.barHeight,
     this.volumeOverride,
     this.onTrayContextMenu,
     this.onVolumeScroll,
@@ -26,6 +27,7 @@ class SystemTrayArea extends StatefulWidget {
   final SystemStatus status;
   final DateTime now;
   final bool isDarkGlass;
+  final double? barHeight;
   final double? volumeOverride;
   final void Function(double anchorX) onOpenTrayOverflow;
   final void Function(double anchorX) onOpenQuickSettings;
@@ -144,6 +146,11 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
             ? Icons.volume_down_rounded
             : Icons.volume_up_rounded);
 
+    final compact = (widget.barHeight ?? 58.0) < 44.0;
+    final clockVerticalPad = compact ? 2.0 : 4.0;
+    final timeFontSize = compact ? 12.0 : 13.0;
+    final dateFontSize = compact ? 11.0 : 12.0;
+
     return LiquidBubbleSurface(
       controller: _bubbleCtrl,
       isDarkGlass: widget.isDarkGlass,
@@ -220,7 +227,10 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
             onSecondaryTap: widget.onTrayContextMenu == null
                 ? null
                 : (anchorX) => widget.onTrayContextMenu!('clock', anchorX),
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+            padding: EdgeInsets.symmetric(
+              horizontal: 9,
+              vertical: clockVerticalPad,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.end,
@@ -229,7 +239,7 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
                   timeStr,
                   style: TextStyle(
                     color: fg,
-                    fontSize: 13,
+                    fontSize: timeFontSize,
                     fontWeight: FontWeight.w600,
                     height: 1.15,
                     fontFeatures: const [FontFeature.tabularFigures()],
@@ -239,7 +249,7 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
                   dateStr,
                   style: TextStyle(
                     color: fg.withValues(alpha: 0.88),
-                    fontSize: 12,
+                    fontSize: dateFontSize,
                     fontWeight: FontWeight.w500,
                     height: 1.15,
                     fontFeatures: const [FontFeature.tabularFigures()],

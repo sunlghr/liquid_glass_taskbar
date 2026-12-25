@@ -311,12 +311,21 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
     return EXIT_SUCCESS;
   }
 
-  int init_w = std::clamp(work_w_logical - 160, 860, 1460);
-  int init_h = 58 + TaskbarShell::kMenuHeadroomLogical;
-  int init_x = static_cast<int>(work_area.left / dpr) +
-               std::max(0, (work_w_logical - init_w) / 2);
-  int init_y = static_cast<int>(work_area.top / dpr) +
-               std::max(0, work_h_logical - init_h - 10);
+  MONITORINFO primary_mi{};
+  primary_mi.cbSize = sizeof(primary_mi);
+  RECT mon_rect = work_area;
+  if (primary && GetMonitorInfoW(primary, &primary_mi)) {
+    mon_rect = primary_mi.rcMonitor;
+  }
+  const int mon_w_logical =
+      std::max(680, static_cast<int>((mon_rect.right - mon_rect.left) / dpr));
+  const int mon_h_logical =
+      std::max(400, static_cast<int>((mon_rect.bottom - mon_rect.top) / dpr));
+  const int init_w = mon_w_logical;
+  const int init_h = (58 + 10) + TaskbarShell::kMenuHeadroomLogical;
+  const int init_x = static_cast<int>(mon_rect.left / dpr);
+  const int init_y =
+      static_cast<int>(mon_rect.top / dpr) + std::max(0, mon_h_logical - init_h);
 
   FlutterWindow window(project, AppWindowMode::kTaskbar);
   window.SetFramelessOverlay(true);

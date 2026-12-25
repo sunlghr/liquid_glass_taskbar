@@ -740,6 +740,14 @@ void DesktopCapture::SetBarHeightPx(int bar_height_px) {
   }
 }
 
+void DesktopCapture::SetVisibleBarRectInClient(const RECT& bar_client_rect_px) {
+  std::lock_guard<std::mutex> lock(geom_mutex_);
+  visible_bar_client_rect_px_ = bar_client_rect_px;
+  has_visible_bar_client_rect_ =
+      (bar_client_rect_px.right > bar_client_rect_px.left) &&
+      (bar_client_rect_px.bottom > bar_client_rect_px.top);
+}
+
 void DesktopCapture::SetEnabled(bool enabled) {
   enabled_.store(enabled, std::memory_order_release);
   if (enabled) {
@@ -1205,13 +1213,12 @@ DesktopCapture::BarCaptureGeometry DesktopCapture::ComputeBarGeometry(
   geom.capture_rect.bottom = std::clamp(expanded.bottom, geom.monitor_rect.top,
                                         geom.monitor_rect.bottom);
 
-  geom.margin_left =
-      std::max<int>(0, client_rect.left - geom.capture_rect.left);
-  geom.margin_top = std::max<int>(0, bar_top_screen - geom.capture_rect.top);
-  geom.margin_right =
-      std::max<int>(0, geom.capture_rect.right - client_rect.right);
-  geom.margin_bottom =
-      std::max<int>(0, geom.capture_rect.bottom - client_rect.bottom);
+  // Preserve signed offsets so LiquidBackdropLayer stays 1:1 aligned even if
+  // the user drags the floating taskbar partially beyond a monitor edge.
+  geom.margin_left = client_rect.left - geom.capture_rect.left;
+  geom.margin_top = bar_top_screen - geom.capture_rect.top;
+  geom.margin_right = geom.capture_rect.right - client_rect.right;
+  geom.margin_bottom = geom.capture_rect.bottom - client_rect.bottom;
 
   return geom;
 }
@@ -1520,12 +1527,34 @@ bool DesktopCapture::VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
     return true;
   }
 
+  // Compute the active visible taskbar screen rectangle inside capture_rect so
+  // both the obstruction probe and Mag-vs-BitBlt comparison stay strictly
+  // inside the visible glass + icons (ignoring transparent side/bottom margins).
+  RECT check_screen_rc = geom.capture_rect;
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    if (has_visible_bar_client_rect_ &&
+        target_client_rect_.right > target_client_rect_.left &&
+        target_client_rect_.bottom > target_client_rect_.top) {
+      RECT vis_screen{
+          target_client_rect_.left + visible_bar_client_rect_px_.left,
+          target_client_rect_.top + visible_bar_client_rect_px_.top,
+          target_client_rect_.left + visible_bar_client_rect_px_.right,
+          target_client_rect_.top + visible_bar_client_rect_px_.bottom,
+      };
+      RECT clipped{};
+      if (IntersectRect(&clipped, &vis_screen, &geom.capture_rect)) {
+        check_screen_rc = clipped;
+      }
+    }
+  }
+
   // Only run the Mag-vs-BitBlt comparison when the taskbar capsule is actually
   // unobstructed on screen (not covered by a fullscreen game / topmost app),
   // otherwise both Mag and BitBlt see the covering window and look identical.
   const POINT probe_pt{
-      (geom.capture_rect.left + geom.capture_rect.right) / 2,
-      (geom.capture_rect.top + geom.capture_rect.bottom) / 2,
+      (check_screen_rc.left + check_screen_rc.right) / 2,
+      (check_screen_rc.top + check_screen_rc.bottom) / 2,
   };
   HWND top_at_center = WindowFromPoint(probe_pt);
   if (top_at_center) {
@@ -1554,14 +1583,18 @@ bool DesktopCapture::VerifyMagExclusionOnWorker(const BarCaptureGeometry& geom,
     return true;
   }
 
-  // Compare Mag output against external BitBlt inside the capsule body (where
-  // the WDA_NONE taskbar glass + icons are visibly drawn). If Magnification is
-  // properly excluding self_hwnd_, Mag sees the clean backdrop while BitBlt
-  // sees the rendered taskbar, producing a substantial pixel difference.
-  const int x0 = std::clamp(geom.margin_left + 8, 0, width);
-  const int x1 = std::clamp(width - geom.margin_right - 8, x0, width);
-  const int y0 = std::clamp(geom.margin_top + 6, 0, height);
-  const int y1 = std::clamp(height - geom.margin_bottom - 6, y0, height);
+  // Compare Mag output against external BitBlt inside the visible bar body
+  // (where the WDA_NONE taskbar glass + icons are visibly drawn). If
+  // Magnification is properly excluding self_hwnd_, Mag sees the clean backdrop
+  // while BitBlt sees the rendered taskbar, producing a substantial pixel diff.
+  const int rel_l = check_screen_rc.left - geom.capture_rect.left;
+  const int rel_t = check_screen_rc.top - geom.capture_rect.top;
+  const int rel_r = check_screen_rc.right - geom.capture_rect.left;
+  const int rel_b = check_screen_rc.bottom - geom.capture_rect.top;
+  const int x0 = std::clamp(rel_l + 8, 0, width);
+  const int x1 = std::clamp(rel_r - 8, x0, width);
+  const int y0 = std::clamp(rel_t + 6, 0, height);
+  const int y1 = std::clamp(rel_b - 6, y0, height);
   const auto* blt_bgra = static_cast<const uint32_t*>(bar_dib_.bits);
 
   int sampled = 0;

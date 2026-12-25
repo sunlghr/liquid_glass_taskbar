@@ -1026,6 +1026,19 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         isDark: isDark,
         children: [
           _SwitchRow(
+            title: '最大化或分屏时自动平铺',
+            subtitle: '自动平铺至底部原任务栏空隙，避免遮挡窗口内容',
+            value: _config.dockOnMaximize,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onChanged: (v) => _updateConfig(
+              _config.copyWith(dockOnMaximize: v),
+              immediate: true,
+            ),
+          ),
+          _CardDivider(isDark: isDark),
+          _SwitchRow(
             title: '自适应屏幕宽度',
             value: _config.autoWidth,
             isDark: isDark,

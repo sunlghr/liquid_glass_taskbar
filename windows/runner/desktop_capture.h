@@ -102,6 +102,11 @@ class DesktopCapture {
   // and uploads ONLY the compact bottom strip.
   void SetBarHeightPx(int bar_height_px);
 
+  // Records the currently visible taskbar bar rect in target_hwnd client
+  // physical pixels so Magnification exclusion verification always probes
+  // inside the visible glass/icons (whether floating or docked).
+  void SetVisibleBarRectInClient(const RECT& bar_client_rect_px);
+
   // Legacy alias kept for minimal caller churn.
   void SetActiveBottomHeight(int active_height_px) {
     SetBarHeightPx(active_height_px);
@@ -348,6 +353,8 @@ class DesktopCapture {
   std::condition_variable overlay_req_cv_;
   std::condition_variable filter_applied_cv_;
   RECT target_client_rect_{};
+  RECT visible_bar_client_rect_px_{};
+  bool has_visible_bar_client_rect_ = false;
   BackdropCaptureMetrics current_metrics_{};
   bool geometry_dirty_ = true;
 

@@ -68,6 +68,8 @@ class NativeBridge {
   final StreamController<EverythingSearchResponse>
       _everythingResultsController =
       StreamController<EverythingSearchResponse>.broadcast();
+  final StreamController<DockStateInfo> _dockStateChangedController =
+      StreamController<DockStateInfo>.broadcast();
 
   Stream<void> get onWindowsChanged => _windowsChangedController.stream;
   Stream<ConfigUpdatePayload> get onConfigUpdated =>
@@ -86,6 +88,8 @@ class NativeBridge {
       _trayIconsUpdatedController.stream;
   Stream<EverythingSearchResponse> get onEverythingSearchResults =>
       _everythingResultsController.stream;
+  Stream<DockStateInfo> get onDockStateChanged =>
+      _dockStateChangedController.stream;
 
   Future<dynamic> _onNativeCall(MethodCall call) async {
     switch (call.method) {
@@ -150,6 +154,11 @@ class NativeBridge {
             EverythingSearchResponse.fromMap(args),
           );
         }
+      case 'onDockStateChanged':
+        final args = call.arguments;
+        if (args is Map<Object?, Object?>) {
+          _dockStateChangedController.add(DockStateInfo.fromMap(args));
+        }
     }
     return null;
   }
@@ -163,6 +172,25 @@ class NativeBridge {
       }
     } catch (_) {}
     return const BackdropInfo();
+  }
+
+  Future<DockStateInfo> getDockState() async {
+    try {
+      final result =
+          await _channel.invokeMethod<Map<Object?, Object?>>('getDockState');
+      if (result != null) {
+        return DockStateInfo.fromMap(result);
+      }
+    } catch (_) {}
+    return const DockStateInfo();
+  }
+
+  Future<void> setDockMorphActive(bool active) async {
+    try {
+      await _channel.invokeMethod<void>('setDockMorphActive', {
+        'active': active,
+      });
+    } catch (_) {}
   }
 
   Future<List<AppWindowItem>> getRunningWindows() async {

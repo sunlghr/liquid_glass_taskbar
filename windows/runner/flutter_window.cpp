@@ -951,6 +951,12 @@ FlutterWindow::MessageHandler(HWND hwnd,
         }
         break;
 
+      case WM_SETTINGCHANGE:
+        if (taskbar_shell_ && wparam == SPI_SETWORKAREA) {
+          taskbar_shell_->OnWorkAreaChanged();
+        }
+        break;
+
       case WM_WTSSESSION_CHANGE:
         if (taskbar_shell_) {
           if (wparam == WTS_SESSION_LOCK) {
@@ -1133,6 +1139,14 @@ FlutterWindow::MessageHandler(HWND hwnd,
           }
           if (wparam == TaskbarShell::kStartMenuRescanTimerId) {
             taskbar_shell_->OnStartMenuRescanTimer();
+            return 0;
+          }
+          if (wparam == TaskbarShell::kDockCheckTimerId) {
+            taskbar_shell_->OnDockCheckTimer();
+            return 0;
+          }
+          if (wparam == TaskbarShell::kDockMorphFallbackTimerId) {
+            taskbar_shell_->OnDockMorphFallbackTimer();
             return 0;
           }
         }
