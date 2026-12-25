@@ -42,7 +42,7 @@ class LiquidBackdropLayer extends StatelessWidget {
         children: [
           Positioned(
             left: -backdrop.marginLeft / dpr,
-            top: -backdrop.marginTop / dpr,
+            bottom: -backdrop.marginBottom / dpr,
             width: backdrop.captureWidth / dpr,
             height: backdrop.captureHeight / dpr,
             child: Texture(

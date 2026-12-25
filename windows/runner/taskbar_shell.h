@@ -39,6 +39,8 @@ class TaskbarShell {
   static constexpr UINT_PTR kOverlayCloseFallbackTimerId = 4008;
   static constexpr UINT_PTR kOverlayRevealPresentTimerId = 4009;
   static constexpr UINT_PTR kStartMenuRescanTimerId = 4010;
+  static constexpr UINT_PTR kDockCheckTimerId = 4011;
+  static constexpr UINT_PTR kDockMorphFallbackTimerId = 4012;
 
   static constexpr UINT kWmOverflowFallback = WM_APP + 12;
   static constexpr UINT kWmStatusUpdated = WM_APP + 13;
@@ -100,6 +102,9 @@ class TaskbarShell {
   void OnOverlayRevealPresentTimer();
   void OnOverlayCloseFallbackTimer();
   void OnStartMenuRescanTimer();
+  void OnDockCheckTimer();
+  void OnDockMorphFallbackTimer();
+  void OnWorkAreaChanged();
   void OnOverflowFallbackMessage();
   void OnStatusUpdatedMessage();
   void OnDismissContextMenuMessage();
@@ -312,6 +317,17 @@ class TaskbarShell {
 
   bool IsFullscreenAppActive() const;
   void UpdateFullscreenAutoHide();
+  double CurrentBottomZoneLogical() const;
+  double CurrentVisualBarTopFromBottomLogical() const;
+  bool IsWindowAtHomePosition() const;
+  bool IsAnyWindowMaximizedOrSnappedOnBarMonitor(
+      HWND* out_trigger_hwnd = nullptr) const;
+  flutter::EncodableMap BuildDockStateMap(bool immediate = false) const;
+  void EmitDockState(bool immediate = false);
+  void UpdateDockState(bool immediate = false, bool force_emit = false);
+  void SetDockMorphActive(bool active);
+  void ScheduleDockCheck(UINT delay_ms = 35);
+  void SyncLocationChangeHook();
   bool IsTrayOverflowVisible() const;
   void ToggleNativeTrayOverflow(bool has_anchor,
                                 int anchor_screen_x,
@@ -516,6 +532,17 @@ class TaskbarShell {
   bool align_system_flyouts_ = true;
   bool use_liquid_tray_ = true;
   bool auto_width_ = true;
+  bool dock_on_maximize_ = true;
+  bool is_docked_ = false;
+  bool dock_morph_active_ = false;
+  bool dock_check_pending_ = false;
+  bool flyout_location_hook_wanted_ = false;
+  HWND tracked_dock_trigger_hwnd_ = nullptr;
+  double monitor_width_logical_ = 1920.0;
+  double docked_bar_height_logical_ = 48.0;
+  int docked_bar_height_px_ = 48;
+  int home_x_px_ = 0;
+  int home_y_px_ = 0;
   int custom_bar_width_logical_ = 1180;
   int base_bar_width_logical_ = 1280;
   int base_bar_height_logical_ = 58;

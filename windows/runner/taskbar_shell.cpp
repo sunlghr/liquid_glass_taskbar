@@ -1403,6 +1403,7 @@ bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
   InstallGlobalHotkeyHook();
   RegisterPowerAndSessionNotifications();
   LayoutFloatingWindow(false);
+  UpdateDockState(true, false);
   UpdateCaptureActiveHeight();
   SetExcludeFromCapture(exclude_from_capture_);
   SetTimer(self_hwnd_, kFullscreenCheckTimerId, 500, nullptr);
@@ -1443,6 +1444,8 @@ void TaskbarShell::Shutdown() {
     KillTimer(self_hwnd_, kOverlayRevealPresentTimerId);
     KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
     KillTimer(self_hwnd_, kStartMenuRescanTimerId);
+    KillTimer(self_hwnd_, kDockCheckTimerId);
+    KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
   }
 
   everything_search_.Stop();
@@ -1746,6 +1749,9 @@ void TaskbarShell::ApplyLayoutConfigFromJson(const std::string& json,
   if (root.GetBool("autoWidth", &b_val)) {
     auto_width_ = b_val;
   }
+  if (root.GetBool("dockOnMaximize", &b_val)) {
+    dock_on_maximize_ = b_val;
+  }
   if (root.GetNumber("capsuleWidth", &d_val)) {
     custom_bar_width_logical_ =
         std::clamp(static_cast<int>(std::lround(d_val)), 680, 2400);
@@ -1806,9 +1812,15 @@ void TaskbarShell::ApplyLayoutConfigFromJson(const std::string& json,
   }
   if (apply_native_taskbar_toggle && !native_taskbar_hidden_) {
     SetNativeTaskbarHidden(true);
+    SyncLocationChangeHook();
+    UpdateDockState(false, true);
     return;  // SetNativeTaskbarHidden calls LayoutFloatingWindow(true).
   }
   LayoutFloatingWindow(true);
+  if (apply_native_taskbar_toggle) {
+    SyncLocationChangeHook();
+    UpdateDockState(false, true);
+  }
 }
 
 void TaskbarShell::HandleMethodCall(
@@ -1818,6 +1830,27 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "getBackdropInfo") {
     result->Success(flutter::EncodableValue(BuildBackdropMetricsMap()));
+    return;
+  }
+
+  if (method == "getDockState") {
+    result->Success(flutter::EncodableValue(BuildDockStateMap(true)));
+    return;
+  }
+
+  if (method == "setDockMorphActive") {
+    bool active = false;
+    if (const auto* args =
+            std::get_if<flutter::EncodableMap>(call.arguments())) {
+      auto it = args->find(flutter::EncodableValue("active"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          active = *b;
+        }
+      }
+    }
+    SetDockMorphActive(active);
+    result->Success();
     return;
   }
 
@@ -2538,7 +2571,7 @@ void TaskbarShell::HandleMethodCall(
     tooltip_.Hide();
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     double left = 0.0;
-    double bottom_offset = static_cast<double>(base_bar_height_logical_) + 10.0;
+    double bottom_offset = CurrentVisualBarTopFromBottomLogical() + 10.0;
     double width = 0.0;
     double height = 0.0;
     double radius = 22.0;
@@ -2548,8 +2581,8 @@ void TaskbarShell::HandleMethodCall(
       if (ExtractDoubleArg(args, "top", &top) &&
           ExtractDoubleArg(args, "height", &height)) {
         bottom_offset =
-            static_cast<double>(active_headroom_logical_ +
-                                base_bar_height_logical_) -
+            (static_cast<double>(active_headroom_logical_) +
+             CurrentBottomZoneLogical()) -
             (top + height);
       }
     }
@@ -2653,7 +2686,7 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "startWindowDrag") {
     tooltip_.Hide();
-    if (self_hwnd_) {
+    if (self_hwnd_ && !is_docked_) {
       ReleaseCapture();
       SendMessageW(self_hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
     }
@@ -2894,7 +2927,42 @@ flutter::EncodableMap TaskbarShell::BuildBackdropMetricsMap() const {
       flutter::EncodableValue(EverythingSearch::kAtlasCols);
   map[flutter::EncodableValue("searchAtlasRows")] =
       flutter::EncodableValue(EverythingSearch::kAtlasRows);
+  map[flutter::EncodableValue("isDocked")] =
+      flutter::EncodableValue(is_docked_);
+  map[flutter::EncodableValue("monitorWidth")] =
+      flutter::EncodableValue(monitor_width_logical_);
+  map[flutter::EncodableValue("floatingWidth")] =
+      flutter::EncodableValue(static_cast<double>(base_bar_width_logical_));
+  map[flutter::EncodableValue("dockedHeight")] =
+      flutter::EncodableValue(docked_bar_height_logical_);
+  map[flutter::EncodableValue("bottomZoneHeight")] =
+      flutter::EncodableValue(CurrentBottomZoneLogical());
   return map;
+}
+
+double TaskbarShell::CurrentBottomZoneLogical() const {
+  const double floating_top =
+      static_cast<double>(base_bar_height_logical_ + bottom_margin_logical_);
+  return std::max(floating_top, docked_bar_height_logical_);
+}
+
+double TaskbarShell::CurrentVisualBarTopFromBottomLogical() const {
+  if (is_docked_) {
+    return docked_bar_height_logical_;
+  }
+  return static_cast<double>(base_bar_height_logical_ + bottom_margin_logical_);
+}
+
+bool TaskbarShell::IsWindowAtHomePosition() const {
+  if (!self_hwnd_) {
+    return true;
+  }
+  RECT wr{};
+  if (!GetWindowRect(self_hwnd_, &wr)) {
+    return true;
+  }
+  return std::abs(wr.left - home_x_px_) <= 2 &&
+         std::abs(wr.top - home_y_px_) <= 2;
 }
 
 void TaskbarShell::LayoutFloatingWindow(bool /*animate_or_repaint*/) {
@@ -2912,8 +2980,12 @@ void TaskbarShell::LayoutFloatingWindow(bool /*animate_or_repaint*/) {
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
 
-  int monitor_logical_w =
-      static_cast<int>((mi.rcMonitor.right - mi.rcMonitor.left) / dpr);
+  const int monitor_width_px =
+      std::max<int>(1, mi.rcMonitor.right - mi.rcMonitor.left);
+  const int monitor_logical_w =
+      std::max(680, static_cast<int>(std::lround(monitor_width_px / dpr)));
+  monitor_width_logical_ = static_cast<double>(monitor_width_px) / dpr;
+
   if (auto_width_) {
     base_bar_width_logical_ = std::clamp(monitor_logical_w - 160, 860, 1460);
   } else {
@@ -2922,37 +2994,53 @@ void TaskbarShell::LayoutFloatingWindow(bool /*animate_or_repaint*/) {
         std::clamp(custom_bar_width_logical_, 680, max_w);
   }
 
-  int width_px = static_cast<int>(base_bar_width_logical_ * dpr + 0.5);
-  int bar_height_px = static_cast<int>(base_bar_height_logical_ * dpr + 0.5);
-  int headroom_px = static_cast<int>(active_headroom_logical_ * dpr + 0.5);
-  int total_height_px = bar_height_px + headroom_px;
+  // Match the exact native Windows taskbar reservation (rcMonitor.bottom -
+  // rcWork.bottom, typically 48 logical px on Win11 / 40 px on Win10) so the
+  // docked bar fills the bottom empty strip with 0 px overlap and 0 px gap.
+  const int work_bottom_gap_px =
+      std::max<int>(0, mi.rcMonitor.bottom - mi.rcWork.bottom);
+  const double work_bottom_gap_logical =
+      static_cast<double>(work_bottom_gap_px) / dpr;
+  if (work_bottom_gap_logical >= 32.0 && work_bottom_gap_logical <= 96.0) {
+    docked_bar_height_px_ = work_bottom_gap_px;
+    docked_bar_height_logical_ = work_bottom_gap_logical;
+  } else {
+    docked_bar_height_logical_ =
+        std::clamp(static_cast<double>(base_bar_height_logical_), 44.0, 48.0);
+    docked_bar_height_px_ =
+        static_cast<int>(std::lround(docked_bar_height_logical_ * dpr));
+  }
 
-  const int margin_px = static_cast<int>(bottom_margin_logical_ * dpr + 0.5);
-  int bottom_anchor_px = native_taskbar_hidden_
-                             ? (mi.rcMonitor.bottom - margin_px)
-                             : (mi.rcWork.bottom - margin_px);
+  const int bottom_zone_px =
+      static_cast<int>(std::ceil(CurrentBottomZoneLogical() * dpr));
+  const int headroom_px = static_cast<int>(active_headroom_logical_ * dpr + 0.5);
+  const int total_height_px = bottom_zone_px + headroom_px;
+
+  int bottom_anchor_px =
+      native_taskbar_hidden_ ? mi.rcMonitor.bottom : mi.rcWork.bottom;
   if (!native_taskbar_hidden_ && mi.rcWork.bottom == mi.rcMonitor.bottom) {
-    bottom_anchor_px = mi.rcMonitor.bottom - margin_px;
+    bottom_anchor_px = mi.rcMonitor.bottom;
   }
 
-  int x_px = mi.rcMonitor.left +
-             ((mi.rcMonitor.right - mi.rcMonitor.left) - width_px) / 2;
+  const int x_px = mi.rcMonitor.left;
   int y_px = bottom_anchor_px - total_height_px;
-  if (y_px < mi.rcMonitor.top + 8) {
-    y_px = mi.rcMonitor.top + 8;
+  if (y_px < mi.rcMonitor.top) {
+    y_px = mi.rcMonitor.top;
   }
+  home_x_px_ = x_px;
+  home_y_px_ = y_px;
 
   if (hidden_for_fullscreen_) {
-    SetWindowPos(self_hwnd_, nullptr, x_px, y_px, width_px, total_height_px,
-                 SWP_NOACTIVATE | SWP_NOZORDER);
+    SetWindowPos(self_hwnd_, nullptr, x_px, y_px, monitor_width_px,
+                 total_height_px, SWP_NOACTIVATE | SWP_NOZORDER);
   } else {
-    SetWindowPos(self_hwnd_, HWND_TOPMOST, x_px, y_px, width_px,
+    SetWindowPos(self_hwnd_, HWND_TOPMOST, x_px, y_px, monitor_width_px,
                  total_height_px, SWP_NOACTIVATE);
   }
   if (tray_proxy_.IsRunning()) {
     tray_proxy_.EnsureFront();
   }
-  ApplyWindowRegion(width_px, total_height_px, dpr);
+  ApplyWindowRegion(monitor_width_px, total_height_px, dpr);
 
   if (capture_) {
     RECT cr{};
@@ -2984,20 +3072,66 @@ void TaskbarShell::ApplyWindowRegion(int width_px,
     return static_cast<int>(gdi_r * 2.0 * dpr + 0.5);
   };
 
-  const int bar_height_px =
-      static_cast<int>(base_bar_height_logical_ * dpr + 0.5);
-  const int bar_top_px = std::max(0, total_height_px - bar_height_px);
-  const int bar_diam = gdi_diam_for_superellipse(bar_corner_radius_logical_);
-  HRGN rgn = CreateRoundRectRgn(0, bar_top_px, width_px + 1,
-                                total_height_px + 1, bar_diam, bar_diam);
+  // Compute exact client-space rectangle of the target visible bar (floating
+  // centered capsule vs full-width bottom docked bar) for click-through,
+  // outside-click dismissal, and Magnification self-check probing.
+  RECT visible_bar_rc{};
+  if (is_docked_) {
+    const int dock_h_px =
+        docked_bar_height_px_ > 0
+            ? docked_bar_height_px_
+            : static_cast<int>(std::lround(docked_bar_height_logical_ * dpr));
+    const int bar_top_px = std::max(0, total_height_px - dock_h_px);
+    visible_bar_rc = RECT{0, bar_top_px, width_px, total_height_px};
+  } else {
+    const int float_w_px = std::min(
+        width_px, static_cast<int>(std::lround(base_bar_width_logical_ * dpr)));
+    const int float_h_px =
+        static_cast<int>(std::lround(base_bar_height_logical_ * dpr));
+    const int margin_px =
+        static_cast<int>(std::lround(bottom_margin_logical_ * dpr));
+    const int float_left_px = std::max(0, (width_px - float_w_px) / 2);
+    const int float_right_px = std::min(width_px, float_left_px + float_w_px);
+    const int float_bottom_px = std::max(1, total_height_px - margin_px);
+    const int float_top_px = std::max(0, float_bottom_px - float_h_px);
+    visible_bar_rc =
+        RECT{float_left_px, float_top_px, float_right_px, float_bottom_px};
+  }
+
+  HRGN rgn = nullptr;
+  if (dock_morph_active_) {
+    // During the ~400 ms spring morph, expose the union bottom strip once so
+    // Flutter's per-pixel DWM alpha smoothly animates with zero per-frame GDI
+    // SetWindowRgn churn or edge tearing.
+    const int bottom_zone_px =
+        static_cast<int>(std::ceil(CurrentBottomZoneLogical() * dpr));
+    const int union_top_px = std::max(0, total_height_px - bottom_zone_px);
+    rgn = CreateRectRgn(0, union_top_px, width_px, total_height_px);
+  } else if (is_docked_) {
+    rgn = CreateRectRgn(visible_bar_rc.left, visible_bar_rc.top,
+                        visible_bar_rc.right, visible_bar_rc.bottom);
+  } else {
+    const int bar_diam = gdi_diam_for_superellipse(bar_corner_radius_logical_);
+    rgn = CreateRoundRectRgn(visible_bar_rc.left, visible_bar_rc.top,
+                             visible_bar_rc.right + 1,
+                             visible_bar_rc.bottom + 1, bar_diam, bar_diam);
+  }
   if (!rgn) {
     return;
   }
 
+  if (capture_) {
+    capture_->SetVisibleBarRectInClient(visible_bar_rc);
+  }
+
   POINT bar_tl{0, 0};
   if (ClientToScreen(self_hwnd_, &bar_tl)) {
-    bar_screen_rect_ = RECT{bar_tl.x, bar_tl.y + bar_top_px,
-                            bar_tl.x + width_px, bar_tl.y + total_height_px};
+    bar_screen_rect_ = RECT{
+        bar_tl.x + visible_bar_rc.left,
+        bar_tl.y + visible_bar_rc.top,
+        bar_tl.x + visible_bar_rc.right,
+        bar_tl.y + visible_bar_rc.bottom,
+    };
   }
 
   if (!bar_only && context_menu_open_ && context_menu_width_logical_ > 1.0 &&
@@ -3089,9 +3223,9 @@ bool TaskbarShell::ComputeActiveOverlayClientRect(
   HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   const double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
-  const int bar_height_px =
-      static_cast<int>(base_bar_height_logical_ * dpr + 0.5);
-  const int exclude_bottom_px = bar_height_px + 2;
+  const int bar_top_from_bottom_px = static_cast<int>(
+      std::lround(CurrentVisualBarTopFromBottomLogical() * dpr));
+  const int exclude_bottom_px = bar_top_from_bottom_px + 2;
   if (out_exclude_bottom_px) {
     *out_exclude_bottom_px = exclude_bottom_px;
   }
@@ -3216,10 +3350,12 @@ void TaskbarShell::UpdateCaptureActiveHeight() {
   HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
-  // Compact live capture strictly matches the bottom capsule height (+ internal
-  // margin_px_ inside DesktopCapture), keeping live buffer size ~1 MB.
-  const int bar_px = static_cast<int>(std::ceil(base_bar_height_logical_ * dpr));
-  capture_->SetBarHeightPx(bar_px);
+  // Compact live capture strictly matches the bottom morph zone height
+  // (+ internal margin_px_ inside DesktopCapture), keeping live buffer ~1 MB
+  // and preventing any Magnifier resize during floating <-> docked morphs.
+  const int zone_px =
+      static_cast<int>(std::ceil(CurrentBottomZoneLogical() * dpr));
+  capture_->SetBarHeightPx(zone_px);
 }
 
 void TaskbarShell::ScheduleNextFrameReveal(uint64_t target_generation) {
@@ -4011,12 +4147,15 @@ bool TaskbarShell::ClientLogicalToScreen(double logical_x,
   double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
 
   POINT tl{0, 0};
-  if (!ClientToScreen(self_hwnd_, &tl)) {
+  RECT cr{};
+  if (!ClientToScreen(self_hwnd_, &tl) || !GetClientRect(self_hwnd_, &cr)) {
     return false;
   }
+  const int total_h_px = cr.bottom - cr.top;
+  const int visual_bar_top_from_bottom_px = static_cast<int>(
+      std::lround(CurrentVisualBarTopFromBottomLogical() * dpr));
   *out_screen_x = tl.x + static_cast<int>(std::lround(logical_x * dpr));
-  *out_bar_top_y =
-      tl.y + static_cast<int>(std::lround(kMenuHeadroomLogical * dpr));
+  *out_bar_top_y = tl.y + std::max(0, total_h_px - visual_bar_top_from_bottom_px);
   if (out_dpr) {
     *out_dpr = dpr;
   }
@@ -4281,6 +4420,7 @@ void TaskbarShell::UpdateFullscreenAutoHide() {
     hidden_for_fullscreen_ = false;
     ShowWindow(self_hwnd_, SW_SHOWNOACTIVATE);
     LayoutFloatingWindow(false);
+    UpdateDockState(true, true);
     if (capture_) {
       capture_->SetEnabled(true);
       capture_->NotifyTargetWindowShown();
@@ -4291,6 +4431,7 @@ void TaskbarShell::UpdateFullscreenAutoHide() {
     // Self-heal if an external fullscreen mode switch hid our HWND.
     ShowWindow(self_hwnd_, SW_SHOWNOACTIVATE);
     LayoutFloatingWindow(false);
+    UpdateDockState(true, true);
     if (capture_) {
       capture_->SetEnabled(true);
       capture_->NotifyTargetWindowShown();
@@ -4300,8 +4441,300 @@ void TaskbarShell::UpdateFullscreenAutoHide() {
 
 void TaskbarShell::OnFullscreenCheckTimer() {
   UpdateFullscreenAutoHide();
+  UpdateDockState(false, false);
   if (tray_proxy_.IsRunning()) {
     tray_proxy_.EnsureFront();
+  }
+}
+
+bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
+    HWND* out_trigger_hwnd) const {
+  if (out_trigger_hwnd) {
+    *out_trigger_hwnd = nullptr;
+  }
+  if (!self_hwnd_ || !dock_on_maximize_ ||
+      power_paused_.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  HMONITOR bar_mon = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTOPRIMARY);
+  if (!bar_mon) {
+    return false;
+  }
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(bar_mon, &mi)) {
+    return false;
+  }
+  UINT dpi = FlutterDesktopGetDpiForMonitor(bar_mon);
+  const double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+
+  struct ScanCtx {
+    HWND self_hwnd;
+    HMONITOR bar_mon;
+    RECT rc_monitor;
+    RECT rc_work;
+    int snap_tol_px;
+    HWND matched_hwnd;
+  };
+
+  ScanCtx ctx{
+      self_hwnd_,
+      bar_mon,
+      mi.rcMonitor,
+      mi.rcWork,
+      static_cast<int>(std::ceil(12.0 * dpr)),
+      nullptr,
+  };
+
+  EnumWindows(
+      [](HWND hwnd, LPARAM lparam) -> BOOL {
+        auto* c = reinterpret_cast<ScanCtx*>(lparam);
+        if (!hwnd || hwnd == c->self_hwnd || !IsWindowVisible(hwnd)) {
+          return TRUE;
+        }
+
+        const std::wstring cls = GetWindowClassNameStr(hwnd);
+        if (cls == L"Progman" || cls == L"WorkerW") {
+          // Reaching the desktop icons layer in Z-order means any normal
+          // window below it is hidden behind Show Desktop (Win+D).
+          if (FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) !=
+              nullptr) {
+            return FALSE;
+          }
+          return TRUE;
+        }
+
+        if (IsIconic(hwnd) || IsWindowCloaked(hwnd)) {
+          return TRUE;
+        }
+
+        if (cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd" ||
+            cls == L"SHELLDLL_DefView" ||
+            cls == L"Windows.UI.Core.CoreWindow" ||
+            cls == L"TopLevelWindowForOverflowXamlIsland" ||
+            cls == L"NotifyIconOverflowWindow" ||
+            cls == L"LIQUID_GLASS_TASKBAR_TOOLTIP" ||
+            cls == L"LiquidGlassMagHostWindow" ||
+            cls == L"ApplicationManager_ImmersiveShellWindow" ||
+            cls == L"Xaml_WindowedPopupClass" || cls == L"#32768") {
+          return TRUE;
+        }
+
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const bool is_app_window = (ex & WS_EX_APPWINDOW) != 0;
+        if (!is_app_window) {
+          if ((ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0) {
+            return TRUE;
+          }
+          if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+            return TRUE;
+          }
+        }
+
+        if (GetWindowTextLengthW(hwnd) <= 0) {
+          return TRUE;
+        }
+
+        if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != c->bar_mon) {
+          return TRUE;
+        }
+
+        // Ignore Windows shell experience host overlays (Start/Search/Flyouts).
+        const std::wstring exe = GetProcessExeLower(hwnd);
+        if (exe == L"startmenuexperiencehost.exe" || exe == L"searchhost.exe" ||
+            exe == L"searchapp.exe" || exe == L"shellexperiencehost.exe" ||
+            exe == L"shellhost.exe" || exe == L"textinputhost.exe") {
+          return TRUE;
+        }
+
+        // 1. Standard maximized window (Win32 / Chromium / Electron / UWP).
+        if (IsZoomed(hwnd) != FALSE) {
+          c->matched_hwnd = hwnd;
+          return FALSE;
+        }
+
+        // 2. Custom frameless maximized window or Windows 11 Snap / Split-Screen
+        //    window whose bottom edge meets the work-area bottom.
+        RECT frame{};
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                         &frame, sizeof(frame)))) {
+          if (!GetWindowRect(hwnd, &frame)) {
+            return TRUE;
+          }
+        }
+        const LONG work_w =
+            std::max<LONG>(1, c->rc_work.right - c->rc_work.left);
+        const LONG work_h =
+            std::max<LONG>(1, c->rc_work.bottom - c->rc_work.top);
+        const LONG win_w = frame.right - frame.left;
+        const LONG win_h = frame.bottom - frame.top;
+        if (win_w <= 1 || win_h <= 1) {
+          return TRUE;
+        }
+
+        const int tol = c->snap_tol_px;
+        const bool touches_bottom =
+            frame.bottom >= c->rc_work.bottom - tol &&
+            frame.bottom <= c->rc_monitor.bottom + tol;
+        if (!touches_bottom) {
+          return TRUE;
+        }
+
+        const bool touches_top = frame.top <= c->rc_work.top + tol;
+        const bool touches_left = frame.left <= c->rc_work.left + tol;
+        const bool touches_right = frame.right >= c->rc_work.right - tol;
+
+        const bool is_full_work_area =
+            touches_top && touches_left && touches_right;
+        const bool is_full_height_snap =
+            touches_top && win_w >= work_w / 5;
+        const bool is_edge_bottom_snap =
+            (touches_left || touches_right) && win_w >= work_w / 4 &&
+            win_h >= (work_h * 3) / 10;
+
+        if (is_full_work_area || is_full_height_snap || is_edge_bottom_snap) {
+          c->matched_hwnd = hwnd;
+          return FALSE;
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+
+  if (out_trigger_hwnd) {
+    *out_trigger_hwnd = ctx.matched_hwnd;
+  }
+  return ctx.matched_hwnd != nullptr;
+}
+
+flutter::EncodableMap TaskbarShell::BuildDockStateMap(bool immediate) const {
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("isDocked")] =
+      flutter::EncodableValue(is_docked_);
+  map[flutter::EncodableValue("monitorWidth")] =
+      flutter::EncodableValue(monitor_width_logical_);
+  map[flutter::EncodableValue("floatingWidth")] =
+      flutter::EncodableValue(static_cast<double>(base_bar_width_logical_));
+  map[flutter::EncodableValue("dockedHeight")] =
+      flutter::EncodableValue(docked_bar_height_logical_);
+  map[flutter::EncodableValue("bottomZoneHeight")] =
+      flutter::EncodableValue(CurrentBottomZoneLogical());
+  map[flutter::EncodableValue("immediate")] =
+      flutter::EncodableValue(immediate);
+  return map;
+}
+
+void TaskbarShell::EmitDockState(bool immediate) {
+  if (!channel_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  channel_->InvokeMethod(
+      "onDockStateChanged",
+      std::make_unique<flutter::EncodableValue>(BuildDockStateMap(immediate)));
+}
+
+void TaskbarShell::UpdateDockState(bool immediate, bool force_emit) {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  HWND trigger = nullptr;
+  const bool next_docked =
+      dock_on_maximize_ && IsAnyWindowMaximizedOrSnappedOnBarMonitor(&trigger);
+  tracked_dock_trigger_hwnd_ = trigger;
+
+  const bool changed = (next_docked != is_docked_);
+  if (immediate && dock_morph_active_) {
+    dock_morph_active_ = false;
+    KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+    RefreshWindowRegion(false, false);
+  }
+  if (!changed && !force_emit) {
+    return;
+  }
+
+  is_docked_ = next_docked;
+
+  // If the user previously dragged the floating taskbar off-home, smoothly
+  // re-anchor the HWND to the monitor bottom edge before docking.
+  if (is_docked_ && !IsWindowAtHomePosition()) {
+    LayoutFloatingWindow(false);
+  }
+
+  if (changed && !immediate) {
+    // Open the union bottom HRGN right away so the very first animation frame
+    // in Flutter is never clipped while expanding from floating to docked.
+    dock_morph_active_ = true;
+    KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+    SetTimer(self_hwnd_, kDockMorphFallbackTimerId, 700, nullptr);
+  } else if (immediate) {
+    dock_morph_active_ = false;
+    KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+  }
+
+  RefreshWindowRegion(false, false);
+  if (capture_) {
+    capture_->NotifyActivity();
+  }
+  EmitDockState(immediate);
+}
+
+void TaskbarShell::SetDockMorphActive(bool active) {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (active) {
+    KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+    SetTimer(self_hwnd_, kDockMorphFallbackTimerId, 900, nullptr);
+  } else {
+    KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+  }
+  if (dock_morph_active_ == active) {
+    return;
+  }
+  dock_morph_active_ = active;
+  RefreshWindowRegion(false, false);
+}
+
+void TaskbarShell::ScheduleDockCheck(UINT delay_ms) {
+  if (!self_hwnd_ || !dock_on_maximize_ ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (dock_check_pending_) {
+    return;
+  }
+  dock_check_pending_ = true;
+  SetTimer(self_hwnd_, kDockCheckTimerId, delay_ms, nullptr);
+}
+
+void TaskbarShell::OnDockCheckTimer() {
+  dock_check_pending_ = false;
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kDockCheckTimerId);
+  }
+  UpdateDockState(false, false);
+}
+
+void TaskbarShell::OnDockMorphFallbackTimer() {
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+  }
+  if (dock_morph_active_) {
+    dock_morph_active_ = false;
+    RefreshWindowRegion(false, false);
+  }
+}
+
+void TaskbarShell::OnWorkAreaChanged() {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  LayoutFloatingWindow(true);
+  UpdateDockState(true, true);
+  if (channel_) {
+    channel_->InvokeMethod(
+        "onBackdropChanged",
+        std::make_unique<flutter::EncodableValue>(BuildBackdropMetricsMap()));
   }
 }
 
@@ -4470,20 +4903,29 @@ void TaskbarShell::OnOverflowKeyTimer() {
   SendKeyStroke(VK_SPACE, true);
 }
 
-void TaskbarShell::InstallFlyoutLocationHook() {
-  if (!flyout_location_hook_) {
+void TaskbarShell::SyncLocationChangeHook() {
+  const bool need_hook =
+      !shutting_down_.load(std::memory_order_acquire) &&
+      (dock_on_maximize_ || flyout_location_hook_wanted_);
+  if (need_hook && !flyout_location_hook_) {
     flyout_location_hook_ = SetWinEventHook(
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
         &TaskbarShell::WinEventProc, 0, 0,
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-  }
-}
-
-void TaskbarShell::UninstallFlyoutLocationHook() {
-  if (flyout_location_hook_) {
+  } else if (!need_hook && flyout_location_hook_) {
     UnhookWinEvent(flyout_location_hook_);
     flyout_location_hook_ = nullptr;
   }
+}
+
+void TaskbarShell::InstallFlyoutLocationHook() {
+  flyout_location_hook_wanted_ = true;
+  SyncLocationChangeHook();
+}
+
+void TaskbarShell::UninstallFlyoutLocationHook() {
+  flyout_location_hook_wanted_ = false;
+  SyncLocationChangeHook();
 }
 
 void TaskbarShell::ScheduleFlyoutReposition(const std::string& action,
@@ -8399,9 +8841,11 @@ void TaskbarShell::InstallWinEventHooks() {
   };
   hook_range(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
   hook_range(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART);
+  hook_range(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND);
   hook_range(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
   hook_range(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
   hook_range(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE);
+  SyncLocationChangeHook();
 }
 
 void TaskbarShell::UninstallWinEventHooks() {
@@ -8411,6 +8855,11 @@ void TaskbarShell::UninstallWinEventHooks() {
     }
   }
   win_event_hooks_.clear();
+  flyout_location_hook_wanted_ = false;
+  if (flyout_location_hook_) {
+    UnhookWinEvent(flyout_location_hook_);
+    flyout_location_hook_ = nullptr;
+  }
 }
 
 void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
@@ -8496,15 +8945,39 @@ void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
         }
       }
     }
-    if (event == EVENT_OBJECT_LOCATIONCHANGE ||
-        event == EVENT_SYSTEM_MENUPOPUPSTART) {
+    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+      // Lightweight top-level maximize/snap detector: skip child/tool windows
+      // in <1 us and coalesce continuous drags to a 35 ms throttle without
+      // triggering the heavyweight full-icon refresh timer.
+      if (self->dock_on_maximize_ && GetAncestor(hwnd, GA_ROOT) == hwnd) {
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const bool likely_app =
+            ((ex & WS_EX_APPWINDOW) != 0) ||
+            ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) == 0);
+        if (likely_app || hwnd == self->tracked_dock_trigger_hwnd_) {
+          self->ScheduleDockCheck(35);
+        }
+      }
       return;
     }
+    if (event == EVENT_SYSTEM_MENUPOPUPSTART) {
+      return;
+    }
+  }
+
+  if (event == EVENT_SYSTEM_MOVESIZEEND) {
+    if (self->dock_on_maximize_) {
+      self->UpdateDockState(false, false);
+    }
+    return;
   }
 
   if (event == EVENT_SYSTEM_FOREGROUND) {
     if (hwnd && hwnd != self->self_hwnd_) {
       self->last_foreground_hwnd_ = hwnd;
+    }
+    if (self->dock_on_maximize_) {
+      self->ScheduleDockCheck(25);
     }
     // Also lift Start Menu above our floating taskbar when triggered via the
     // physical Windows key on the keyboard.
@@ -8513,12 +8986,18 @@ void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
       if (exe == L"startmenuexperiencehost.exe") {
         int center_x = 0;
         int bar_top_y = 0;
-        if (self->ClientLogicalToScreen(self->base_bar_width_logical_ * 0.5,
+        if (self->ClientLogicalToScreen(self->monitor_width_logical_ * 0.5,
                                         &center_x, &bar_top_y, nullptr)) {
           self->ScheduleFlyoutReposition("start", center_x, bar_top_y);
           self->AlignFlyoutWindowNow(hwnd, "start");
         }
       }
+    }
+  } else if (event == EVENT_SYSTEM_MINIMIZESTART ||
+             event == EVENT_SYSTEM_MINIMIZEEND ||
+             event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE) {
+    if (self->dock_on_maximize_) {
+      self->ScheduleDockCheck(25);
     }
   }
   SetTimer(self->self_hwnd_, kWinEventTimerId, 55, nullptr);
@@ -8532,6 +9011,7 @@ void TaskbarShell::OnWinEventDebounceTimer() {
     capture_->NotifyActivity();
   }
   UpdateFullscreenAutoHide();
+  UpdateDockState(false, false);
   if (tray_proxy_.IsRunning()) {
     tray_proxy_.EnsureFront();
   }

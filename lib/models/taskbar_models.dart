@@ -793,6 +793,11 @@ class BackdropInfo {
     this.searchAtlasTextureId = -1,
     this.searchAtlasCols = 8,
     this.searchAtlasRows = 8,
+    this.isDocked = false,
+    this.monitorWidth = 0.0,
+    this.floatingWidth = 0.0,
+    this.dockedHeight = 48.0,
+    this.bottomZoneHeight = 68.0,
   });
 
   factory BackdropInfo.fromMap(Map<Object?, Object?> map) {
@@ -822,6 +827,11 @@ class BackdropInfo {
           (map['searchAtlasTextureId'] as num?)?.toInt() ?? -1,
       searchAtlasCols: (map['searchAtlasCols'] as num?)?.toInt() ?? 8,
       searchAtlasRows: (map['searchAtlasRows'] as num?)?.toInt() ?? 8,
+      isDocked: (map['isDocked'] as bool?) ?? false,
+      monitorWidth: (map['monitorWidth'] as num?)?.toDouble() ?? 0.0,
+      floatingWidth: (map['floatingWidth'] as num?)?.toDouble() ?? 0.0,
+      dockedHeight: (map['dockedHeight'] as num?)?.toDouble() ?? 48.0,
+      bottomZoneHeight: (map['bottomZoneHeight'] as num?)?.toDouble() ?? 68.0,
     );
   }
 
@@ -848,6 +858,54 @@ class BackdropInfo {
   final int searchAtlasTextureId;
   final int searchAtlasCols;
   final int searchAtlasRows;
+  final bool isDocked;
+  final double monitorWidth;
+  final double floatingWidth;
+  final double dockedHeight;
+  final double bottomZoneHeight;
+}
+
+class DockStateInfo {
+  const DockStateInfo({
+    this.isDocked = false,
+    this.monitorWidth = 0.0,
+    this.floatingWidth = 0.0,
+    this.dockedHeight = 48.0,
+    this.bottomZoneHeight = 68.0,
+    this.immediate = false,
+  });
+
+  factory DockStateInfo.fromMap(Map<Object?, Object?> map) {
+    return DockStateInfo(
+      isDocked: (map['isDocked'] as bool?) ?? false,
+      monitorWidth: (map['monitorWidth'] as num?)?.toDouble() ?? 0.0,
+      floatingWidth: (map['floatingWidth'] as num?)?.toDouble() ?? 0.0,
+      dockedHeight: (map['dockedHeight'] as num?)?.toDouble() ?? 48.0,
+      bottomZoneHeight: (map['bottomZoneHeight'] as num?)?.toDouble() ?? 68.0,
+      immediate: (map['immediate'] as bool?) ?? false,
+    );
+  }
+
+  factory DockStateInfo.fromBackdrop(
+    BackdropInfo info, {
+    bool immediate = false,
+  }) {
+    return DockStateInfo(
+      isDocked: info.isDocked,
+      monitorWidth: info.monitorWidth,
+      floatingWidth: info.floatingWidth,
+      dockedHeight: info.dockedHeight,
+      bottomZoneHeight: info.bottomZoneHeight,
+      immediate: immediate,
+    );
+  }
+
+  final bool isDocked;
+  final double monitorWidth;
+  final double floatingWidth;
+  final double dockedHeight;
+  final double bottomZoneHeight;
+  final bool immediate;
 }
 
 enum GlassTuningPreset {
@@ -866,6 +924,7 @@ class GlassTuningConfig {
   const GlassTuningConfig({
     // Basic layout parameters
     this.autoWidth = true,
+    this.dockOnMaximize = true,
     this.capsuleWidth = 1180.0,
     this.capsuleHeight = 58.0,
     this.cornerRadius = 22.0,
@@ -904,6 +963,7 @@ class GlassTuningConfig {
 
   // Basic layout
   final bool autoWidth;
+  final bool dockOnMaximize;
   final double capsuleWidth;
   final double capsuleHeight;
   final double cornerRadius;
@@ -946,6 +1006,7 @@ class GlassTuningConfig {
 
   GlassTuningConfig copyWith({
     bool? autoWidth,
+    bool? dockOnMaximize,
     double? capsuleWidth,
     double? capsuleHeight,
     double? cornerRadius,
@@ -980,6 +1041,7 @@ class GlassTuningConfig {
   }) {
     return GlassTuningConfig(
       autoWidth: autoWidth ?? this.autoWidth,
+      dockOnMaximize: dockOnMaximize ?? this.dockOnMaximize,
       capsuleWidth: capsuleWidth ?? this.capsuleWidth,
       capsuleHeight: capsuleHeight ?? this.capsuleHeight,
       cornerRadius: cornerRadius ?? this.cornerRadius,
@@ -1075,6 +1137,7 @@ class GlassTuningConfig {
 
   Map<String, dynamic> toJson() => {
         'autoWidth': autoWidth,
+        'dockOnMaximize': dockOnMaximize,
         'capsuleWidth': capsuleWidth,
         'capsuleHeight': capsuleHeight,
         'cornerRadius': cornerRadius,
@@ -1126,6 +1189,7 @@ class GlassTuningConfig {
 
     return GlassTuningConfig(
       autoWidth: readBool('autoWidth', true),
+      dockOnMaximize: readBool('dockOnMaximize', true),
       capsuleWidth: readDouble('capsuleWidth', 1180.0, 680.0, 2400.0),
       capsuleHeight: readDouble('capsuleHeight', 58.0, 48.0, 74.0),
       cornerRadius: readDouble('cornerRadius', 22.0, 12.0, 32.0),

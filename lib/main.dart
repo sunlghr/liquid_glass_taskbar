@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/physics.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -110,6 +113,8 @@ class LiquidGlassTaskbarApp extends StatefulWidget {
     this.initialTrayIcons = const [],
     this.initialEverythingStatus = const EverythingStatus(),
     this.initialEverythingResponse = const EverythingSearchResponse(),
+    this.initialDockState,
+    this.dockStateStream,
     super.key,
   });
 
@@ -121,6 +126,8 @@ class LiquidGlassTaskbarApp extends StatefulWidget {
   final List<TrayIconItem> initialTrayIcons;
   final EverythingStatus initialEverythingStatus;
   final EverythingSearchResponse initialEverythingResponse;
+  final DockStateInfo? initialDockState;
+  final Stream<DockStateInfo>? dockStateStream;
 
   @override
   State<LiquidGlassTaskbarApp> createState() => _LiquidGlassTaskbarAppState();
@@ -170,6 +177,8 @@ class _LiquidGlassTaskbarAppState extends State<LiquidGlassTaskbarApp> {
           initialTrayIcons: widget.initialTrayIcons,
           initialEverythingStatus: widget.initialEverythingStatus,
           initialEverythingResponse: widget.initialEverythingResponse,
+          initialDockState: widget.initialDockState,
+          dockStateStream: widget.dockStateStream,
           tuning: _tuning,
           onTuningChanged: (next) => setState(() => _tuning = next),
         ),
@@ -190,6 +199,8 @@ class TaskbarShellPage extends StatefulWidget {
     this.initialTrayIcons = const [],
     this.initialEverythingStatus = const EverythingStatus(),
     this.initialEverythingResponse = const EverythingSearchResponse(),
+    this.initialDockState,
+    this.dockStateStream,
     super.key,
   });
 
@@ -201,6 +212,8 @@ class TaskbarShellPage extends StatefulWidget {
   final List<TrayIconItem> initialTrayIcons;
   final EverythingStatus initialEverythingStatus;
   final EverythingSearchResponse initialEverythingResponse;
+  final DockStateInfo? initialDockState;
+  final Stream<DockStateInfo>? dockStateStream;
   final GlassTuningConfig tuning;
   final ValueChanged<GlassTuningConfig> onTuningChanged;
 
@@ -208,14 +221,174 @@ class TaskbarShellPage extends StatefulWidget {
   State<TaskbarShellPage> createState() => _TaskbarShellPageState();
 }
 
-class _TaskbarShellPageState extends State<TaskbarShellPage> {
+/// Pure immutable geometry snapshot for a single frame of the iOS 27
+/// floating-capsule <-> edge-docked Liquid Glass morph animation.
+class DockMorphGeometry {
+  const DockMorphGeometry({
+    required this.progress,
+    required this.barLeft,
+    required this.barWidth,
+    required this.barBottom,
+    required this.barHeight,
+    required this.topRadius,
+    required this.bottomRadius,
+    required this.edgeBleed,
+    required this.horizontalPadding,
+    required this.viewportWidth,
+  });
+
+  factory DockMorphGeometry.resolve({
+    required double rawProgress,
+    required double viewportWidth,
+    required double floatingWidth,
+    required double floatingHeight,
+    required double floatingBottom,
+    required double floatingRadius,
+    required double dockedHeight,
+  }) {
+    final safeVw = math.max(1.0, viewportWidth);
+    final safeFloatW = floatingWidth.clamp(math.min(320.0, safeVw), safeVw);
+    final p = rawProgress.clamp(0.0, 1.0);
+
+    double smoothstep(double e0, double e1, double x) {
+      final t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+      return t * t * (3.0 - 2.0 * t);
+    }
+
+    // Horizontal spread from screen center to full monitor width, with subtle
+    // surface-tension pinch when the spring gently overshoots below 0 on retract.
+    final baseWidth = ui.lerpDouble(safeFloatW, safeVw, p) ?? safeFloatW;
+    final retractPinch = rawProgress < 0.0
+        ? rawProgress.clamp(-0.08, 0.0) * (safeVw - safeFloatW) * 0.07
+        : 0.0;
+    final minWidth = math.min(safeFloatW, safeVw) * 0.96;
+    final barWidth = (baseWidth + retractPinch).clamp(minWidth, safeVw);
+    final barLeft = ((safeVw - barWidth) * 0.5).clamp(0.0, safeVw);
+
+    // Bottom edge glides smoothly down onto the screen shelf slightly ahead of
+    // horizontal completion, with a subtle buoyant lift on retract landing.
+    final settleT = smoothstep(0.0, 0.82, p);
+    final liftBounce = (-rawProgress).clamp(0.0, 0.08) * 12.0;
+    final barBottom =
+        math.max(0.0, (ui.lerpDouble(floatingBottom, 0.0, settleT) ?? 0.0) + liftBounce);
+
+    // Height transitions smoothly between user capsule height and exact native
+    // taskbar work-area gap (e.g. 58 -> 48 logical px on Win11).
+    final minH = math.min(floatingHeight, dockedHeight);
+    final maxH = math.max(floatingHeight, dockedHeight);
+    final barHeight =
+        (ui.lerpDouble(floatingHeight, dockedHeight, p) ?? floatingHeight)
+            .clamp(math.max(36.0, minH - 1.5), maxH + 1.5)
+            .toDouble();
+
+    // Phased iOS 27 surface-tension corner flattening:
+    // - Bottom corners melt flat first as the droplet touches the screen floor.
+    // - Top corners soften organically as the spreading flanks meet the bezels.
+    final rawBottomR = floatingRadius * (1.0 - smoothstep(0.0, 0.78, p));
+    final rawTopR = floatingRadius * (1.0 - smoothstep(0.10, 0.96, p));
+    final bottomRadius = rawBottomR < 0.4 ? 0.0 : rawBottomR;
+    final topRadius = rawTopR < 0.4 ? 0.0 : rawTopR;
+
+    // Seamless bezel fusion at the final stretch of docking: bleed only the
+    // left, right, and bottom glass walls past the clipped viewport so those
+    // three edges merge invisibly into the monitor bezel while the top edge
+    // retains the full iOS 27 refractive bevel & specular hairline divider.
+    final edgeBleed = smoothstep(0.76, 1.0, p) * 22.0;
+    final horizontalPadding = ui.lerpDouble(14.0, 12.0, p) ?? 14.0;
+
+    return DockMorphGeometry(
+      progress: p,
+      barLeft: barLeft,
+      barWidth: barWidth,
+      barBottom: barBottom,
+      barHeight: barHeight,
+      topRadius: topRadius,
+      bottomRadius: bottomRadius,
+      edgeBleed: edgeBleed,
+      horizontalPadding: horizontalPadding,
+      viewportWidth: safeVw,
+    );
+  }
+
+  final double progress;
+  final double barLeft;
+  final double barWidth;
+  final double barBottom;
+  final double barHeight;
+  final double topRadius;
+  final double bottomRadius;
+  final double edgeBleed;
+  final double horizontalPadding;
+  final double viewportWidth;
+
+  double get barRight => barLeft + barWidth;
+  double get barTopFromBottom => barBottom + barHeight;
+
+  double get glassLeft => barLeft - edgeBleed;
+  double get glassRight => (viewportWidth - barRight) - edgeBleed;
+  double get glassBottom => barBottom - edgeBleed;
+  double get glassHeight => barHeight + edgeBleed;
+
+  LiquidShape get glassShape {
+    if (topRadius <= 0.0 && bottomRadius <= 0.0) {
+      return const LiquidRoundedRectangle(borderRadius: 0.0);
+    }
+    if ((topRadius - bottomRadius).abs() < 0.25) {
+      return LiquidRoundedSuperellipse(borderRadius: topRadius);
+    }
+    return LiquidVerticalRoundedSuperellipse(
+      topRadius: topRadius,
+      bottomRadius: bottomRadius,
+    );
+  }
+
+  OutlinedBorder get contentClipShape {
+    if (topRadius <= 0.0 && bottomRadius <= 0.0) {
+      return const RoundedRectangleBorder(borderRadius: BorderRadius.zero);
+    }
+    return RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.vertical(
+        top: Radius.circular(topRadius),
+        bottom: Radius.circular(bottomRadius),
+      ),
+    );
+  }
+
+  Rect visualRectInBottomZone(double bottomZoneHeight) {
+    final top = (bottomZoneHeight - barBottom - barHeight)
+        .clamp(0.0, bottomZoneHeight);
+    return Rect.fromLTWH(barLeft, top, barWidth, barHeight);
+  }
+}
+
+class _TaskbarShellPageState extends State<TaskbarShellPage>
+    with SingleTickerProviderStateMixin {
   static const double _baseHeadroom = 640.0;
   static const double _menuGapAboveBar = 10.0;
   static const Duration _volumeAutoHideDelay = Duration(milliseconds: 1400);
 
+  // iOS 27 continuous interruptible springs:
+  // - Expand: fluid, low-bounce wetting spread into the monitor bottom strip.
+  // - Retract: crisp droplet surface-tension pull-in with subtle elastic settle.
+  static final SpringDescription _dockExpandSpring =
+      SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 420),
+    bounce: 0.05,
+  );
+  static final SpringDescription _dockRetractSpring =
+      SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 380),
+    bounce: 0.14,
+  );
+
   BackdropInfo _backdrop = const BackdropInfo();
   BackdropInfo _overlayBackdrop = const BackdropInfo();
   final ValueNotifier<int> _overlayRevision = ValueNotifier<int>(0);
+  late DockStateInfo _dockState =
+      widget.initialDockState ?? const DockStateInfo();
+  late bool _isDocked = widget.initialDockState?.isDocked ?? false;
+  late final AnimationController _dockMorphCtrl;
+  bool _dockMorphNotifiedActive = false;
   late List<AppWindowItem> _windows = widget.initialWindows;
   late SystemStatus _systemStatus = widget.initialSystemStatus;
   late ControlCenterState _controlState = widget.initialControlCenterState;
@@ -280,16 +453,193 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
   StreamSubscription<StartMenuData>? _startUpdatedSub;
   StreamSubscription<List<TrayIconItem>>? _trayIconsSub;
   StreamSubscription<EverythingSearchResponse>? _everythingSearchSub;
+  StreamSubscription<DockStateInfo>? _dockStateSub;
   Timer? _pollTimer;
   Timer? _clockTimer;
+
+  double get _effectiveDockedHeight =>
+      _dockState.dockedHeight > 24.0 ? _dockState.dockedHeight : 48.0;
+
+  double _resolveFloatingWidth(double viewportWidth) {
+    final safeVw = math.max(1.0, viewportWidth);
+    if (_dockState.floatingWidth > 200.0) {
+      return _dockState.floatingWidth.clamp(math.min(320.0, safeVw), safeVw);
+    }
+    if (widget.tuning.autoWidth) {
+      return (safeVw - 160.0).clamp(math.min(860.0, safeVw), math.min(1460.0, safeVw));
+    }
+    final maxW = math.max(math.min(680.0, safeVw), safeVw - 24.0);
+    return widget.tuning.capsuleWidth.clamp(math.min(680.0, safeVw), maxW);
+  }
+
+  double _resolveBottomZoneHeight() {
+    final floatingTop =
+        widget.tuning.capsuleHeight + widget.tuning.bottomMargin;
+    final computed = math.max(floatingTop, _effectiveDockedHeight);
+    if (_dockState.bottomZoneHeight > 24.0) {
+      return math.max(_dockState.bottomZoneHeight, computed);
+    }
+    return computed;
+  }
+
+  DockMorphGeometry _resolveCurrentMorphGeometry(double viewportWidth) {
+    return DockMorphGeometry.resolve(
+      rawProgress: _dockMorphCtrl.value,
+      viewportWidth: viewportWidth,
+      floatingWidth: _resolveFloatingWidth(viewportWidth),
+      floatingHeight: widget.tuning.capsuleHeight,
+      floatingBottom: widget.tuning.bottomMargin,
+      floatingRadius: widget.tuning.cornerRadius,
+      dockedHeight: _effectiveDockedHeight,
+    );
+  }
+
+  double get _currentVisualBarTopFromBottom {
+    final p = _dockMorphCtrl.value.clamp(0.0, 1.0);
+    final floatingTop =
+        widget.tuning.capsuleHeight + widget.tuning.bottomMargin;
+    return ui.lerpDouble(floatingTop, _effectiveDockedHeight, p) ?? floatingTop;
+  }
+
+  double get _currentPopupBottom =>
+      _currentVisualBarTopFromBottom + _menuGapAboveBar;
+
+  void _setNativeDockMorphActive(bool active) {
+    if (_dockMorphNotifiedActive == active) return;
+    _dockMorphNotifiedActive = active;
+    if (widget.enableNativeBridge) {
+      unawaited(NativeBridge.instance.setDockMorphActive(active));
+    }
+  }
+
+  void _handleDockMorphStatus(AnimationStatus status) {
+    if (status != AnimationStatus.completed &&
+        status != AnimationStatus.dismissed) {
+      return;
+    }
+    final target = _isDocked ? 1.0 : 0.0;
+    if ((_dockMorphCtrl.value - target).abs() <= 0.015) {
+      if (_dockMorphCtrl.value != target) {
+        _dockMorphCtrl.value = target;
+      }
+      _setNativeDockMorphActive(false);
+      _syncOpenOverlayAfterDockSettle();
+    }
+  }
+
+  void _syncOpenOverlayAfterDockSettle() {
+    final active = _activeOverlay;
+    if (active == null || !_overlayVisible || !widget.enableNativeBridge) {
+      return;
+    }
+    unawaited(
+      NativeBridge.instance
+          .setOverlayPanel(
+        left: active.left,
+        bottomOffset: _currentPopupBottom,
+        width: active.width,
+        height: active.height,
+        radius: active.radius,
+        requiredHeadroom: _baseHeadroom,
+        allowFocus: active.kind == _OverlayKind.winX ||
+            active.kind == _OverlayKind.startMenu ||
+            active.kind == _OverlayKind.everythingSearch,
+        captureFullStrip: active.kind == _OverlayKind.windowPreview,
+      )
+          .then((updated) {
+        if (mounted && updated != null) {
+          _applyBackdropFromNative(updated);
+        }
+      }),
+    );
+  }
+
+  void _applyDockState(DockStateInfo next) {
+    final targetDocked = widget.tuning.dockOnMaximize && next.isDocked;
+    final stateChanged = targetDocked != _isDocked;
+    final metricsChanged =
+        (next.floatingWidth - _dockState.floatingWidth).abs() > 0.5 ||
+            (next.dockedHeight - _dockState.dockedHeight).abs() > 0.5 ||
+            (next.bottomZoneHeight - _dockState.bottomZoneHeight).abs() > 0.5 ||
+            (next.monitorWidth - _dockState.monitorWidth).abs() > 0.5;
+
+    _dockState = next;
+    _isDocked = targetDocked;
+
+    if (metricsChanged || stateChanged) {
+      if (mounted) {
+        setState(() {});
+      }
+    }
+
+    final targetVal = targetDocked ? 1.0 : 0.0;
+    if (next.immediate) {
+      _dockMorphCtrl.stop();
+      _dockMorphCtrl.value = targetVal;
+      _setNativeDockMorphActive(false);
+      return;
+    }
+
+    if ((_dockMorphCtrl.value - targetVal).abs() < 0.002 &&
+        !_dockMorphCtrl.isAnimating) {
+      _dockMorphCtrl.value = targetVal;
+      _setNativeDockMorphActive(false);
+      return;
+    }
+
+    _tooltip.hideImmediate();
+    if (_isOverlayLogicallyOpen(_OverlayKind.windowPreview)) {
+      _closeOverlay(immediate: true);
+    }
+    _setNativeDockMorphActive(true);
+    final spring = targetDocked ? _dockExpandSpring : _dockRetractSpring;
+    _dockMorphCtrl.animateWith(
+      SpringSimulation(
+        spring,
+        _dockMorphCtrl.value,
+        targetVal,
+        _dockMorphCtrl.velocity,
+      ),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant TaskbarShellPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.tuning.dockOnMaximize != widget.tuning.dockOnMaximize) {
+      if (!widget.tuning.dockOnMaximize && _isDocked) {
+        _applyDockState(
+          DockStateInfo(
+            isDocked: false,
+            monitorWidth: _dockState.monitorWidth,
+            floatingWidth: _dockState.floatingWidth,
+            dockedHeight: _dockState.dockedHeight,
+            bottomZoneHeight: _dockState.bottomZoneHeight,
+            immediate: false,
+          ),
+        );
+      }
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    _dockMorphCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: _isDocked ? 1.0 : 0.0,
+    )..addStatusListener(_handleDockMorphStatus);
     _tooltip = NativeTooltipHelper(
       isEnabled: () =>
           widget.enableNativeBridge && widget.tuning.enableHoverTooltip,
     );
+    if (widget.dockStateStream != null) {
+      _dockStateSub = widget.dockStateStream!.listen((state) {
+        if (mounted) {
+          _applyDockState(state);
+        }
+      });
+    }
     if (widget.enableNativeBridge) {
       _initNative();
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -323,7 +673,16 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     }
 
     await _refreshBackdrop();
+    final initialDock = await NativeBridge.instance.getDockState();
+    if (mounted) {
+      _applyDockState(initialDock);
+    }
     await _refreshWindowsAndStatus();
+
+    _dockStateSub ??= NativeBridge.instance.onDockStateChanged.listen((state) {
+      if (!mounted) return;
+      _applyDockState(state);
+    });
 
     _winEventsSub = NativeBridge.instance.onWindowsChanged.listen((_) {
       _refreshWindowsAndStatus();
@@ -367,11 +726,12 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     _hotkeySub = NativeBridge.instance.onGlobalHotkey.listen((action) {
       if (!mounted) return;
       final vw = _lastViewportWidth;
+      final geom = _resolveCurrentMorphGeometry(vw);
       switch (action) {
         case 'winX':
           _toggleWinXMenu(vw * 0.5 - 110.0, vw);
         case 'quickSettings':
-          _toggleControlCenter(vw - 118.0, vw);
+          _toggleControlCenter(geom.barRight - 118.0, vw);
         case 'startMenu':
           _toggleStartMenu(vw);
         case 'search':
@@ -564,7 +924,10 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       a.iconAtlasRows != b.iconAtlasRows ||
       a.startMenuAtlasTextureId != b.startMenuAtlasTextureId ||
       a.startMenuAtlasCols != b.startMenuAtlasCols ||
-      a.startMenuAtlasRows != b.startMenuAtlasRows;
+      a.startMenuAtlasRows != b.startMenuAtlasRows ||
+      (a.floatingWidth - b.floatingWidth).abs() > 0.5 ||
+      (a.dockedHeight - b.dockedHeight).abs() > 0.5 ||
+      (a.bottomZoneHeight - b.bottomZoneHeight).abs() > 0.5;
 
   void _notifyOverlayChanged() {
     if (!mounted) return;
@@ -573,6 +936,23 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
 
   void _applyBackdropFromNative(BackdropInfo next, {bool updateOverlay = true}) {
     _overlayBackdrop = next;
+    if (next.floatingWidth > 0 || next.dockedHeight > 0) {
+      _dockState = DockStateInfo(
+        isDocked: _isDocked,
+        monitorWidth: next.monitorWidth > 0
+            ? next.monitorWidth
+            : _dockState.monitorWidth,
+        floatingWidth: next.floatingWidth > 0
+            ? next.floatingWidth
+            : _dockState.floatingWidth,
+        dockedHeight: next.dockedHeight > 0
+            ? next.dockedHeight
+            : _dockState.dockedHeight,
+        bottomZoneHeight: next.bottomZoneHeight > 0
+            ? next.bottomZoneHeight
+            : _dockState.bottomZoneHeight,
+      );
+    }
     if (_barBackdropChanged(_backdrop, next)) {
       if (mounted) {
         setState(() => _backdrop = next);
@@ -610,7 +990,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     final maxLeft =
         (_lastViewportWidth - nextWidth - 8.0).clamp(8.0, double.infinity);
     final nextLeft = (_lastTrayAnchorX - nextWidth * 0.5).clamp(8.0, maxLeft);
-    final bottomOffset = widget.tuning.capsuleHeight + _menuGapAboveBar;
+    final bottomOffset = _currentPopupBottom;
     if (widget.enableNativeBridge) {
       unawaited(
         NativeBridge.instance
@@ -692,7 +1072,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
         (nextLeft - active.left).abs() >= 1.0;
 
     if (sizeChanged && widget.enableNativeBridge) {
-      final bottomOffset = widget.tuning.capsuleHeight + _menuGapAboveBar;
+      final bottomOffset = _currentPopupBottom;
       unawaited(
         NativeBridge.instance
             .setOverlayPanel(
@@ -1024,8 +1404,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
         .clamp(40.0, _baseHeadroom - _menuGapAboveBar - 8.0)
         .ceilToDouble();
     final scaledRadius = (radius * scale).clamp(10.0, 34.0);
-    final barHeight = widget.tuning.capsuleHeight;
-    final bottomOffset = barHeight + _menuGapAboveBar;
+    final bottomOffset = _currentPopupBottom;
     final maxLeft = (viewportWidth - scaledW - 8.0).clamp(8.0, double.infinity);
     final left = (anchorX - scaledW * 0.5).clamp(8.0, maxLeft).roundToDouble();
 
@@ -1440,8 +1819,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     final popupW = (LiquidVolumePopup.popupWidth * scale).roundToDouble();
     final popupH = (LiquidVolumePopup.popupHeight * scale).roundToDouble();
     final popupRadius = LiquidVolumePopup.popupRadius * scale;
-    final barHeight = widget.tuning.capsuleHeight;
-    final bottomOffset = barHeight + _menuGapAboveBar;
+    final bottomOffset = _currentPopupBottom;
     final maxLeft = (viewportWidth - popupW - 8.0).clamp(8.0, double.infinity);
     final left = (anchorX - popupW * 0.5).clamp(8.0, maxLeft).roundToDouble();
 
@@ -1545,12 +1923,15 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     _startUpdatedSub?.cancel();
     _trayIconsSub?.cancel();
     _everythingSearchSub?.cancel();
+    _dockStateSub?.cancel();
     _pollTimer?.cancel();
     _clockTimer?.cancel();
     _volumeHideTimer?.cancel();
     _volumeOptimisticClearTimer?.cancel();
     _overlayCloseFallbackTimer?.cancel();
     _overlayRevision.dispose();
+    _dockMorphCtrl.removeStatusListener(_handleDockMorphStatus);
+    _dockMorphCtrl.dispose();
     _cancelPreviewTimers();
     _tooltip.dispose();
     super.dispose();
@@ -1559,9 +1940,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
   @override
   Widget build(BuildContext context) {
     final isDark = widget.tuning.isDarkGlass;
-    final barHeight = widget.tuning.capsuleHeight;
-    final barRadius = widget.tuning.cornerRadius;
-    final popupBottom = barHeight + _menuGapAboveBar;
+    final bottomZoneHeight = _resolveBottomZoneHeight();
 
     final barGlassSettings = widget.tuning.toBarSettings();
     final popupScale = widget.tuning.popupScale.clamp(0.75, 1.25);
@@ -1578,184 +1957,213 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           final volPopupH =
               (LiquidVolumePopup.popupHeight * popupScale).roundToDouble();
 
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              // Bottom floating taskbar capsule: live compact bar-only desktop
-              // capture sits strictly inside the bottom capsule height so idle
-              // Impeller frames never shade or composite the 640px menu headroom.
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                height: barHeight,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onTap: _closeOverlay,
-                  onSecondaryTapUp: (details) {
-                    _openTaskbarContextMenuAt(
-                      details.globalPosition.dx,
-                      viewportWidth,
-                    );
-                  },
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Positioned.fill(
-                        child: RepaintBoundary(
-                          child: LiquidBackdropLayer(
-                            backdrop: _backdrop,
-                            isDarkGlass: isDark,
-                          ),
-                        ),
-                      ),
-                      Positioned.fill(
-                        child: AdaptiveLiquidGlassLayer(
-                          settings: barGlassSettings,
-                          quality: GlassQuality.premium,
-                          blendAmount: 10.0,
-                          clipExpansion: EdgeInsets.zero,
-                          child: Stack(
-                            clipBehavior: Clip.none,
-                            children: [
-                              Positioned.fill(
-                                child: AdaptiveGlass.grouped(
-                                  quality: GlassQuality.premium,
-                                  shape: LiquidRoundedSuperellipse(
-                                    borderRadius: barRadius,
-                                  ),
-                                  child: const SizedBox.expand(),
-                                ),
-                              ),
-                              Positioned.fill(
-                                child: GlassGlow(
-                                  clipper: ShapeBorderClipper(
-                                    shape: LiquidRoundedSuperellipse(
-                                      borderRadius: barRadius,
-                                    ),
-                                  ),
-                                  glowColor: isDark
-                                      ? const Color(0x1AFFFFFF)
-                                      : const Color(0x20FFFFFF),
-                                  glowRadius: 1.1,
-                                  glowOnTapOnly: true,
-                                  hitTestBehavior: HitTestBehavior.translucent,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                    ),
-                                    child: _buildBarGlassStrip(
-                                      isDark,
-                                      viewportWidth,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
+          return AnimatedBuilder(
+            animation: _dockMorphCtrl,
+            builder: (context, backdropLayer) {
+              final geom = _resolveCurrentMorphGeometry(viewportWidth);
+              final popupBottom = geom.barTopFromBottom + _menuGapAboveBar;
 
-                      // Foreground left drag handle & crisp direct-rendered tray/clock
-                      Positioned.fill(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
-                          child: _buildBarForegroundChrome(
-                            isDark,
-                            viewportWidth,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-
-              // Active floating Liquid Glass overlay isolated via ValueNotifier
-              // so switching previews / popups never rebuilds the bottom taskbar
-              // glass capsule, icon strip, or hover lens indicator.
-              Positioned.fill(
-                child: ValueListenableBuilder<int>(
-                  valueListenable: _overlayRevision,
-                  builder: (context, _, _) {
-                    final activeOverlay = _activeOverlay;
-                    if (activeOverlay == null) {
-                      return const SizedBox.shrink();
-                    }
-                    final overlayTop =
-                        viewportHeight - popupBottom - activeOverlay.height;
-                    return Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Positioned(
-                          left: activeOverlay.left,
-                          bottom: popupBottom,
-                          width: activeOverlay.width,
-                          height: activeOverlay.height,
-                          child: IgnorePointer(
-                            ignoring: !_overlayVisible,
-                            child: LiquidPopupTransitionScope(
-                              visible: _overlayVisible,
-                              onDismissed: () =>
-                                  _onOverlayDismissed(activeOverlay.id),
-                              backdrop: _overlayBackdrop,
-                              popupLeft: activeOverlay.left,
-                              popupTop: overlayTop,
-                              child: _buildOverlayWidget(
-                                activeOverlay,
-                                isDark,
-                                viewportWidth,
-                                overlayTop,
-                                barGlassSettings,
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  // Bottom fixed-height morph zone: static full-width desktop
+                  // capture stays mounted in its own RepaintBoundary so live
+                  // refraction samples real desktop pixels around all 4 edges
+                  // with zero HWND/Magnifier resize during floating <-> docked
+                  // spring transitions.
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: bottomZoneHeight,
+                    child: ClipRect(
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          backdropLayer!,
+                          Positioned.fill(
+                            child: AdaptiveLiquidGlassLayer(
+                              settings: barGlassSettings,
+                              quality: GlassQuality.premium,
+                              blendAmount: 10.0,
+                              clipExpansion: EdgeInsets.zero,
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  Positioned(
+                                    left: geom.glassLeft,
+                                    right: geom.glassRight,
+                                    bottom: geom.glassBottom,
+                                    height: geom.glassHeight,
+                                    child: AdaptiveGlass.grouped(
+                                      quality: GlassQuality.premium,
+                                      shape: geom.glassShape,
+                                      child: const SizedBox.expand(),
+                                    ),
+                                  ),
+                                  Positioned(
+                                    left: geom.barLeft,
+                                    width: geom.barWidth,
+                                    bottom: geom.barBottom,
+                                    height: geom.barHeight,
+                                    child: GestureDetector(
+                                      behavior: HitTestBehavior.translucent,
+                                      onTap: _closeOverlay,
+                                      onSecondaryTapUp: (details) {
+                                        _openTaskbarContextMenuAt(
+                                          details.globalPosition.dx,
+                                          viewportWidth,
+                                        );
+                                      },
+                                      child: GlassGlow(
+                                        clipper: ShapeBorderClipper(
+                                          shape: geom.contentClipShape,
+                                        ),
+                                        glowColor: isDark
+                                            ? const Color(0x1AFFFFFF)
+                                            : const Color(0x20FFFFFF),
+                                        glowRadius: 1.1,
+                                        glowOnTapOnly: true,
+                                        hitTestBehavior:
+                                            HitTestBehavior.translucent,
+                                        child: Padding(
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: geom.horizontalPadding,
+                                          ),
+                                          child: _buildBarGlassStrip(
+                                            isDark,
+                                            viewportWidth,
+                                            geom.barHeight,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
-              ),
 
-              // Floating Liquid Glass volume popup above volume icon
-              if (_volumePopupMounted)
-                Positioned(
-                  left: _volumePopupLeft,
-                  bottom: popupBottom,
-                  width: volPopupW,
-                  height: volPopupH,
-                  child: ValueListenableBuilder<int>(
-                    valueListenable: _overlayRevision,
-                    builder: (context, _, _) => LiquidVolumePopup(
-                      visible: _volumePopupVisible,
-                      volume: _effectiveVolume,
-                      muted: _systemStatus.muted && _optimisticVolume == null,
-                      isDragging: _isDraggingVolumeSlider,
-                      isDarkGlass: isDark,
-                      glassSettings: barGlassSettings,
-                      backdrop: _overlayBackdrop,
-                      popupLeft: _volumePopupLeft,
-                      popupTop: viewportHeight - popupBottom - volPopupH,
-                      scale: popupScale,
-                      onScrollDelta: (delta) => _handleVolumeScroll(
-                        delta,
-                        _volumePopupLeft + volPopupW * 0.5,
-                        viewportWidth,
+                          // Foreground left drag handle & crisp direct-rendered
+                          // tray/clock aligned inside the animated bar bounds.
+                          Positioned(
+                            left: geom.barLeft,
+                            width: geom.barWidth,
+                            bottom: geom.barBottom,
+                            height: geom.barHeight,
+                            child: Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: geom.horizontalPadding,
+                              ),
+                              child: _buildBarForegroundChrome(
+                                isDark,
+                                viewportWidth,
+                                geom.barHeight,
+                                allowDrag: !_isDocked,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      onDragStart: () {
-                        setState(() => _isDraggingVolumeSlider = true);
-                        _volumeHideTimer?.cancel();
-                      },
-                      onSliderChanged: _handleVolumeSliderChanged,
-                      onDragEnd: () {
-                        setState(() => _isDraggingVolumeSlider = false);
-                        _scheduleVolumePopupHide();
-                      },
-                      onDismissed: _onVolumePopupDismissed,
                     ),
                   ),
+
+                  // Active floating Liquid Glass overlay isolated via
+                  // ValueNotifier so switching previews / popups never rebuilds
+                  // the bottom taskbar glass capsule, icon strip, or hover lens.
+                  Positioned.fill(
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: _overlayRevision,
+                      builder: (context, _, _) {
+                        final activeOverlay = _activeOverlay;
+                        if (activeOverlay == null) {
+                          return const SizedBox.shrink();
+                        }
+                        final overlayTop =
+                            viewportHeight - popupBottom - activeOverlay.height;
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Positioned(
+                              left: activeOverlay.left,
+                              bottom: popupBottom,
+                              width: activeOverlay.width,
+                              height: activeOverlay.height,
+                              child: IgnorePointer(
+                                ignoring: !_overlayVisible,
+                                child: LiquidPopupTransitionScope(
+                                  visible: _overlayVisible,
+                                  onDismissed: () =>
+                                      _onOverlayDismissed(activeOverlay.id),
+                                  backdrop: _overlayBackdrop,
+                                  popupLeft: activeOverlay.left,
+                                  popupTop: overlayTop,
+                                  child: _buildOverlayWidget(
+                                    activeOverlay,
+                                    isDark,
+                                    viewportWidth,
+                                    overlayTop,
+                                    barGlassSettings,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+
+                  // Floating Liquid Glass volume popup above volume icon
+                  if (_volumePopupMounted)
+                    Positioned(
+                      left: _volumePopupLeft,
+                      bottom: popupBottom,
+                      width: volPopupW,
+                      height: volPopupH,
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _overlayRevision,
+                        builder: (context, _, _) => LiquidVolumePopup(
+                          visible: _volumePopupVisible,
+                          volume: _effectiveVolume,
+                          muted:
+                              _systemStatus.muted && _optimisticVolume == null,
+                          isDragging: _isDraggingVolumeSlider,
+                          isDarkGlass: isDark,
+                          glassSettings: barGlassSettings,
+                          backdrop: _overlayBackdrop,
+                          popupLeft: _volumePopupLeft,
+                          popupTop: viewportHeight - popupBottom - volPopupH,
+                          scale: popupScale,
+                          onScrollDelta: (delta) => _handleVolumeScroll(
+                            delta,
+                            _volumePopupLeft + volPopupW * 0.5,
+                            viewportWidth,
+                          ),
+                          onDragStart: () {
+                            setState(() => _isDraggingVolumeSlider = true);
+                            _volumeHideTimer?.cancel();
+                          },
+                          onSliderChanged: _handleVolumeSliderChanged,
+                          onDragEnd: () {
+                            setState(() => _isDraggingVolumeSlider = false);
+                            _scheduleVolumePopupHide();
+                          },
+                          onDismissed: _onVolumePopupDismissed,
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+            child: Positioned.fill(
+              child: RepaintBoundary(
+                child: LiquidBackdropLayer(
+                  backdrop: _backdrop,
+                  isDarkGlass: isDark,
                 ),
-            ],
+              ),
+            ),
           );
         },
       ),
@@ -2188,7 +2596,11 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     }
   }
 
-  Widget _buildBarGlassStrip(bool isDark, double viewportWidth) {
+  Widget _buildBarGlassStrip(
+    bool isDark,
+    double viewportWidth,
+    double effectiveBarHeight,
+  ) {
     return Row(
       children: [
         const Expanded(flex: 3, child: SizedBox.expand()),
@@ -2200,6 +2612,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
             windows: _windows,
             isDarkGlass: isDark,
             tuning: widget.tuning,
+            barHeightOverride: effectiveBarHeight,
             iconAtlasTextureId: _backdrop.iconAtlasTextureId,
             iconAtlasCols: _backdrop.iconAtlasCols,
             iconAtlasRows: _backdrop.iconAtlasRows,
@@ -2279,27 +2692,37 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     );
   }
 
-  Widget _buildBarForegroundChrome(bool isDark, double viewportWidth) {
+  Widget _buildBarForegroundChrome(
+    bool isDark,
+    double viewportWidth,
+    double effectiveBarHeight, {
+    required bool allowDrag,
+  }) {
     return Row(
       children: [
-        // Left breathing space: drag handle + double-click recenter (right-click opens Settings)
+        // Left breathing space: drag handle + double-click recenter when
+        // floating (right-click still opens Settings in both floating & docked).
         Expanded(
           flex: 3,
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
-            onPanStart: (_) {
-              _tooltip.hideImmediate();
-              _closeOverlay();
-              if (widget.enableNativeBridge) {
-                NativeBridge.instance.startWindowDrag();
-              }
-            },
-            onDoubleTap: () {
-              _closeOverlay();
-              if (widget.enableNativeBridge) {
-                NativeBridge.instance.recenterWindow();
-              }
-            },
+            onPanStart: allowDrag
+                ? (_) {
+                    _tooltip.hideImmediate();
+                    _closeOverlay();
+                    if (widget.enableNativeBridge) {
+                      NativeBridge.instance.startWindowDrag();
+                    }
+                  }
+                : null,
+            onDoubleTap: allowDrag
+                ? () {
+                    _closeOverlay();
+                    if (widget.enableNativeBridge) {
+                      NativeBridge.instance.recenterWindow();
+                    }
+                  }
+                : null,
             child: const SizedBox.expand(),
           ),
         ),
@@ -2324,6 +2747,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
                 volumeOverride: _optimisticVolume,
                 now: _now,
                 isDarkGlass: isDark,
+                barHeight: effectiveBarHeight,
                 onHoverTooltip: (text, anchorX) =>
                     _tooltip.requestShow(text, anchorX, isDark),
                 onHideTooltip: _tooltip.hideImmediate,

@@ -55,6 +55,7 @@ class LiquidTaskbarTabStrip extends StatefulWidget {
     required this.onLaunchNewInstance,
     required this.onShowWindowContextMenu,
     required this.onStartSecondaryTap,
+    this.barHeightOverride,
     this.onLaunchAppPath,
     this.onTapAppItem,
     this.onHoverAppItem,
@@ -73,6 +74,7 @@ class LiquidTaskbarTabStrip extends StatefulWidget {
   final List<AppWindowItem> windows;
   final bool isDarkGlass;
   final GlassTuningConfig tuning;
+  final double? barHeightOverride;
   final int iconAtlasTextureId;
   final int iconAtlasCols;
   final int iconAtlasRows;
@@ -122,10 +124,11 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
   int _teleportEpoch = 0;
 
   double get _slotWidth => widget.tuning.slotWidth;
-  double get _barHeight => widget.tuning.capsuleHeight;
-  double get _iconSize => widget.tuning.iconSize;
+  double get _barHeight => widget.barHeightOverride ?? widget.tuning.capsuleHeight;
+  double get _iconSize =>
+      math.min(widget.tuning.iconSize, _barHeight - 16.0).clamp(18.0, 32.0);
   double get _indicatorBorderRadius =>
-      (widget.tuning.cornerRadius - 4.0).clamp(10.0, 28.0);
+      (widget.tuning.cornerRadius - 4.0).clamp(10.0, (_barHeight * 0.44).clamp(12.0, 28.0));
   double get _magnification => widget.tuning.hoverMagnification;
   double get _pinchStrength => widget.tuning.lensPinchStrength;
 
@@ -894,7 +897,7 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
                 return Align(
                   alignment: Alignment.bottomCenter,
                   child: Padding(
-                    padding: const EdgeInsets.only(bottom: 5.5),
+                    padding: EdgeInsets.only(bottom: _barHeight < 46.0 ? 3.5 : 5.5),
                     child: isMulti
                         ? Row(
                             mainAxisSize: MainAxisSize.min,
@@ -959,7 +962,9 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
         final isRunningApp = win.isRunning;
         iconWidget = Center(
           child: Padding(
-            padding: EdgeInsets.only(bottom: isRunningApp ? 4 : 0),
+            padding: EdgeInsets.only(
+              bottom: isRunningApp ? (_barHeight < 46.0 ? 3.0 : 4.0) : 0.0,
+            ),
             child: _buildAppIcon(win),
           ),
         );

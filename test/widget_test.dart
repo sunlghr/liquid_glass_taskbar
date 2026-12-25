@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -296,6 +298,7 @@ void main() {
   test('GlassTuningConfig JSON round-trip and presets preserve values', () {
     const custom = GlassTuningConfig(
       autoWidth: false,
+      dockOnMaximize: false,
       capsuleWidth: 1240,
       capsuleHeight: 62,
       cornerRadius: 24,
@@ -318,6 +321,7 @@ void main() {
     );
     final restored = GlassTuningConfig.tryParseJson(custom.toJsonString());
     expect(restored.autoWidth, isFalse);
+    expect(restored.dockOnMaximize, isFalse);
     expect(restored.capsuleWidth, 1240);
     expect(restored.capsuleHeight, 62);
     expect(restored.cornerRadius, 24);
@@ -384,6 +388,7 @@ void main() {
     await tester.tap(find.text('胶囊与图标').first);
     await tester.pumpAndSettle();
     expect(find.text('胶囊尺寸'), findsOneWidget);
+    expect(find.text('最大化或分屏时自动平铺'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('呼出菜单大小'),
       200,
@@ -2410,5 +2415,193 @@ void main() {
     expect(vagrantRect.top, greaterThan(vHeaderRect.top));
     expect(vsFolderRect.top, greaterThan(vagrantRect.top));
     expect(vlcRect.top, greaterThan(vsFolderRect.top));
+  });
+
+  test('DockMorphGeometry resolves exact floating, phased mid-morph, and edge-fused docked shapes', () {
+    // 1. Resting floating capsule (p = 0.0)
+    final floating = DockMorphGeometry.resolve(
+      rawProgress: 0.0,
+      viewportWidth: 1920,
+      floatingWidth: 1180,
+      floatingHeight: 58,
+      floatingBottom: 10,
+      floatingRadius: 22,
+      dockedHeight: 48,
+    );
+    expect(floating.barWidth, closeTo(1180, 0.01));
+    expect(floating.barLeft, closeTo(370, 0.01));
+    expect(floating.barBottom, closeTo(10, 0.01));
+    expect(floating.barHeight, closeTo(58, 0.01));
+    expect(floating.topRadius, closeTo(22, 0.01));
+    expect(floating.bottomRadius, closeTo(22, 0.01));
+    expect(floating.edgeBleed, closeTo(0, 0.01));
+    expect(floating.glassShape, isA<LiquidRoundedSuperellipse>());
+
+    // 2. Mid-morph (p = 0.5): bottom corners flatten ahead of top corners
+    final mid = DockMorphGeometry.resolve(
+      rawProgress: 0.5,
+      viewportWidth: 1920,
+      floatingWidth: 1180,
+      floatingHeight: 58,
+      floatingBottom: 10,
+      floatingRadius: 22,
+      dockedHeight: 48,
+    );
+    expect(mid.barWidth, closeTo(1550, 0.5));
+    expect(mid.barLeft, closeTo((1920 - mid.barWidth) * 0.5, 0.01));
+    expect(mid.barHeight, closeTo(53, 0.01));
+    expect(mid.bottomRadius, lessThan(mid.topRadius));
+    expect(mid.glassShape, isA<LiquidVerticalRoundedSuperellipse>());
+
+    // 3. Resting docked bar (p = 1.0): full width, flush bottom, exact 48px
+    //    height, zero corner radius, bezel bleed active while top edge stays exact
+    final docked = DockMorphGeometry.resolve(
+      rawProgress: 1.0,
+      viewportWidth: 1920,
+      floatingWidth: 1180,
+      floatingHeight: 58,
+      floatingBottom: 10,
+      floatingRadius: 22,
+      dockedHeight: 48,
+    );
+    expect(docked.barLeft, closeTo(0, 0.01));
+    expect(docked.barWidth, closeTo(1920, 0.01));
+    expect(docked.barBottom, closeTo(0, 0.01));
+    expect(docked.barHeight, closeTo(48, 0.01));
+    expect(docked.topRadius, 0.0);
+    expect(docked.bottomRadius, 0.0);
+    expect(docked.edgeBleed, greaterThan(16.0));
+    expect(
+      docked.glassBottom + docked.glassHeight,
+      closeTo(docked.barTopFromBottom, 0.001),
+    );
+    expect(docked.glassShape, isA<LiquidRoundedRectangle>());
+  });
+
+  testWidgets(
+      'LiquidGlassTaskbarApp smoothly morphs between floating and full-width docked states with interruptible spring and aligned popups',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1920, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final dockCtrl = StreamController<DockStateInfo>.broadcast();
+    addTearDown(dockCtrl.close);
+
+    await tester.pumpWidget(
+      LiquidGlassTaskbarApp(
+        enableNativeBridge: false,
+        initialDockState: const DockStateInfo(
+          isDocked: false,
+          monitorWidth: 1920,
+          floatingWidth: 1180,
+          dockedHeight: 48,
+          bottomZoneHeight: 68,
+          immediate: true,
+        ),
+        dockStateStream: dockCtrl.stream,
+        initialWindows: [
+          AppWindowItem(
+            hwnd: 777,
+            title: 'Code',
+            exePath: r'C:\Apps\Code.exe',
+            isActive: true,
+            isMinimized: false,
+            iconPng: Uint8List(0),
+          ),
+        ],
+      ),
+    );
+    await tester.pump();
+
+    // Floating state: strip centered horizontally and elevated by 10px bottomMargin
+    final floatingStripRect =
+        tester.getRect(find.byType(LiquidTaskbarTabStrip));
+    final floatingTrayRect = tester.getRect(find.byType(SystemTrayArea));
+    expect(floatingStripRect.center.dx, closeTo(960, 2.0));
+    expect(floatingStripRect.height, closeTo(58, 0.5));
+    expect(floatingStripRect.bottom, closeTo(720 - 10, 0.5));
+    expect(floatingTrayRect.right, lessThan(1920 - 300));
+
+    // Trigger expand to docked (e.g. window maximized or snapped)
+    dockCtrl.add(
+      const DockStateInfo(
+        isDocked: true,
+        monitorWidth: 1920,
+        floatingWidth: 1180,
+        dockedHeight: 48,
+        bottomZoneHeight: 68,
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 140));
+
+    // Mid-morph: strip stays centered, tray glides rightward, height compresses
+    final midStripRect = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+    final midTrayRect = tester.getRect(find.byType(SystemTrayArea));
+    expect(midStripRect.center.dx, closeTo(960, 2.0));
+    expect(midTrayRect.right, greaterThan(floatingTrayRect.right + 40));
+    expect(midStripRect.height, lessThan(57.5));
+    expect(midStripRect.height, greaterThan(48.0));
+
+    // Settle into docked state
+    await tester.pumpAndSettle();
+    final dockedStripRect = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+    final dockedTrayRect = tester.getRect(find.byType(SystemTrayArea));
+    expect(dockedStripRect.center.dx, closeTo(960, 2.0));
+    expect(dockedStripRect.height, closeTo(48, 0.5));
+    expect(dockedStripRect.bottom, closeTo(720, 0.5));
+    expect(dockedTrayRect.right, greaterThan(1920 - 40));
+
+    // Context menu in docked state opens cleanly above the 48px docked bar
+    await tester.tapAt(const Offset(120, 700), buttons: kSecondaryMouseButton);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+    expect(find.byType(LiquidTaskbarContextMenu), findsOneWidget);
+    expect(
+      tester.getRect(find.byType(LiquidTaskbarContextMenu)).bottom,
+      lessThan(dockedStripRect.top),
+    );
+
+    // Trigger retract back to floating and interrupt mid-flight, then retract again
+    dockCtrl.add(
+      const DockStateInfo(
+        isDocked: false,
+        monitorWidth: 1920,
+        floatingWidth: 1180,
+        dockedHeight: 48,
+        bottomZoneHeight: 68,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    dockCtrl.add(
+      const DockStateInfo(
+        isDocked: true,
+        monitorWidth: 1920,
+        floatingWidth: 1180,
+        dockedHeight: 48,
+        bottomZoneHeight: 68,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 90));
+    dockCtrl.add(
+      const DockStateInfo(
+        isDocked: false,
+        monitorWidth: 1920,
+        floatingWidth: 1180,
+        dockedHeight: 48,
+        bottomZoneHeight: 68,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final retractedStripRect =
+        tester.getRect(find.byType(LiquidTaskbarTabStrip));
+    expect(retractedStripRect.height, closeTo(58, 0.5));
+    expect(retractedStripRect.bottom, closeTo(720 - 10, 0.5));
   });
 }
