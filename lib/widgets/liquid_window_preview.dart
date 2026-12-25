@@ -26,11 +26,11 @@ class WindowPreviewLayout {
   final int windowCount;
 
   static const double outerPad = 10.0;
-  static const double cardGap = 8.0;
-  static const double cardInnerPad = 6.0;
+  static const double cardGap = 12.0;
+  static const double cardInnerPad = 4.0;
   static const double headerHeight = 28.0;
   static const double headerThumbGap = 4.0;
-  static const double thumbWellInset = 2.0;
+  static const double thumbWellInset = 0.0;
   static const double panelRadius = 18.0;
 
   static const double singleCardWidth = 232.0;
@@ -386,6 +386,7 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
     bool isDark,
     Color fg,
   ) {
+    final isMultiWindow = windows.length > 1;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -398,6 +399,7 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
             width: layout.cardWidth,
             height: layout.cardHeight,
             isDark: isDark,
+            isMultiWindow: isMultiWindow,
             fg: fg,
             smallIcon: _buildWindowIcon(windows[i].iconSlot, 15.0, fg),
             placeholderIcon: _buildWindowIcon(windows[i].iconSlot, 32.0, fg),
@@ -449,6 +451,7 @@ class _WindowPreviewCard extends StatefulWidget {
     required this.width,
     required this.height,
     required this.isDark,
+    required this.isMultiWindow,
     required this.fg,
     required this.smallIcon,
     required this.placeholderIcon,
@@ -463,6 +466,7 @@ class _WindowPreviewCard extends StatefulWidget {
   final double width;
   final double height;
   final bool isDark;
+  final bool isMultiWindow;
   final Color fg;
   final Widget smallIcon;
   final Widget placeholderIcon;
@@ -486,36 +490,13 @@ class _WindowPreviewCardState extends State<_WindowPreviewCard> {
         ? widget.window.title.trim()
         : widget.fallbackAppName;
 
-    final cardFill = _hovered
+    // Single-window preview keeps zero inner box silhouette in all states;
+    // multi-window preview uses a borderless soft highlight wash only on hover.
+    final cardFill = (widget.isMultiWindow && _hovered)
         ? (isDark
-            ? Colors.white.withValues(alpha: 0.14)
-            : Colors.white.withValues(alpha: 0.36))
-        : isActive
-            ? (isDark
-                ? const Color(0xFF0A84FF).withValues(alpha: 0.12)
-                : const Color(0xFF0A84FF).withValues(alpha: 0.10))
-            : (isDark
-                ? Colors.white.withValues(alpha: 0.05)
-                : Colors.white.withValues(alpha: 0.16));
-
-    final borderColor = _hovered
-        ? (isActive
-            ? const Color(0xFF0A84FF).withValues(alpha: 0.62)
-            : (isDark
-                ? Colors.white.withValues(alpha: 0.28)
-                : Colors.white.withValues(alpha: 0.64)))
-        : isActive
-            ? const Color(0xFF0A84FF).withValues(alpha: 0.38)
-            : (isDark
-                ? Colors.white.withValues(alpha: 0.10)
-                : Colors.white.withValues(alpha: 0.28));
-
-    final wellFill = isDark
-        ? Colors.black.withValues(alpha: 0.24)
-        : Colors.black.withValues(alpha: 0.06);
-    final wellBorder = isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : Colors.black.withValues(alpha: 0.08);
+            ? Colors.white.withValues(alpha: 0.10)
+            : const Color(0xFF0F172A).withValues(alpha: 0.08))
+        : Colors.transparent;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -544,8 +525,7 @@ class _WindowPreviewCardState extends State<_WindowPreviewCard> {
             padding: const EdgeInsets.all(WindowPreviewLayout.cardInnerPad),
             decoration: BoxDecoration(
               color: cardFill,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: borderColor, width: 0.9),
+              borderRadius: BorderRadius.circular(10),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -557,6 +537,16 @@ class _WindowPreviewCardState extends State<_WindowPreviewCard> {
                   child: Row(
                     children: [
                       const SizedBox(width: 2),
+                      if (widget.isMultiWindow && isActive)
+                        Container(
+                          width: 3,
+                          height: 12,
+                          margin: const EdgeInsets.only(right: 5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0A84FF),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                        ),
                       widget.smallIcon,
                       const SizedBox(width: 6),
                       Expanded(
@@ -588,18 +578,11 @@ class _WindowPreviewCardState extends State<_WindowPreviewCard> {
                   ),
                 ),
                 const SizedBox(height: WindowPreviewLayout.headerThumbGap),
-                // Bottom recessed thumbnail well where live 60 FPS DWM
-                // thumbnail renders seamlessly.
+                // Clean undecorated area where live 60 FPS DWM thumbnail renders.
                 Expanded(
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: wellFill,
-                      borderRadius: BorderRadius.circular(7),
-                      border: Border.all(color: wellBorder, width: 0.7),
-                    ),
-                    alignment: Alignment.center,
+                  child: Center(
                     child: Opacity(
-                      opacity: 0.32,
+                      opacity: 0.18,
                       child: widget.placeholderIcon,
                     ),
                   ),
@@ -770,9 +753,7 @@ class _ClosePreviewButton extends StatelessWidget {
             decoration: BoxDecoration(
               color: hovered
                   ? const Color(0xFFE81123)
-                  : (isDark
-                      ? Colors.white.withValues(alpha: 0.08)
-                      : Colors.black.withValues(alpha: 0.06)),
+                  : Colors.transparent,
               borderRadius: BorderRadius.circular(6),
             ),
             child: Icon(

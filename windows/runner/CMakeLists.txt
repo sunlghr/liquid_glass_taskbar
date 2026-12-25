@@ -60,7 +60,9 @@ target_link_libraries(${BINARY_NAME} PRIVATE
   "imm32.lib"
   "ole32.lib"
   "oleaut32.lib"
+  "propsys.lib"
   "shell32.lib"
+  "shlwapi.lib"
 )
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 

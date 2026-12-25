@@ -48,6 +48,7 @@ class AppWindowItem {
     this.groupKey = '',
     this.appName = '',
     this.exePath = '',
+    this.aumid = '',
     this.isPinned = false,
     bool? isRunning,
     this.iconSlot = -1,
@@ -71,6 +72,7 @@ class AppWindowItem {
       groupKey: (map['groupKey'] as String?) ?? '',
       appName: (map['appName'] as String?) ?? '',
       exePath: (map['exePath'] as String?) ?? '',
+      aumid: (map['aumid'] as String?) ?? '',
       isActive: (map['isActive'] as bool?) ?? false,
       isMinimized: (map['isMinimized'] as bool?) ?? false,
       isPinned: (map['isPinned'] as bool?) ?? false,
@@ -87,6 +89,7 @@ class AppWindowItem {
   final String groupKey;
   final String appName;
   final String exePath;
+  final String aumid;
   final bool isActive;
   final bool isMinimized;
   final bool isPinned;
@@ -102,6 +105,7 @@ class AppWindowItem {
   String get effectiveGroupKey {
     if (groupKey.isNotEmpty) return groupKey;
     if (exePath.isNotEmpty) return 'exe:${exePath.toLowerCase()}';
+    if (aumid.isNotEmpty) return 'aumid:${aumid.toLowerCase()}';
     return 'hwnd:$hwnd';
   }
 
@@ -131,6 +135,7 @@ class AppWindowItem {
     String? groupKey,
     String? appName,
     String? exePath,
+    String? aumid,
     bool? isActive,
     bool? isMinimized,
     bool? isPinned,
@@ -145,6 +150,7 @@ class AppWindowItem {
       groupKey: groupKey ?? this.groupKey,
       appName: appName ?? this.appName,
       exePath: exePath ?? this.exePath,
+      aumid: aumid ?? this.aumid,
       isActive: isActive ?? this.isActive,
       isMinimized: isMinimized ?? this.isMinimized,
       isPinned: isPinned ?? this.isPinned,
@@ -161,6 +167,7 @@ class AppWindowItem {
         groupKey != other.groupKey ||
         appName != other.appName ||
         exePath != other.exePath ||
+        aumid != other.aumid ||
         isActive != other.isActive ||
         isMinimized != other.isMinimized ||
         isPinned != other.isPinned ||
@@ -478,54 +485,201 @@ class ControlCenterState {
 class StartMenuAppItem {
   const StartMenuAppItem({
     required this.name,
-    required this.shortcutPath,
+    this.shortcutPath = '',
+    this.id = '',
+    this.aumid = '',
+    this.launchType = 'win32',
     this.targetPath = '',
+    this.folderName = '',
+    this.folderGroupKey = '',
+    this.groupKey = '',
+    this.sortKey = '',
+    this.searchAliases = '',
     this.iconSlot = -1,
     this.installedTime = 0,
+    this.isRecentlyAdded = false,
+    this.isSystemApp = false,
+    this.isAuxiliary = false,
   });
 
   factory StartMenuAppItem.fromMap(Map<Object?, Object?> map) {
+    final shortcutPath = ((map['shortcutPath'] as String?) ?? '').trim();
+    final targetPath = ((map['targetPath'] as String?) ?? '').trim();
+    final aumid = ((map['aumid'] as String?) ?? '').trim();
+    var id = ((map['id'] as String?) ?? '').trim();
+    if (id.isEmpty) {
+      id = aumid.isNotEmpty
+          ? aumid
+          : (shortcutPath.isNotEmpty ? shortcutPath : targetPath);
+    }
+
+    var name = ((map['name'] as String?) ?? '').trim();
+    if (name.isEmpty) {
+      name = _fallbackNameFromPaths(
+        shortcutPath: shortcutPath,
+        targetPath: targetPath,
+        aumid: aumid,
+        id: id,
+      );
+    }
+
+    var launchType = ((map['launchType'] as String?) ?? '').trim().toLowerCase();
+    if (launchType.isEmpty) {
+      launchType = (aumid.isNotEmpty && shortcutPath.isEmpty && targetPath.isEmpty)
+          ? 'uwp'
+          : 'win32';
+    }
+
     return StartMenuAppItem(
-      name: (map['name'] as String?) ?? '',
-      shortcutPath: (map['shortcutPath'] as String?) ?? '',
-      targetPath: (map['targetPath'] as String?) ?? '',
+      id: id,
+      aumid: aumid,
+      name: name,
+      launchType: launchType,
+      shortcutPath: shortcutPath,
+      targetPath: targetPath,
+      folderName: ((map['folderName'] as String?) ?? '').trim(),
+      folderGroupKey: ((map['folderGroupKey'] as String?) ?? '').trim(),
+      groupKey: ((map['groupKey'] as String?) ?? '').trim(),
+      sortKey: ((map['sortKey'] as String?) ?? '').trim(),
+      searchAliases: ((map['searchAliases'] as String?) ?? '').trim(),
       iconSlot: (map['iconSlot'] as num?)?.toInt() ?? -1,
       installedTime: (map['installedTime'] as num?)?.toInt() ?? 0,
+      isRecentlyAdded: (map['isRecentlyAdded'] as bool?) ?? false,
+      isSystemApp: (map['isSystemApp'] as bool?) ?? false,
+      isAuxiliary: (map['isAuxiliary'] as bool?) ?? false,
     );
   }
 
+  static String _stemFromPath(String path) {
+    if (path.isEmpty) return '';
+    final sep = path.lastIndexOf(RegExp(r'[\\/]'));
+    final file = sep >= 0 ? path.substring(sep + 1) : path;
+    final dot = file.lastIndexOf('.');
+    return (dot > 0 ? file.substring(0, dot) : file).trim();
+  }
+
+  static String _fallbackNameFromPaths({
+    required String shortcutPath,
+    required String targetPath,
+    required String aumid,
+    required String id,
+  }) {
+    final lnkStem = _stemFromPath(shortcutPath);
+    if (lnkStem.isNotEmpty) return lnkStem;
+    final exeStem = _stemFromPath(targetPath);
+    if (exeStem.isNotEmpty) return exeStem;
+    if (aumid.isNotEmpty) {
+      final bang = aumid.lastIndexOf('!');
+      if (bang >= 0 && bang + 1 < aumid.length) {
+        final tail = aumid.substring(bang + 1).trim();
+        if (tail.isNotEmpty && tail.toLowerCase() != 'app') {
+          return tail;
+        }
+      }
+      return aumid;
+    }
+    return id;
+  }
+
+  final String id;
+  final String aumid;
   final String name;
+  final String launchType;
   final String shortcutPath;
   final String targetPath;
+  final String folderName;
+  final String folderGroupKey;
+  final String groupKey;
+  final String sortKey;
+  final String searchAliases;
   final int iconSlot;
 
-  /// Unix timestamp (seconds) when the app shortcut / binary was installed.
+  /// Unix timestamp (seconds) when the app shortcut / package was installed.
   final int installedTime;
+  final bool isRecentlyAdded;
+  final bool isSystemApp;
+  final bool isAuxiliary;
+
+  bool get hasLaunchTarget =>
+      aumid.isNotEmpty || shortcutPath.isNotEmpty || targetPath.isNotEmpty;
+
+  String get effectivePinId {
+    if (aumid.isNotEmpty) return aumid;
+    if (targetPath.isNotEmpty) return targetPath;
+    if (shortcutPath.isNotEmpty) return shortcutPath;
+    return id;
+  }
+
+  String get effectiveId => id.isNotEmpty ? id : effectivePinId;
+
+  String get effectiveLaunchPath =>
+      shortcutPath.isNotEmpty ? shortcutPath : targetPath;
+
+  String get executableStem =>
+      _stemFromPath(targetPath.isNotEmpty ? targetPath : shortcutPath);
+
+  /// Normalized `"#"` or `"A".."Z"` bucket key, falling back cleanly when
+  /// [groupKey] is omitted in legacy payloads or tests.
+  String get normalizedGroupKey => computeGroupKey(groupKey, name);
+
+  static String computeGroupKey(String rawGroupKey, String fallbackLabel) {
+    final cleaned = rawGroupKey.replaceAll('拼音', '').trim().toUpperCase();
+    if (cleaned.length == 1) {
+      final code = cleaned.codeUnitAt(0);
+      if (code >= 0x41 && code <= 0x5A) {
+        return cleaned;
+      }
+    }
+    if (cleaned == '#') return '#';
+    final trimmed = fallbackLabel.trim();
+    if (trimmed.isNotEmpty) {
+      final first = trimmed.codeUnitAt(0);
+      if (first >= 0x41 && first <= 0x5A) {
+        return String.fromCharCode(first);
+      }
+      if (first >= 0x61 && first <= 0x7A) {
+        return String.fromCharCode(first - 32);
+      }
+    }
+    return '#';
+  }
 }
 
 class StartMenuData {
   const StartMenuData({
     this.userName = 'Windows',
+    this.revision = 0,
+    this.isScanning = false,
     this.apps = const [],
+    this.recentApps = const [],
   });
 
   factory StartMenuData.fromMap(Map<Object?, Object?> map) {
-    final rawApps = map['apps'];
-    final apps = rawApps is List<Object?>
-        ? rawApps
-            .whereType<Map<Object?, Object?>>()
-            .map(StartMenuAppItem.fromMap)
-            .where((a) => a.name.isNotEmpty)
-            .toList(growable: false)
-        : const <StartMenuAppItem>[];
+    List<StartMenuAppItem> parseList(Object? raw) {
+      if (raw is! List<Object?>) return const <StartMenuAppItem>[];
+      return raw
+          .whereType<Map<Object?, Object?>>()
+          .map(StartMenuAppItem.fromMap)
+          .where((a) => a.name.isNotEmpty && a.hasLaunchTarget)
+          .toList(growable: false);
+    }
+
     return StartMenuData(
-      userName: (map['userName'] as String?) ?? 'Windows',
-      apps: apps,
+      userName: ((map['userName'] as String?) ?? 'Windows').trim().isNotEmpty
+          ? ((map['userName'] as String?) ?? 'Windows').trim()
+          : 'Windows',
+      revision: (map['revision'] as num?)?.toInt() ?? 0,
+      isScanning: (map['isScanning'] as bool?) ?? false,
+      apps: parseList(map['apps']),
+      recentApps: parseList(map['recentApps']),
     );
   }
 
   final String userName;
+  final int revision;
+  final bool isScanning;
   final List<StartMenuAppItem> apps;
+  final List<StartMenuAppItem> recentApps;
 }
 
 class EverythingStatus {
@@ -633,6 +787,9 @@ class BackdropInfo {
     this.iconAtlasTextureId = -1,
     this.iconAtlasCols = 16,
     this.iconAtlasRows = 16,
+    this.startMenuAtlasTextureId = -1,
+    this.startMenuAtlasCols = 24,
+    this.startMenuAtlasRows = 24,
     this.searchAtlasTextureId = -1,
     this.searchAtlasCols = 8,
     this.searchAtlasRows = 8,
@@ -657,6 +814,10 @@ class BackdropInfo {
       iconAtlasTextureId: (map['iconAtlasTextureId'] as num?)?.toInt() ?? -1,
       iconAtlasCols: (map['iconAtlasCols'] as num?)?.toInt() ?? 16,
       iconAtlasRows: (map['iconAtlasRows'] as num?)?.toInt() ?? 16,
+      startMenuAtlasTextureId:
+          (map['startMenuAtlasTextureId'] as num?)?.toInt() ?? -1,
+      startMenuAtlasCols: (map['startMenuAtlasCols'] as num?)?.toInt() ?? 24,
+      startMenuAtlasRows: (map['startMenuAtlasRows'] as num?)?.toInt() ?? 24,
       searchAtlasTextureId:
           (map['searchAtlasTextureId'] as num?)?.toInt() ?? -1,
       searchAtlasCols: (map['searchAtlasCols'] as num?)?.toInt() ?? 8,
@@ -681,6 +842,9 @@ class BackdropInfo {
   final int iconAtlasTextureId;
   final int iconAtlasCols;
   final int iconAtlasRows;
+  final int startMenuAtlasTextureId;
+  final int startMenuAtlasCols;
+  final int startMenuAtlasRows;
   final int searchAtlasTextureId;
   final int searchAtlasCols;
   final int searchAtlasRows;

@@ -38,6 +38,7 @@ class TaskbarShell {
   static constexpr UINT_PTR kOverlayRevealTimerId = 4007;
   static constexpr UINT_PTR kOverlayCloseFallbackTimerId = 4008;
   static constexpr UINT_PTR kOverlayRevealPresentTimerId = 4009;
+  static constexpr UINT_PTR kStartMenuRescanTimerId = 4010;
 
   static constexpr UINT kWmOverflowFallback = WM_APP + 12;
   static constexpr UINT kWmStatusUpdated = WM_APP + 13;
@@ -52,6 +53,8 @@ class TaskbarShell {
   static constexpr UINT kWmFirstFrameReady = WM_APP + 22;
   static constexpr UINT kWmCaptureBackendChanged = WM_APP + 23;
   static constexpr UINT kWmQueryCaptureMode = WM_APP + 24;
+  static constexpr UINT kWmShellNotify = WM_APP + 25;
+  static constexpr UINT kWmPackageCatalogChanged = WM_APP + 26;
 
   static constexpr WPARAM kHotkeyWinX = 1;
   static constexpr WPARAM kHotkeyQuickSettings = 2;
@@ -96,6 +99,7 @@ class TaskbarShell {
   void OnOverlayRevealTimer();
   void OnOverlayRevealPresentTimer();
   void OnOverlayCloseFallbackTimer();
+  void OnStartMenuRescanTimer();
   void OnOverflowFallbackMessage();
   void OnStatusUpdatedMessage();
   void OnDismissContextMenuMessage();
@@ -106,6 +110,8 @@ class TaskbarShell {
   void OnRevealFrameReadyMessage();
   void OnSearchResultsUpdatedMessage();
   void OnCaptureBackendChanged();
+  void OnShellChangeNotifyMessage(WPARAM wparam, LPARAM lparam);
+  void OnPackageCatalogChangedMessage();
   void OnSessionLockChanged(bool locked);
   void OnDisplayStateChanged(bool display_on);
   bool AllowWindowActivation() const { return overlay_allows_focus_; }
@@ -148,6 +154,14 @@ class TaskbarShell {
   static constexpr int kIconInnerPad = 2;
   static constexpr int kIconAtlasWidth = kIconAtlasCols * kIconCellSize;
   static constexpr int kIconAtlasHeight = kIconAtlasRows * kIconCellSize;
+  static constexpr int kStartMenuAtlasCols = 24;
+  static constexpr int kStartMenuAtlasRows = 24;
+  static constexpr int kStartMenuAtlasMaxSlots =
+      kStartMenuAtlasCols * kStartMenuAtlasRows;
+  static constexpr int kStartMenuAtlasWidth =
+      kStartMenuAtlasCols * kIconCellSize;
+  static constexpr int kStartMenuAtlasHeight =
+      kStartMenuAtlasRows * kIconCellSize;
   static constexpr size_t kIconAtlasPoolSize = 4;
 
   struct AtlasFrameBuffer {
@@ -190,9 +204,17 @@ class TaskbarShell {
   struct PinnedAppEntry {
     std::wstring exe_path;
     std::wstring exe_lower;
+    std::wstring aumid;
+    std::wstring aumid_lower;
+    std::wstring shortcut_path;
     std::wstring display_name;
     int64_t slot_key = 0;
     int icon_slot = -1;
+  };
+
+  struct StartMenuAtlasSlotInfo {
+    int slot = -1;
+    uint64_t thumb_id = 0;
   };
 
   struct CachedSystemStatus {
@@ -309,8 +331,14 @@ class TaskbarShell {
   void StartPanelWorker();
   void StopPanelWorker();
   void PanelWorkerLoop();
+  void StartStartMenuWorker();
+  void StopStartMenuWorker();
+  void StartMenuWorkerLoop();
+  void RegisterStartMenuWatchers();
+  void UnregisterStartMenuWatchers();
+  void ScheduleDebouncedStartMenuRescan();
   void QueueControlCenterRefresh();
-  void QueueStartMenuScan();
+  void QueueStartMenuScan(bool force_refresh = false);
   void QueueSetAudioDevice(const std::string& id);
   void QueueDisconnectWifi();
   void QueueSetWifiEnabled(bool enabled);
@@ -332,19 +360,36 @@ class TaskbarShell {
                                    const std::vector<uint8_t>& cell_rgba,
                                    bool is_new_slot);
   int AllocateIconAtlasSlot(int64_t hwnd_key);
+  bool InitStartMenuAtlas();
+  void ShutdownStartMenuAtlas();
+  void PublishStartMenuAtlas();
+  void ClearStartMenuAtlasSlot(int slot_index);
+  bool WriteStartMenuAtlasCell(int slot_index,
+                               const std::vector<uint8_t>& cell_rgba);
+  int AllocateStartMenuAtlasSlot(const std::wstring& key);
   int EnsureWindowIconSlot(HWND target_hwnd);
   int EnsurePinnedAppIconSlot(PinnedAppEntry* entry);
-  int EnsureStartAppIconSlot(const std::wstring& path_key,
-                             const std::wstring& icon_source_path);
   flutter::EncodableMap QueryControlCenterState();
-  flutter::EncodableMap QueryStartMenuApps();
+  flutter::EncodableMap QueryStartMenuApps(bool force_refresh = false);
+  flutter::EncodableMap BuildStartMenuPayload() const;
   void LoadPinnedApps();
   void SavePinnedApps() const;
   bool IsExePinned(const std::wstring& exe_lower) const;
+  bool IsAppPinned(const std::wstring& exe_lower,
+                   const std::wstring& aumid_lower) const;
   bool PinApp(int64_t hwnd_val,
               const std::string& exe_path_utf8,
-              const std::string& fallback_title_utf8);
-  bool UnpinApp(int64_t hwnd_val, const std::string& exe_path_utf8);
+              const std::string& fallback_title_utf8,
+              const std::string& aumid_utf8 = "",
+              const std::string& shortcut_path_utf8 = "");
+  bool UnpinApp(int64_t hwnd_val,
+                const std::string& exe_path_utf8,
+                const std::string& aumid_utf8 = "");
+  bool ActivateAppByAumid(const std::wstring& aumid);
+  void LaunchStartApp(const std::string& aumid_utf8,
+                      const std::string& shortcut_path_utf8,
+                      const std::string& target_path_utf8,
+                      const std::string& launch_type);
   void LaunchAppPath(const std::string& exe_path_utf8);
   void OpenWindowLocation(int64_t hwnd_val, const std::string& exe_path_utf8);
   bool RasterizeHiconToPrgba(HICON hicon,
@@ -507,26 +552,38 @@ class TaskbarShell {
   bool status_worker_stop_ = false;
   std::thread status_thread_;
 
+  // Dedicated 24x24 (576-slot) Start Menu icon atlas decoupled from the 16x16
+  // main taskbar atlas so large Start Menus never exhaust taskbar/tray slots.
+  int64_t start_menu_atlas_texture_id_ = -1;
+  std::shared_ptr<IconAtlasSharedState> start_menu_atlas_state_;
+  std::weak_ptr<IconAtlasSharedState>* start_menu_atlas_user_data_ = nullptr;
+  std::vector<uint8_t> start_menu_atlas_pixels_;
+  std::array<std::wstring, kStartMenuAtlasMaxSlots> start_menu_atlas_slot_key_{};
+  std::unordered_map<std::wstring, StartMenuAtlasSlotInfo>
+      start_menu_icon_slots_;
+  bool start_menu_atlas_dirty_ = false;
+
   std::unordered_map<int64_t, CachedIcon> icon_cache_;
   std::unordered_map<int64_t, CachedWindowMeta> window_meta_cache_;
-  std::unordered_map<std::wstring, int> start_app_icon_slots_;
   HPOWERNOTIFY power_notify_handle_ = nullptr;
   bool wts_registered_ = false;
   bool session_locked_ = false;
   bool display_off_ = false;
   std::atomic<bool> power_paused_{false};
-  int64_t next_start_slot_key_ = 500000;
+  ULONG sh_notify_id_ = 0;
+  int64_t start_menu_revision_ = 0;
   std::string cached_user_name_;
   std::vector<flutter::EncodableMap> cached_start_apps_cache_;
+  std::vector<flutter::EncodableMap> cached_recent_apps_cache_;
   ULONGLONG last_start_scan_ms_ = 0;
 
   // Dedicated off-thread MTA worker for Control Center (Core Audio / WLAN /
-  // Radios / Clash) and Start Menu scanning so the Win32 UI thread NEVER blocks.
+  // Radios / Clash) and WinRT PackageCatalog change notifications.
   std::mutex panel_mutex_;
   std::condition_variable panel_cv_;
   bool panel_worker_stop_ = false;
+  std::shared_ptr<std::atomic<bool>> panel_shutdown_flag_;
   bool pending_cc_refresh_ = false;
-  bool pending_start_scan_ = false;
   bool pending_disconnect_wifi_ = false;
   bool has_pending_wifi_toggle_ = false;
   bool pending_wifi_enabled_ = true;
@@ -536,9 +593,19 @@ class TaskbarShell {
   shell_panels::ClashHotkeyConfig clash_hotkey_cfg_{};
   std::string pending_audio_device_id_;
   shell_panels::ControlCenterSnapshot cached_cc_snapshot_{};
-  std::vector<shell_panels::StartMenuAppEntry> staged_start_apps_;
-  std::string staged_user_name_;
   std::thread panel_thread_;
+
+  // Dedicated STA (RO_INIT_SINGLETHREADED) worker for FOLDERID_AppsFolder
+  // enumeration, Pinyin collation, and IShellItemImageFactory icon extraction.
+  std::mutex start_menu_mutex_;
+  std::condition_variable start_menu_cv_;
+  bool start_menu_worker_stop_ = false;
+  bool pending_start_scan_ = false;
+  bool pending_start_force_refresh_ = false;
+  std::atomic<bool> start_menu_scanning_{false};
+  shell_panels::StartMenuScanResult staged_start_scan_{};
+  bool has_staged_start_scan_ = false;
+  std::thread start_menu_thread_;
 
   TrayProxy tray_proxy_;
   std::unordered_map<int64_t, std::pair<int, uint64_t>> tray_icon_slots_;

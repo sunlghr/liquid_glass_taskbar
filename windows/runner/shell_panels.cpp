@@ -9,17 +9,23 @@
 #include <objbase.h>
 
 #include "shell_panels.h"
+#include "json_value.h"
 
 #include <mmdeviceapi.h>
 #include <propsys.h>
+#include <propvarutil.h>
 #include <reason.h>
 #include <roapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
 #include <wincodec.h>
+#include <windows.applicationmodel.h>
 #include <windows.devices.radios.h>
 #include <windows.foundation.collections.h>
+#include <windows.globalization.collation.h>
+#include <windows.management.deployment.h>
 #include <winreg.h>
 #include <wlanapi.h>
 #include <wrl/client.h>
@@ -28,8 +34,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace shell_panels {
@@ -80,33 +89,89 @@ std::wstring ToLowerW(std::wstring s) {
   return s;
 }
 
-bool ShouldSkipDirectoryName(const std::wstring& lower_dir) {
-  static constexpr const wchar_t* kSkipDirs[] = {
-      L"administrative tools",
-      L"windows administrative tools",
-      L"maintenance",
-      L"accessibility",
-      L"ease of access",
-      L"startup",
-      L"windows kits",
-      L"windows software development kit",
-      L"启动",
-      L"系统工具",
-      L"管理工具",
-      L"维护",
-      L"轻松使用",
-      L"辅助功能",
-  };
-  for (const wchar_t* tok : kSkipDirs) {
-    if (lower_dir == tok || lower_dir.find(tok) != std::wstring::npos) {
-      return true;
-    }
+std::wstring TrimWideLocal(std::wstring s) {
+  while (!s.empty() && std::iswspace(s.front())) {
+    s.erase(s.begin());
   }
-  return false;
+  while (!s.empty() && std::iswspace(s.back())) {
+    s.pop_back();
+  }
+  return s;
 }
 
-bool ShouldSkipShortcutName(const std::wstring& lower_name) {
-  static constexpr const wchar_t* kSkipTokens[] = {
+std::string WideToUtf8Local(const std::wstring& wide) {
+  if (wide.empty()) return {};
+  const int len = WideCharToMultiByte(
+      CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0,
+      nullptr, nullptr);
+  if (len <= 0) return {};
+  std::string out(static_cast<size_t>(len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                      out.data(), len, nullptr, nullptr);
+  return out;
+}
+
+std::wstring Utf8ToWideLocal(const std::string& utf8) {
+  if (utf8.empty()) return {};
+  const int len = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (len <= 0) return {};
+  std::wstring out(static_cast<size_t>(len), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                      out.data(), len);
+  return out;
+}
+
+std::wstring ExtractFileStemW(const std::wstring& path) {
+  if (path.empty()) return {};
+  const size_t slash = path.find_last_of(L"\\/");
+  std::wstring fname =
+      (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+  const size_t dot = fname.find_last_of(L'.');
+  if (dot != std::wstring::npos && dot > 0) {
+    fname.erase(dot);
+  }
+  return TrimWideLocal(std::move(fname));
+}
+
+std::wstring ExtractFileExtLowerW(const std::wstring& path) {
+  if (path.empty()) return {};
+  const size_t slash = path.find_last_of(L"\\/");
+  const size_t dot = path.find_last_of(L'.');
+  if (dot == std::wstring::npos ||
+      (slash != std::wstring::npos && dot < slash)) {
+    return {};
+  }
+  return ToLowerW(path.substr(dot));
+}
+
+std::wstring ExtractFileNameLowerW(const std::wstring& path) {
+  if (path.empty()) return {};
+  const size_t slash = path.find_last_of(L"\\/");
+  return ToLowerW((slash == std::wstring::npos) ? path : path.substr(slash + 1));
+}
+
+std::wstring ExpandEnvPathW(const std::wstring& raw) {
+  if (raw.find(L'%') == std::wstring::npos) {
+    return raw;
+  }
+  wchar_t expanded[MAX_PATH * 4] = {};
+  const DWORD len =
+      ExpandEnvironmentStringsW(raw.c_str(), expanded, ARRAYSIZE(expanded));
+  if (len > 0 && len < ARRAYSIZE(expanded)) {
+    return std::wstring(expanded);
+  }
+  return raw;
+}
+
+bool IsAuxiliaryWin32Shortcut(const std::wstring& display_name,
+                              const std::wstring& shortcut_path,
+                              const std::wstring& target_path,
+                              const std::wstring& link_args) {
+  const std::wstring lower_name = ToLowerW(display_name);
+  const std::wstring lower_lnk_stem = ToLowerW(ExtractFileStemW(shortcut_path));
+
+  static constexpr const wchar_t* kAuxTokens[] = {
       L"uninstall",
       L"卸载",
       L"readme",
@@ -123,6 +188,7 @@ bool ShouldSkipShortcutName(const std::wstring& lower_name) {
       L"visit ",
       L"release notes",
       L"documentation",
+      L"module docs",
       L"文档",
       L"changelog",
       L"report a bug",
@@ -130,87 +196,46 @@ bool ShouldSkipShortcutName(const std::wstring& lower_name) {
       L"修复",
       L"updater",
       L"check for updates",
-      L"command prompt",
-      L"developer command",
-      L"developer powershell",
-      L"x64 native",
-      L"x86 native",
-      L"x64_x86",
-      L"x86_x64",
-      L"narrator",
-      L"讲述人",
-      L"magnifier",
-      L"放大镜",
-      L"on-screen keyboard",
-      L"屏幕键盘",
-      L"live captions",
-      L"实时字幕",
-      L"voice access",
-      L"语音访问",
-      L"speech recognition",
-      L"语音识别",
-      L"character map",
-      L"字符映射表",
-      L"steps recorder",
-      L"步骤记录器",
-      L"iscsi",
-      L"odbc",
-      L"defragment",
-      L"碎片整理",
-      L"disk cleanup",
-      L"磁盘清理",
-      L"component services",
-      L"组件服务",
-      L"local security",
-      L"本地安全策略",
-      L"print management",
-      L"resource monitor",
-      L"资源监视器",
-      L"performance monitor",
-      L"性能监视器",
-      L"windows memory",
-      L"内存诊断",
-      L"windows defender firewall",
-      L"高级安全",
-      L"recovery drive",
-      L"恢复驱动器",
-      L"system configuration",
-      L"系统配置",
-      L"system information",
-      L"系统信息",
-      L"windows fax",
-      L"传真和扫描",
-      L"remote desktop",
-      L"远程桌面",
-      L"quick assist",
-      L"快速助手",
+      L"追踪新版",
+      L"检查更新",
+      L"在线更新",
+      L"自动更新",
+      L"版本说明",
+      L"发行说明",
+      L"自述文件",
   };
-  for (const wchar_t* tok : kSkipTokens) {
-    if (lower_name.find(tok) != std::wstring::npos) {
+  for (const wchar_t* tok : kAuxTokens) {
+    if (lower_name.find(tok) != std::wstring::npos ||
+        (!lower_lnk_stem.empty() &&
+         lower_lnk_stem.find(tok) != std::wstring::npos)) {
       return true;
     }
   }
-  return false;
-}
 
-bool ShouldSkipTargetExe(const std::wstring& lower_target) {
-  const size_t slash = lower_target.find_last_of(L"\\/");
-  const std::wstring fname =
-      (slash == std::wstring::npos) ? lower_target : lower_target.substr(slash + 1);
-  if (fname.empty()) return true;
-  if (fname.find(L"unins") != std::wstring::npos ||
-      fname.find(L"uninstall") != std::wstring::npos) {
-    return true;
-  }
-  static constexpr const wchar_t* kStubExes[] = {
-      L"msiexec.exe", L"rundll32.exe", L"hh.exe",      L"cmd.exe",
-      L"conhost.exe", L"wscript.exe",  L"cscript.exe", L"regsvr32.exe",
-      L"schtasks.exe", L"werfault.exe", L"control.exe", L"explorer.exe",
-      L"mmc.exe",     L"powershell.exe",
+  const std::wstring target_ext = ExtractFileExtLowerW(target_path);
+  static constexpr const wchar_t* kDocExts[] = {
+      L".chm", L".txt", L".html", L".htm", L".pdf",
+      L".url", L".rtf", L".md",   L".hlp",
   };
-  for (const wchar_t* stub : kStubExes) {
-    if (fname == stub) {
+  for (const wchar_t* ext : kDocExts) {
+    if (target_ext == ext) {
       return true;
+    }
+  }
+
+  const std::wstring target_name = ExtractFileNameLowerW(target_path);
+  if (!target_name.empty()) {
+    if (target_name.find(L"unins") != std::wstring::npos ||
+        target_name.find(L"uninstall") != std::wstring::npos ||
+        target_name == L"hh.exe") {
+      return true;
+    }
+    if (target_name == L"msiexec.exe") {
+      const std::wstring args_lower = ToLowerW(link_args);
+      if (args_lower.find(L"/x") != std::wstring::npos ||
+          args_lower.find(L"-x") != std::wstring::npos) {
+        return true;
+      }
     }
   }
   return false;
@@ -227,6 +252,20 @@ int64_t FileTimeToUnixSeconds(const FILETIME& ft) {
   return static_cast<int64_t>((uli.QuadPart - kEpochDiff100Ns) / 10000000ULL);
 }
 
+int64_t WinRtDateTimeToUnixSeconds(int64_t universal_time_100ns) {
+  constexpr int64_t kEpochDiff100Ns = 116444736000000000LL;
+  if (universal_time_100ns <= kEpochDiff100Ns) {
+    return 0;
+  }
+  return (universal_time_100ns - kEpochDiff100Ns) / 10000000LL;
+}
+
+int64_t CurrentUnixSeconds() {
+  FILETIME ft{};
+  GetSystemTimeAsFileTime(&ft);
+  return FileTimeToUnixSeconds(ft);
+}
+
 bool HasVisibleIconPixels(const std::vector<uint8_t>& prgba) {
   if (prgba.size() < 4u) return false;
   int visible_count = 0;
@@ -240,6 +279,165 @@ bool HasVisibleIconPixels(const std::vector<uint8_t>& prgba) {
   return false;
 }
 
+bool ConvertWicSourceToPrgba(IWICImagingFactory* wic,
+                             IWICBitmapSource* source,
+                             int target_size,
+                             std::vector<uint8_t>* out_pixels) {
+  if (!wic || !source || !out_pixels || target_size <= 0) {
+    return false;
+  }
+  UINT src_w = 0;
+  UINT src_h = 0;
+  if (FAILED(source->GetSize(&src_w, &src_h)) || src_w == 0 || src_h == 0) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<IWICBitmapSource> scaled_source = source;
+  UINT scaled_w = src_w;
+  UINT scaled_h = src_h;
+  if (src_w != static_cast<UINT>(target_size) ||
+      src_h != static_cast<UINT>(target_size)) {
+    if (src_w == src_h) {
+      scaled_w = static_cast<UINT>(target_size);
+      scaled_h = static_cast<UINT>(target_size);
+    } else {
+      const double scale =
+          std::min(static_cast<double>(target_size) / src_w,
+                   static_cast<double>(target_size) / src_h);
+      scaled_w = std::max<UINT>(1u, static_cast<UINT>(src_w * scale + 0.5));
+      scaled_h = std::max<UINT>(1u, static_cast<UINT>(src_h * scale + 0.5));
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler ||
+        FAILED(scaler->Initialize(source, scaled_w, scaled_h,
+                                  WICBitmapInterpolationModeFant))) {
+      return false;
+    }
+    scaled_source = scaler;
+  }
+
+  const UINT scaled_stride = scaled_w * 4u;
+  const UINT scaled_bytes = scaled_stride * scaled_h;
+  std::vector<uint8_t> temp_pixels(scaled_bytes, uint8_t{0});
+
+  bool copied = false;
+  Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+  if (SUCCEEDED(wic->CreateFormatConverter(&converter)) && converter &&
+      SUCCEEDED(converter->Initialize(
+          scaled_source.Get(), GUID_WICPixelFormat32bppPRGBA,
+          WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) &&
+      SUCCEEDED(converter->CopyPixels(nullptr, scaled_stride, scaled_bytes,
+                                      temp_pixels.data()))) {
+    copied = true;
+  } else {
+    Microsoft::WRL::ComPtr<IWICFormatConverter> bgra_conv;
+    if (SUCCEEDED(wic->CreateFormatConverter(&bgra_conv)) && bgra_conv &&
+        SUCCEEDED(bgra_conv->Initialize(
+            scaled_source.Get(), GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0.0,
+            WICBitmapPaletteTypeCustom)) &&
+        SUCCEEDED(bgra_conv->CopyPixels(nullptr, scaled_stride, scaled_bytes,
+                                        temp_pixels.data()))) {
+      const size_t count =
+          static_cast<size_t>(scaled_w) * static_cast<size_t>(scaled_h);
+      uint8_t* p = temp_pixels.data();
+      for (size_t i = 0; i < count; ++i) {
+        const uint8_t b = p[0];
+        const uint8_t g = p[1];
+        const uint8_t r = p[2];
+        const uint8_t a = p[3];
+        p[0] =
+            static_cast<uint8_t>((static_cast<uint32_t>(r) * a + 127u) / 255u);
+        p[1] =
+            static_cast<uint8_t>((static_cast<uint32_t>(g) * a + 127u) / 255u);
+        p[2] =
+            static_cast<uint8_t>((static_cast<uint32_t>(b) * a + 127u) / 255u);
+        p[3] = a;
+        p += 4;
+      }
+      copied = true;
+    }
+  }
+
+  if (!copied) {
+    out_pixels->clear();
+    return false;
+  }
+
+  if (scaled_w == static_cast<UINT>(target_size) &&
+      scaled_h == static_cast<UINT>(target_size)) {
+    *out_pixels = std::move(temp_pixels);
+    return true;
+  }
+
+  // Center non-square bitmap inside target_size x target_size transparent canvas.
+  const UINT dst_stride = static_cast<UINT>(target_size) * 4u;
+  out_pixels->assign(static_cast<size_t>(dst_stride) * target_size, uint8_t{0});
+  const UINT off_x = (static_cast<UINT>(target_size) - scaled_w) / 2u;
+  const UINT off_y = (static_cast<UINT>(target_size) - scaled_h) / 2u;
+  for (UINT y = 0; y < scaled_h; ++y) {
+    const uint8_t* src_row = temp_pixels.data() + static_cast<size_t>(y) * scaled_stride;
+    uint8_t* dst_row = out_pixels->data() +
+                       static_cast<size_t>(off_y + y) * dst_stride +
+                       static_cast<size_t>(off_x) * 4u;
+    std::copy_n(src_row, scaled_stride, dst_row);
+  }
+  return true;
+}
+
+bool RasterizeHbitmapToPrgba(IWICImagingFactory* wic,
+                             HBITMAP hbitmap,
+                             int target_size,
+                             std::vector<uint8_t>* out_pixels) {
+  if (!wic || !hbitmap || !out_pixels || target_size <= 0) {
+    return false;
+  }
+  BITMAP bm{};
+  if (GetObjectW(hbitmap, sizeof(bm), &bm) == 0 || bm.bmWidth <= 0 ||
+      bm.bmHeight <= 0) {
+    return false;
+  }
+
+  // Inspect alpha channel via GetDIBits: IShellItemImageFactory returns
+  // straight (non-premultiplied) 32bpp BGRA for almost all Win32/UWP/MSIX
+  // items, and occasionally all-zero alpha for legacy 24bpp icons.
+  // NEVER use WICBitmapUsePremultipliedAlpha here (corrupts straight alpha).
+  bool has_nonzero_alpha = false;
+  HDC screen_dc = GetDC(nullptr);
+  if (screen_dc) {
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = bm.bmWidth;
+    bmi.bmiHeader.biHeight = -bm.bmHeight;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    std::vector<uint8_t> dib_bits(
+        static_cast<size_t>(bm.bmWidth) * static_cast<size_t>(bm.bmHeight) * 4u,
+        uint8_t{0});
+    if (GetDIBits(screen_dc, hbitmap, 0, static_cast<UINT>(bm.bmHeight),
+                  dib_bits.data(), &bmi, DIB_RGB_COLORS) > 0) {
+      for (size_t i = 3; i < dib_bits.size(); i += 4) {
+        if (dib_bits[i] != 0) {
+          has_nonzero_alpha = true;
+          break;
+        }
+      }
+    }
+    ReleaseDC(nullptr, screen_dc);
+  }
+
+  const WICBitmapAlphaChannelOption alpha_opt =
+      has_nonzero_alpha ? WICBitmapUseAlpha : WICBitmapIgnoreAlpha;
+  Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
+  if (FAILED(wic->CreateBitmapFromHBITMAP(hbitmap, nullptr, alpha_opt,
+                                          &bitmap)) ||
+      !bitmap) {
+    return false;
+  }
+  return ConvertWicSourceToPrgba(wic, bitmap.Get(), target_size, out_pixels);
+}
+
 bool RasterizeIconOffThread(IWICImagingFactory* wic,
                             HICON hicon,
                             int target_size,
@@ -251,56 +449,65 @@ bool RasterizeIconOffThread(IWICImagingFactory* wic,
   if (FAILED(wic->CreateBitmapFromHICON(hicon, &bitmap)) || !bitmap) {
     return false;
   }
-  Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
-  if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler) {
-    return false;
-  }
-  if (FAILED(scaler->Initialize(bitmap.Get(), static_cast<UINT>(target_size),
-                                static_cast<UINT>(target_size),
-                                WICBitmapInterpolationModeFant))) {
-    return false;
-  }
-  Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-  if (FAILED(wic->CreateFormatConverter(&converter)) || !converter) {
-    return false;
-  }
-  const UINT stride = static_cast<UINT>(target_size) * 4u;
-  const UINT buf_size = stride * static_cast<UINT>(target_size);
-  out_pixels->resize(buf_size);
+  return ConvertWicSourceToPrgba(wic, bitmap.Get(), target_size, out_pixels);
+}
 
-  if (SUCCEEDED(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPRGBA,
-                                      WICBitmapDitherTypeNone, nullptr, 0.0,
-                                      WICBitmapPaletteTypeCustom))) {
-    return SUCCEEDED(
-        converter->CopyPixels(nullptr, stride, buf_size, out_pixels->data()));
-  }
-
-  Microsoft::WRL::ComPtr<IWICFormatConverter> bgra_conv;
-  if (FAILED(wic->CreateFormatConverter(&bgra_conv)) || !bgra_conv ||
-      FAILED(bgra_conv->Initialize(scaler.Get(), GUID_WICPixelFormat32bppBGRA,
-                                   WICBitmapDitherTypeNone, nullptr, 0.0,
-                                   WICBitmapPaletteTypeCustom)) ||
-      FAILED(bgra_conv->CopyPixels(nullptr, stride, buf_size,
-                                   out_pixels->data()))) {
-    out_pixels->clear();
+bool ExtractShellItemIconPrgba(IShellItem* item,
+                               int icon_size,
+                               IWICImagingFactory* wic,
+                               const std::wstring& target_path,
+                               const std::wstring& shortcut_path,
+                               std::vector<uint8_t>* out_pixels) {
+  if (!wic || !out_pixels || icon_size <= 0) {
     return false;
   }
+  out_pixels->clear();
 
-  const size_t count =
-      static_cast<size_t>(target_size) * static_cast<size_t>(target_size);
-  uint8_t* p = out_pixels->data();
-  for (size_t i = 0; i < count; ++i) {
-    const uint8_t b = p[0];
-    const uint8_t g = p[1];
-    const uint8_t r = p[2];
-    const uint8_t a = p[3];
-    p[0] = static_cast<uint8_t>((static_cast<uint32_t>(r) * a + 127u) / 255u);
-    p[1] = static_cast<uint8_t>((static_cast<uint32_t>(g) * a + 127u) / 255u);
-    p[2] = static_cast<uint8_t>((static_cast<uint32_t>(b) * a + 127u) / 255u);
-    p[3] = a;
-    p += 4;
+  if (item) {
+    Microsoft::WRL::ComPtr<IShellItemImageFactory> img_factory;
+    if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&img_factory))) &&
+        img_factory) {
+      const SIZE req{icon_size, icon_size};
+      const SIIGBF attempts[2] = {
+          static_cast<SIIGBF>(SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY),
+          SIIGBF_BIGGERSIZEOK,
+      };
+      for (SIIGBF flags : attempts) {
+        HBITMAP hbmp = nullptr;
+        if (SUCCEEDED(img_factory->GetImage(req, flags, &hbmp)) && hbmp) {
+          std::vector<uint8_t> pixels;
+          const bool ok =
+              RasterizeHbitmapToPrgba(wic, hbmp, icon_size, &pixels);
+          DeleteObject(hbmp);
+          if (ok && HasVisibleIconPixels(pixels)) {
+            *out_pixels = std::move(pixels);
+            return true;
+          }
+        }
+      }
+    }
   }
-  return true;
+
+  // Fallback to SHGetFileInfoW for any Win32 target/shortcut whose shell
+  // image factory failed transiently.
+  const std::wstring* sources[2] = {&target_path, &shortcut_path};
+  for (const std::wstring* src : sources) {
+    if (!src || src->empty()) continue;
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(src->c_str(), 0, &sfi, sizeof(sfi),
+                       SHGFI_ICON | SHGFI_LARGEICON) &&
+        sfi.hIcon) {
+      std::vector<uint8_t> pixels;
+      const bool ok =
+          RasterizeIconOffThread(wic, sfi.hIcon, icon_size, &pixels);
+      DestroyIcon(sfi.hIcon);
+      if (ok && HasVisibleIconPixels(pixels)) {
+        *out_pixels = std::move(pixels);
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void QueryAudioDevices(std::vector<AudioDeviceInfo>* out_devices) {
@@ -435,119 +642,734 @@ void QueryWifiInfo(bool* out_available,
   WlanCloseHandle(wlan, nullptr);
 }
 
-void ScanShortcutsRecursive(const std::wstring& dir,
-                            int depth,
-                            std::unordered_set<std::wstring>* seen_names,
-                            std::unordered_set<std::wstring>* seen_targets,
-                            std::vector<StartMenuAppEntry>* out_apps) {
-  if (depth > 4 || dir.empty() || !seen_names || !seen_targets || !out_apps ||
-      out_apps->size() >= 140) {
-    return;
-  }
+struct StartMenuPropertyKeys {
+  PROPERTYKEY aumid{};
+  PROPERTYKEY host_env{};
+  PROPERTYKEY installed_by{};
+  PROPERTYKEY exclude_new_install{};
+  PROPERTYKEY best_shortcut{};
+  PROPERTYKEY pkg_family{};
+  PROPERTYKEY pkg_install_path{};
+  PROPERTYKEY suite_display_name{};
+  PROPERTYKEY link_target_path{};
+  PROPERTYKEY link_arguments{};
+  PROPERTYKEY thumbnail_cache_id{};
+};
 
-  WIN32_FIND_DATAW fd{};
-  HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-  if (h == INVALID_HANDLE_VALUE) {
-    return;
-  }
-
-  do {
-    const std::wstring fname(fd.cFileName);
-    if (fname == L"." || fname == L"..") {
-      continue;
-    }
-    const std::wstring full = dir + L"\\" + fname;
-    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-      if (!ShouldSkipDirectoryName(ToLowerW(fname))) {
-        ScanShortcutsRecursive(full, depth + 1, seen_names, seen_targets,
-                               out_apps);
+const StartMenuPropertyKeys& GetStartMenuPropertyKeys() {
+  static const StartMenuPropertyKeys keys = []() {
+    auto resolve = [](const wchar_t* name, PROPERTYKEY fallback) {
+      PROPERTYKEY out = fallback;
+      if (FAILED(PSGetPropertyKeyFromName(name, &out))) {
+        out = fallback;
       }
-      continue;
+      return out;
+    };
+    constexpr GUID kFmtAum = {
+        0x9F4C2855, 0x9F79, 0x4B39,
+        {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}};
+    constexpr GUID kFmtTile = {
+        0x86D40B4D, 0x9069, 0x443C,
+        {0x81, 0x9A, 0x2A, 0x54, 0x09, 0x0D, 0xCC, 0xEC}};
+    constexpr GUID kFmtLinkTarget = {
+        0xB9B4B3FC, 0x2B51, 0x4A42,
+        {0xB5, 0xD8, 0x32, 0x41, 0x46, 0xAF, 0xCF, 0x25}};
+    constexpr GUID kFmtLinkArgs = {
+        0x436F2667, 0x14E2, 0x4FEB,
+        {0xB3, 0x0A, 0x14, 0x6C, 0x53, 0xB5, 0xB6, 0x74}};
+    constexpr GUID kFmtThumb = {
+        0x446D16B1, 0x8DAD, 0x4870,
+        {0xA7, 0x48, 0x40, 0x2E, 0xA4, 0x3D, 0x78, 0x8C}};
+
+    StartMenuPropertyKeys k{};
+    k.aumid = resolve(L"System.AppUserModel.ID", PROPERTYKEY{kFmtAum, 5});
+    k.exclude_new_install = resolve(
+        L"System.AppUserModel.ExcludeFromShowInNewInstall",
+        PROPERTYKEY{kFmtAum, 8});
+    k.best_shortcut =
+        resolve(L"System.AppUserModel.BestShortcut", PROPERTYKEY{kFmtAum, 10});
+    k.host_env = resolve(L"System.AppUserModel.HostEnvironment",
+                         PROPERTYKEY{kFmtAum, 14});
+    k.pkg_install_path = resolve(L"System.AppUserModel.PackageInstallPath",
+                                 PROPERTYKEY{kFmtAum, 15});
+    k.pkg_family = resolve(L"System.AppUserModel.PackageFamilyName",
+                           PROPERTYKEY{kFmtAum, 17});
+    k.installed_by =
+        resolve(L"System.AppUserModel.InstalledBy", PROPERTYKEY{kFmtAum, 18});
+    // Verified PID 16 for System.Tile.SuiteDisplayName (PID 15 is BadgeLogoPath).
+    k.suite_display_name =
+        resolve(L"System.Tile.SuiteDisplayName", PROPERTYKEY{kFmtTile, 16});
+    k.link_target_path = resolve(L"System.Link.TargetParsingPath",
+                                 PROPERTYKEY{kFmtLinkTarget, 2});
+    k.link_arguments =
+        resolve(L"System.Link.Arguments", PROPERTYKEY{kFmtLinkArgs, 100});
+    k.thumbnail_cache_id =
+        resolve(L"System.ThumbnailCacheId", PROPERTYKEY{kFmtThumb, 100});
+    return k;
+  }();
+  return keys;
+}
+
+std::wstring ReadPropString(IPropertyStore* ps, const PROPERTYKEY& key) {
+  if (!ps) return {};
+  PROPVARIANT pv;
+  PropVariantInit(&pv);
+  std::wstring out;
+  if (SUCCEEDED(ps->GetValue(key, &pv))) {
+    if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+      out = pv.pwszVal;
+    } else if (pv.vt == VT_BSTR && pv.bstrVal) {
+      out = pv.bstrVal;
+    } else if (pv.vt != VT_EMPTY && pv.vt != VT_NULL) {
+      PWSTR alloc_str = nullptr;
+      if (SUCCEEDED(PropVariantToStringAlloc(pv, &alloc_str)) && alloc_str) {
+        out = alloc_str;
+        CoTaskMemFree(alloc_str);
+      }
     }
+    PropVariantClear(&pv);
+  }
+  return out;
+}
 
-    if (fname.size() <= 4) continue;
-    std::wstring ext = ToLowerW(fname.substr(fname.size() - 4));
-    if (ext != L".lnk") continue;
-
-    std::wstring stem = fname.substr(0, fname.size() - 4);
-    std::wstring stem_lower = ToLowerW(stem);
-    if (stem_lower.empty() || ShouldSkipShortcutName(stem_lower) ||
-        seen_names->find(stem_lower) != seen_names->end()) {
-      continue;
+uint32_t ReadPropUInt32(IPropertyStore* ps,
+                        const PROPERTYKEY& key,
+                        uint32_t fallback = 0) {
+  if (!ps) return fallback;
+  PROPVARIANT pv;
+  PropVariantInit(&pv);
+  uint32_t out = fallback;
+  if (SUCCEEDED(ps->GetValue(key, &pv))) {
+    switch (pv.vt) {
+      case VT_UI4:
+        out = pv.ulVal;
+        break;
+      case VT_I4:
+        out = pv.lVal >= 0 ? static_cast<uint32_t>(pv.lVal) : fallback;
+        break;
+      case VT_UI2:
+        out = pv.uiVal;
+        break;
+      case VT_I2:
+        out = pv.iVal >= 0 ? static_cast<uint32_t>(pv.iVal) : fallback;
+        break;
+      default:
+        break;
     }
+    PropVariantClear(&pv);
+  }
+  return out;
+}
 
-    std::wstring target_path;
-    Microsoft::WRL::ComPtr<IShellLinkW> link;
-    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr,
-                                   CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(&link))) &&
-        link) {
-      Microsoft::WRL::ComPtr<IPersistFile> pf;
-      if (SUCCEEDED(link.As(&pf)) && pf &&
-          SUCCEEDED(pf->Load(full.c_str(), STGM_READ))) {
-        wchar_t target_buf[MAX_PATH] = {};
-        if (SUCCEEDED(link->GetPath(target_buf, MAX_PATH, nullptr,
-                                    SLGP_RAWPATH)) &&
-            target_buf[0] != L'\0') {
-          wchar_t expanded[MAX_PATH * 2] = {};
-          DWORD exp_len =
-              ExpandEnvironmentStringsW(target_buf, expanded, ARRAYSIZE(expanded));
-          target_path = (exp_len > 0 && exp_len < ARRAYSIZE(expanded))
-                            ? std::wstring(expanded)
-                            : std::wstring(target_buf);
+uint64_t ReadPropUInt64(IPropertyStore* ps,
+                        const PROPERTYKEY& key,
+                        uint64_t fallback = 0) {
+  if (!ps) return fallback;
+  PROPVARIANT pv;
+  PropVariantInit(&pv);
+  uint64_t out = fallback;
+  if (SUCCEEDED(ps->GetValue(key, &pv))) {
+    if (pv.vt == VT_UI8) {
+      out = pv.uhVal.QuadPart;
+    } else if (pv.vt == VT_I8 && pv.hVal.QuadPart >= 0) {
+      out = static_cast<uint64_t>(pv.hVal.QuadPart);
+    }
+    PropVariantClear(&pv);
+  }
+  return out;
+}
+
+bool ReadPropBool(IPropertyStore* ps, const PROPERTYKEY& key) {
+  if (!ps) return false;
+  PROPVARIANT pv;
+  PropVariantInit(&pv);
+  bool out = false;
+  if (SUCCEEDED(ps->GetValue(key, &pv))) {
+    if (pv.vt == VT_BOOL) {
+      out = (pv.boolVal != VARIANT_FALSE);
+    } else if (pv.vt == VT_UI4) {
+      out = (pv.ulVal != 0);
+    } else if (pv.vt == VT_I4) {
+      out = (pv.lVal != 0);
+    }
+    PropVariantClear(&pv);
+  }
+  return out;
+}
+
+std::wstring ReadBestShortcutPath(IPropertyStore* ps, const PROPERTYKEY& key) {
+  if (!ps) return {};
+  PROPVARIANT pv;
+  PropVariantInit(&pv);
+  std::wstring out;
+  if (SUCCEEDED(ps->GetValue(key, &pv))) {
+    const uint8_t* pidl_bytes = nullptr;
+    size_t pidl_size = 0;
+    if (pv.vt == (VT_VECTOR | VT_UI1) && pv.caub.pElems && pv.caub.cElems > 0) {
+      pidl_bytes = pv.caub.pElems;
+      pidl_size = pv.caub.cElems;
+    } else if (pv.vt == VT_BLOB && pv.blob.pBlobData && pv.blob.cbSize > 0) {
+      pidl_bytes = pv.blob.pBlobData;
+      pidl_size = pv.blob.cbSize;
+    }
+    if (pidl_bytes && pidl_size >= sizeof(ITEMIDLIST)) {
+      wchar_t path_buf[MAX_PATH * 4] = {};
+      if (SHGetPathFromIDListEx(
+              reinterpret_cast<PCIDLIST_ABSOLUTE>(pidl_bytes), path_buf,
+              ARRAYSIZE(path_buf), GPFIDL_DEFAULT)) {
+        out = path_buf;
+      }
+    }
+    PropVariantClear(&pv);
+  }
+  return out;
+}
+
+struct PackagedAppMeta {
+  int64_t installed_sec = 0;
+  bool is_system_signature = false;
+};
+
+// Queries WinRT IPackageManager on an MTA thread (caller spawns an MTA thread
+// when calling from STA).
+std::unordered_map<std::wstring, PackagedAppMeta> QueryInstalledPackagesOnMta() {
+  std::unordered_map<std::wstring, PackagedAppMeta> result;
+  const HRESULT ro_hr = RoInitialize(RO_INIT_MULTITHREADED);
+  const bool need_uninit = SUCCEEDED(ro_hr);
+
+  using namespace ABI::Windows::ApplicationModel;
+  using namespace ABI::Windows::Foundation;
+  using namespace ABI::Windows::Foundation::Collections;
+  using namespace ABI::Windows::Management::Deployment;
+
+  Microsoft::WRL::ComPtr<IInspectable> insp;
+  Microsoft::WRL::Wrappers::HStringReference pm_class(
+      RuntimeClass_Windows_Management_Deployment_PackageManager);
+  if (SUCCEEDED(RoActivateInstance(pm_class.Get(), &insp)) && insp) {
+    Microsoft::WRL::ComPtr<IPackageManager> pm;
+    if (SUCCEEDED(insp.As(&pm)) && pm) {
+      Microsoft::WRL::ComPtr<IIterable<Package*>> iterable;
+      if (SUCCEEDED(pm->FindPackagesByUserSecurityId(nullptr, &iterable)) &&
+          iterable) {
+        Microsoft::WRL::ComPtr<IIterator<Package*>> iter;
+        if (SUCCEEDED(iterable->First(&iter)) && iter) {
+          boolean has_current = FALSE;
+          while (SUCCEEDED(iter->get_HasCurrent(&has_current)) && has_current) {
+            Microsoft::WRL::ComPtr<IPackage> pkg;
+            if (SUCCEEDED(iter->get_Current(&pkg)) && pkg) {
+              boolean is_framework = FALSE;
+              pkg->get_IsFramework(&is_framework);
+              if (!is_framework) {
+                Microsoft::WRL::ComPtr<IPackageId> pkg_id;
+                if (SUCCEEDED(pkg->get_Id(&pkg_id)) && pkg_id) {
+                  Microsoft::WRL::Wrappers::HString fam_hstr;
+                  if (SUCCEEDED(pkg_id->get_FamilyName(
+                          fam_hstr.GetAddressOf())) &&
+                      fam_hstr.IsValid()) {
+                    UINT32 fam_len = 0;
+                    const wchar_t* fam_ptr = fam_hstr.GetRawBuffer(&fam_len);
+                    if (fam_ptr && fam_len > 0) {
+                      std::wstring fam_lower =
+                          ToLowerW(std::wstring(fam_ptr, fam_len));
+                      PackagedAppMeta meta{};
+                      Microsoft::WRL::ComPtr<IPackage3> pkg3;
+                      if (SUCCEEDED(pkg.As(&pkg3)) && pkg3) {
+                        DateTime dt{};
+                        if (SUCCEEDED(pkg3->get_InstalledDate(&dt))) {
+                          meta.installed_sec =
+                              WinRtDateTimeToUnixSeconds(dt.UniversalTime);
+                        }
+                      }
+                      Microsoft::WRL::ComPtr<IPackage4> pkg4;
+                      if (SUCCEEDED(pkg.As(&pkg4)) && pkg4) {
+                        PackageSignatureKind sig = PackageSignatureKind_None;
+                        if (SUCCEEDED(pkg4->get_SignatureKind(&sig))) {
+                          meta.is_system_signature =
+                              (sig == PackageSignatureKind_System);
+                        }
+                      }
+                      auto it = result.find(fam_lower);
+                      if (it == result.end()) {
+                        result.emplace(std::move(fam_lower), meta);
+                      } else {
+                        it->second.is_system_signature =
+                            it->second.is_system_signature ||
+                            meta.is_system_signature;
+                        if (meta.installed_sec > 0 &&
+                            (it->second.installed_sec == 0 ||
+                             meta.installed_sec < it->second.installed_sec)) {
+                          it->second.installed_sec = meta.installed_sec;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            boolean moved = FALSE;
+            if (FAILED(iter->MoveNext(&moved)) || !moved) {
+              break;
+            }
+          }
         }
       }
     }
+  }
 
-    // Require an existing, launchable .exe target (filters out broken links,
-    // UWP stubs with empty paths, help/chm/url/txt files, and system wrappers).
-    if (target_path.size() <= 4) {
-      continue;
-    }
-    const std::wstring target_lower = ToLowerW(target_path);
-    if (target_lower.substr(target_lower.size() - 4) != L".exe") {
-      continue;
-    }
-    if (ShouldSkipTargetExe(target_lower)) {
-      continue;
-    }
-    const DWORD attrs = GetFileAttributesW(target_path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES ||
-        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-      continue;
-    }
-    if (seen_targets->find(target_lower) != seen_targets->end()) {
-      continue;
-    }
+  if (need_uninit) {
+    RoUninitialize();
+  }
+  return result;
+}
 
-    // Compute install timestamp from shortcut creation/write time (reflecting
-    // when the app was installed onto this machine).
-    int64_t ts_sec = std::max(FileTimeToUnixSeconds(fd.ftCreationTime),
-                              FileTimeToUnixSeconds(fd.ftLastWriteTime));
-    WIN32_FILE_ATTRIBUTE_DATA target_attr{};
-    if (GetFileAttributesExW(target_path.c_str(), GetFileExInfoStandard,
-                             &target_attr)) {
-      const int64_t exe_created =
-          FileTimeToUnixSeconds(target_attr.ftCreationTime);
-      if (exe_created > ts_sec) {
-        ts_sec = exe_created;
+// Loads preinstalled OS/OEM Store package family names from AppxAllUserStore
+// (verified readable at Medium IL without elevation).
+std::unordered_set<std::wstring> LoadPreinstalledAppxFamilies() {
+  std::unordered_set<std::wstring> families;
+  static constexpr const wchar_t* kSubkeys[] = {
+      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\"
+      L"AppxAllUserStore\\Applications",
+      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\"
+      L"AppxAllUserStore\\InboxApplications",
+  };
+  for (const wchar_t* subkey : kSubkeys) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0,
+                      KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS ||
+        !key) {
+      continue;
+    }
+    DWORD idx = 0;
+    wchar_t name_buf[512] = {};
+    for (;;) {
+      DWORD name_len = ARRAYSIZE(name_buf);
+      const LSTATUS st = RegEnumKeyExW(key, idx++, name_buf, &name_len, nullptr,
+                                       nullptr, nullptr, nullptr);
+      if (st == ERROR_NO_MORE_ITEMS) {
+        break;
+      }
+      if (st != ERROR_SUCCESS || name_len == 0) {
+        continue;
+      }
+      std::wstring full_lower = ToLowerW(std::wstring(name_buf, name_len));
+      families.insert(full_lower);
+      const size_t first_us = full_lower.find(L'_');
+      const size_t last_us = full_lower.rfind(L'_');
+      if (first_us != std::wstring::npos && last_us != std::wstring::npos &&
+          last_us > first_us && last_us + 1 < full_lower.size()) {
+        std::wstring fam =
+            full_lower.substr(0, first_us) + L"_" + full_lower.substr(last_us + 1);
+        families.insert(std::move(fam));
       }
     }
+    RegCloseKey(key);
+  }
+  return families;
+}
 
-    seen_names->insert(stem_lower);
-    seen_targets->insert(target_lower);
-    StartMenuAppEntry entry{};
-    entry.name = std::move(stem);
-    entry.shortcut_path = full;
-    entry.target_path = std::move(target_path);
-    entry.installed_time_sec = ts_sec;
-    out_apps->push_back(std::move(entry));
-    if (out_apps->size() >= 140) {
-      break;
+int64_t ParseUninstallInstallDate(const std::wstring& yyyymmdd) {
+  const std::wstring s = TrimWideLocal(yyyymmdd);
+  if (s.size() != 8) return 0;
+  for (wchar_t ch : s) {
+    if (ch < L'0' || ch > L'9') return 0;
+  }
+  const int year = (s[0] - L'0') * 1000 + (s[1] - L'0') * 100 +
+                   (s[2] - L'0') * 10 + (s[3] - L'0');
+  const int month = (s[4] - L'0') * 10 + (s[5] - L'0');
+  const int day = (s[6] - L'0') * 10 + (s[7] - L'0');
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 ||
+      day > 31) {
+    return 0;
+  }
+  SYSTEMTIME st{};
+  st.wYear = static_cast<WORD>(year);
+  st.wMonth = static_cast<WORD>(month);
+  st.wDay = static_cast<WORD>(day);
+  FILETIME ft{};
+  if (!SystemTimeToFileTime(&st, &ft)) {
+    return 0;
+  }
+  return FileTimeToUnixSeconds(ft);
+}
+
+std::wstring NormalizeRegPath(std::wstring raw) {
+  raw = TrimWideLocal(std::move(raw));
+  if (raw.size() >= 2 && raw.front() == L'"' && raw.back() == L'"') {
+    raw = raw.substr(1, raw.size() - 2);
+  }
+  const size_t comma = raw.rfind(L',');
+  if (comma != std::wstring::npos) {
+    bool digits_after = (comma + 1 < raw.size());
+    for (size_t i = comma + 1; i < raw.size(); ++i) {
+      if (i == comma + 1 && raw[i] == L'-') continue;
+      if (raw[i] < L'0' || raw[i] > L'9') {
+        digits_after = false;
+        break;
+      }
     }
-  } while (FindNextFileW(h, &fd));
+    if (digits_after) {
+      raw.erase(comma);
+    }
+  }
+  raw = TrimWideLocal(std::move(raw));
+  if (raw.size() >= 2 && raw.front() == L'"' && raw.back() == L'"') {
+    raw = raw.substr(1, raw.size() - 2);
+  }
+  while (raw.size() > 3 && (raw.back() == L'\\' || raw.back() == L'/')) {
+    raw.pop_back();
+  }
+  return ToLowerW(ExpandEnvPathW(raw));
+}
 
-  FindClose(h);
+struct UninstallDateIndex {
+  std::unordered_map<std::wstring, int64_t> by_name;
+  std::unordered_map<std::wstring, int64_t> by_icon_path;
+  std::vector<std::pair<std::wstring, int64_t>> install_locations;
+
+  int64_t Lookup(const std::wstring& display_name,
+                 const std::wstring& target_path) const {
+    int64_t best = 0;
+    auto consider = [&best](int64_t ts) {
+      if (ts > 0 && (best == 0 || ts < best)) {
+        best = ts;
+      }
+    };
+
+    const std::wstring name_low = ToLowerW(display_name);
+    if (!name_low.empty()) {
+      auto it = by_name.find(name_low);
+      if (it != by_name.end()) {
+        consider(it->second);
+      }
+    }
+    const std::wstring target_low = ToLowerW(target_path);
+    if (!target_low.empty()) {
+      auto it = by_icon_path.find(target_low);
+      if (it != by_icon_path.end()) {
+        consider(it->second);
+      }
+      for (const auto& loc : install_locations) {
+        if (target_low.size() > loc.first.size() + 1 &&
+            target_low.compare(0, loc.first.size(), loc.first) == 0 &&
+            (target_low[loc.first.size()] == L'\\' ||
+             target_low[loc.first.size()] == L'/')) {
+          consider(loc.second);
+        }
+      }
+    }
+    return best;
+  }
+};
+
+std::wstring ReadRegStringValue(HKEY key, const wchar_t* value_name) {
+  DWORD type = 0;
+  DWORD bytes = 0;
+  if (RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &bytes) !=
+          ERROR_SUCCESS ||
+      (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t) ||
+      bytes > 4096) {
+    return {};
+  }
+  std::wstring buf(bytes / sizeof(wchar_t), L'\0');
+  if (RegQueryValueExW(key, value_name, nullptr, &type,
+                       reinterpret_cast<BYTE*>(buf.data()), &bytes) !=
+      ERROR_SUCCESS) {
+    return {};
+  }
+  while (!buf.empty() && buf.back() == L'\0') {
+    buf.pop_back();
+  }
+  return buf;
+}
+
+UninstallDateIndex LoadUninstallInstallDates() {
+  UninstallDateIndex index{};
+  struct RootSpec {
+    HKEY root;
+    const wchar_t* subkey;
+    REGSAM flags;
+  };
+  static const RootSpec kRoots[] = {
+      {HKEY_LOCAL_MACHINE,
+       L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+       KEY_READ | KEY_WOW64_64KEY},
+      {HKEY_LOCAL_MACHINE,
+       L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+       KEY_READ | KEY_WOW64_64KEY},
+      {HKEY_CURRENT_USER,
+       L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_READ},
+  };
+
+  auto record_min = [](std::unordered_map<std::wstring, int64_t>* map,
+                       const std::wstring& k, int64_t ts) {
+    if (k.empty() || ts <= 0) return;
+    auto it = map->find(k);
+    if (it == map->end() || ts < it->second) {
+      (*map)[k] = ts;
+    }
+  };
+
+  std::unordered_map<std::wstring, int64_t> loc_map;
+  for (const auto& spec : kRoots) {
+    HKEY parent = nullptr;
+    if (RegOpenKeyExW(spec.root, spec.subkey, 0, spec.flags, &parent) !=
+            ERROR_SUCCESS ||
+        !parent) {
+      continue;
+    }
+    DWORD idx = 0;
+    wchar_t child_name[256] = {};
+    for (;;) {
+      DWORD child_len = ARRAYSIZE(child_name);
+      const LSTATUS st = RegEnumKeyExW(parent, idx++, child_name, &child_len,
+                                       nullptr, nullptr, nullptr, nullptr);
+      if (st == ERROR_NO_MORE_ITEMS) break;
+      if (st != ERROR_SUCCESS || child_len == 0) continue;
+
+      HKEY child = nullptr;
+      if (RegOpenKeyExW(parent, child_name, 0, spec.flags, &child) !=
+              ERROR_SUCCESS ||
+          !child) {
+        continue;
+      }
+      const int64_t ts =
+          ParseUninstallInstallDate(ReadRegStringValue(child, L"InstallDate"));
+      if (ts > 0) {
+        const std::wstring disp_name =
+            ToLowerW(TrimWideLocal(ReadRegStringValue(child, L"DisplayName")));
+        const std::wstring disp_icon =
+            NormalizeRegPath(ReadRegStringValue(child, L"DisplayIcon"));
+        const std::wstring inst_loc =
+            NormalizeRegPath(ReadRegStringValue(child, L"InstallLocation"));
+        record_min(&index.by_name, disp_name, ts);
+        record_min(&index.by_icon_path, disp_icon, ts);
+        if (inst_loc.size() >= 6) {
+          record_min(&loc_map, inst_loc, ts);
+        }
+      }
+      RegCloseKey(child);
+    }
+    RegCloseKey(parent);
+  }
+
+  index.install_locations.reserve(loc_map.size());
+  for (auto& kv : loc_map) {
+    index.install_locations.emplace_back(std::move(kv.first), kv.second);
+  }
+  return index;
+}
+
+std::wstring GetStartAppsHistoryPath() {
+  wchar_t local_app[MAX_PATH] = {};
+  const DWORD len =
+      GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, ARRAYSIZE(local_app));
+  std::wstring dir;
+  if (len > 0 && len < ARRAYSIZE(local_app)) {
+    dir = std::wstring(local_app, len) + L"\\LiquidGlassTaskbar";
+  } else {
+    dir = L".";
+  }
+  CreateDirectoryW(dir.c_str(), nullptr);
+  return dir + L"\\start_apps_history.json";
+}
+
+bool LoadStartAppsHistory(std::unordered_map<std::wstring, int64_t>* out_map) {
+  if (!out_map) return false;
+  out_map->clear();
+  const std::wstring path = GetStartAppsHistoryPath();
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
+      size.QuadPart > 2 * 1024 * 1024) {
+    CloseHandle(file);
+    return true;
+  }
+  std::string content(static_cast<size_t>(size.QuadPart), '\0');
+  DWORD read_bytes = 0;
+  const BOOL ok = ReadFile(file, content.data(),
+                           static_cast<DWORD>(content.size()), &read_bytes,
+                           nullptr);
+  CloseHandle(file);
+  if (!ok) {
+    return true;
+  }
+  content.resize(read_bytes);
+
+  lg_json::Value root;
+  if (!lg_json::Parse(content, &root) || !root.IsObject()) {
+    return true;
+  }
+  for (const auto& member : root.AsObject()) {
+    if (member.value.IsNumber()) {
+      const int64_t ts = static_cast<int64_t>(member.value.AsNumber(0.0));
+      if (ts > 0 && !member.key.empty()) {
+        (*out_map)[ToLowerW(Utf8ToWideLocal(member.key))] = ts;
+      }
+    }
+  }
+  return true;
+}
+
+void SaveStartAppsHistory(
+    const std::unordered_map<std::wstring, int64_t>& history) {
+  lg_json::Value obj = lg_json::Value::Object();
+  std::vector<std::pair<std::string, int64_t>> sorted_entries;
+  sorted_entries.reserve(history.size());
+  for (const auto& kv : history) {
+    if (!kv.first.empty() && kv.second > 0) {
+      sorted_entries.emplace_back(WideToUtf8Local(kv.first), kv.second);
+    }
+  }
+  std::sort(sorted_entries.begin(), sorted_entries.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (const auto& kv : sorted_entries) {
+    obj.Set(kv.first, lg_json::Value::Number(static_cast<double>(kv.second)));
+  }
+
+  const std::string json = lg_json::Serialize(obj, true) + "\n";
+  const std::wstring path = GetStartAppsHistoryPath();
+  const std::wstring tmp_path = path + L".tmp";
+  HANDLE file = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  DWORD written = 0;
+  const BOOL ok = WriteFile(file, json.data(), static_cast<DWORD>(json.size()),
+                            &written, nullptr);
+  CloseHandle(file);
+  if (!ok || written != json.size()) {
+    DeleteFileW(tmp_path.c_str());
+    return;
+  }
+  MoveFileExW(tmp_path.c_str(), path.c_str(),
+              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+class NativeCharacterGrouper {
+ public:
+  NativeCharacterGrouper() {
+    Microsoft::WRL::ComPtr<IInspectable> insp;
+    Microsoft::WRL::Wrappers::HStringReference cls(
+        RuntimeClass_Windows_Globalization_Collation_CharacterGroupings);
+    if (SUCCEEDED(RoActivateInstance(cls.Get(), &insp)) && insp) {
+      insp.As(&groupings_);
+    }
+  }
+
+  std::string LookupGroupKey(const std::wstring& text) const {
+    const std::wstring trimmed = TrimWideLocal(text);
+    if (trimmed.empty()) {
+      return "#";
+    }
+    if (groupings_) {
+      HSTRING_HEADER hdr{};
+      HSTRING hstr = nullptr;
+      if (SUCCEEDED(WindowsCreateStringReference(
+              trimmed.c_str(), static_cast<UINT32>(trimmed.size()), &hdr,
+              &hstr))) {
+        Microsoft::WRL::Wrappers::HString label;
+        if (SUCCEEDED(groupings_->Lookup(hstr, label.GetAddressOf())) &&
+            label.IsValid()) {
+          UINT32 len = 0;
+          const wchar_t* raw = label.GetRawBuffer(&len);
+          if (raw && len > 0) {
+            std::wstring s = TrimWideLocal(std::wstring(raw, len));
+            // Strip zh-CN "拼音" prefix (U+62FC U+97F3).
+            if (s.size() >= 2 && s[0] == L'\u62FC' && s[1] == L'\u97F3') {
+              s = TrimWideLocal(s.substr(2));
+            }
+            if (s.size() == 1) {
+              const wchar_t ch = s[0];
+              if (ch >= L'A' && ch <= L'Z') {
+                return std::string(1, static_cast<char>(ch));
+              }
+              if (ch >= L'a' && ch <= L'z') {
+                return std::string(1, static_cast<char>(ch - L'a' + L'A'));
+              }
+            }
+            return "#";
+          }
+        }
+      }
+    }
+    // Safe ASCII fallback if CharacterGroupings activation failed.
+    const wchar_t first = trimmed[0];
+    if (first >= L'A' && first <= L'Z') {
+      return std::string(1, static_cast<char>(first));
+    }
+    if (first >= L'a' && first <= L'z') {
+      return std::string(1, static_cast<char>(first - L'a' + L'A'));
+    }
+    return "#";
+  }
+
+  std::wstring BuildPinyinInitials(const std::wstring& text) const {
+    if (!groupings_ || text.empty()) {
+      return {};
+    }
+    bool has_cjk = false;
+    std::wstring initials;
+    initials.reserve(text.size());
+    for (wchar_t ch : text) {
+      if ((ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 0x3400 && ch <= 0x4DBF)) {
+        has_cjk = true;
+        const std::string g = LookupGroupKey(std::wstring(1, ch));
+        if (g.size() == 1 && g[0] >= 'A' && g[0] <= 'Z') {
+          initials.push_back(static_cast<wchar_t>(g[0] - 'A' + 'a'));
+        }
+      } else if ((ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
+                 (ch >= L'0' && ch <= L'9')) {
+        initials.push_back(static_cast<wchar_t>(std::towlower(ch)));
+      }
+    }
+    return has_cjk ? initials : std::wstring{};
+  }
+
+ private:
+  Microsoft::WRL::ComPtr<
+      ABI::Windows::Globalization::Collation::ICharacterGroupings>
+      groupings_;
+};
+
+int GroupKeyRank(const std::string& group_key) {
+  if (group_key.size() == 1 && group_key[0] >= 'A' && group_key[0] <= 'Z') {
+    return 1 + (group_key[0] - 'A');
+  }
+  return 0;
+}
+
+bool IsSystemWin32TargetPath(const std::wstring& target_path) {
+  if (target_path.empty()) return false;
+  wchar_t win_dir_buf[MAX_PATH] = {};
+  const UINT win_len = GetWindowsDirectoryW(win_dir_buf, ARRAYSIZE(win_dir_buf));
+  if (win_len == 0 || win_len >= ARRAYSIZE(win_dir_buf)) {
+    return false;
+  }
+  const std::wstring win_low = ToLowerW(std::wstring(win_dir_buf, win_len));
+  const std::wstring t_low = ToLowerW(target_path);
+  const std::wstring sys32 = win_low + L"\\system32\\";
+  const std::wstring syswow = win_low + L"\\syswow64\\";
+  if (t_low.rfind(sys32, 0) == 0 || t_low.rfind(syswow, 0) == 0 ||
+      t_low == win_low + L"\\explorer.exe" ||
+      t_low == win_low + L"\\regedit.exe") {
+    return true;
+  }
+  return false;
+}
+
+int64_t GetFileCreationUnixSeconds(const std::wstring& path) {
+  if (path.empty()) return 0;
+  WIN32_FILE_ATTRIBUTE_DATA attr{};
+  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr)) {
+    return 0;
+  }
+  return FileTimeToUnixSeconds(attr.ftCreationTime);
 }
 
 bool QueryEthernetConnected() {
@@ -1367,63 +2189,444 @@ bool InitiatePowerActionWithUpdates(bool restart, bool install_updates) {
   return reinterpret_cast<intptr_t>(r) > 32;
 }
 
-std::vector<StartMenuAppEntry> EnumerateStartMenuAppsWithIcons(int icon_size) {
-  std::vector<StartMenuAppEntry> apps;
-  std::unordered_set<std::wstring> seen;
-  std::unordered_set<std::wstring> seen_targets;
+bool ExtractAppsFolderIconPrgba(const std::wstring& aumid,
+                                int icon_size,
+                                IWICImagingFactory* wic,
+                                std::vector<uint8_t>* out_pixels) {
+  if (aumid.empty() || !wic || !out_pixels || icon_size <= 0) {
+    return false;
+  }
+  Microsoft::WRL::ComPtr<IShellItem> item;
+  if (FAILED(SHCreateItemInKnownFolder(FOLDERID_AppsFolder, 0, aumid.c_str(),
+                                       IID_PPV_ARGS(&item))) ||
+      !item) {
+    return false;
+  }
+  return ExtractShellItemIconPrgba(item.Get(), icon_size, wic, L"", L"",
+                                   out_pixels);
+}
 
-  auto scan_known = [&](REFKNOWNFOLDERID fid) {
-    PWSTR path = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(fid, 0, nullptr, &path)) && path) {
-      ScanShortcutsRecursive(std::wstring(path), 0, &seen, &seen_targets,
-                             &apps);
-      CoTaskMemFree(path);
-    }
-  };
+StartMenuScanResult EnumerateStartMenuAppsOnSta(int icon_size,
+                                                bool force_refresh,
+                                                StartMenuIconCache* icon_cache) {
+  StartMenuScanResult scan{};
+  scan.user_name = QueryCurrentUserName();
 
-  scan_known(FOLDERID_Programs);
-  scan_known(FOLDERID_CommonPrograms);
+  // Launch PackageManager WinRT enumeration asynchronously on an MTA helper
+  // thread while we load registry/history metadata on this STA thread.
+  std::unordered_map<std::wstring, PackagedAppMeta> pkg_meta;
+  std::thread pkg_thread(
+      [&pkg_meta]() { pkg_meta = QueryInstalledPackagesOnMta(); });
 
-  std::sort(apps.begin(), apps.end(),
-            [](const StartMenuAppEntry& a, const StartMenuAppEntry& b) {
-              return ToLowerW(a.name) < ToLowerW(b.name);
-            });
+  const auto preinstalled_families = LoadPreinstalledAppxFamilies();
+  const auto uninstall_dates = LoadUninstallInstallDates();
+  std::unordered_map<std::wstring, int64_t> history;
+  const bool history_existed = LoadStartAppsHistory(&history);
 
-  std::vector<StartMenuAppEntry> valid_apps;
-  valid_apps.reserve(apps.size());
+  pkg_thread.join();
 
   Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
-  if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
-      wic) {
-    for (auto& app : apps) {
-      bool icon_ok = false;
-      // Try target executable icon first (avoids generic shortcut overlay/blank
-      // icons), then fall back to the .lnk itself for custom-icon shortcuts.
-      const std::wstring* sources[2] = {&app.target_path, &app.shortcut_path};
-      for (const std::wstring* src : sources) {
-        if (!src || src->empty()) continue;
-        SHFILEINFOW sfi{};
-        if (SHGetFileInfoW(src->c_str(), 0, &sfi, sizeof(sfi),
-                           SHGFI_ICON | SHGFI_LARGEICON) &&
-            sfi.hIcon) {
-          std::vector<uint8_t> pixels;
-          const bool ok = RasterizeIconOffThread(wic.Get(), sfi.hIcon,
-                                                 icon_size, &pixels);
-          DestroyIcon(sfi.hIcon);
-          if (ok && HasVisibleIconPixels(pixels)) {
-            app.icon_prgba = std::move(pixels);
-            icon_ok = true;
-            break;
+  CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                   IID_PPV_ARGS(&wic));
+
+  const StartMenuPropertyKeys& keys = GetStartMenuPropertyKeys();
+  NativeCharacterGrouper grouper;
+
+  struct EnumeratedItem {
+    StartMenuAppEntry entry;
+    std::wstring pkg_family_lower;
+    std::wstring raw_suite_name;
+    bool exclude_from_new_install = false;
+  };
+
+  std::vector<EnumeratedItem> raw_items;
+  std::unordered_set<std::wstring> seen_ids;
+
+  Microsoft::WRL::ComPtr<IShellItem> apps_folder;
+  if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT,
+                                     nullptr, IID_PPV_ARGS(&apps_folder))) &&
+      apps_folder) {
+    Microsoft::WRL::ComPtr<IEnumShellItems> enum_items;
+    if (SUCCEEDED(apps_folder->BindToHandler(nullptr, BHID_EnumItems,
+                                             IID_PPV_ARGS(&enum_items))) &&
+        enum_items) {
+      Microsoft::WRL::ComPtr<IShellItem> item;
+      ULONG fetched = 0;
+      while (enum_items->Next(1, &item, &fetched) == S_OK && fetched == 1 &&
+             item) {
+        PWSTR raw_name = nullptr;
+        std::wstring display_name;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &raw_name)) &&
+            raw_name) {
+          display_name = TrimWideLocal(std::wstring(raw_name));
+          CoTaskMemFree(raw_name);
+        }
+
+        Microsoft::WRL::ComPtr<IShellItem2> item2;
+        Microsoft::WRL::ComPtr<IPropertyStore> ps;
+        if (SUCCEEDED(item.As(&item2)) && item2) {
+          item2->GetPropertyStore(GPS_BESTEFFORT, IID_PPV_ARGS(&ps));
+        }
+
+        std::wstring aumid = TrimWideLocal(ReadPropString(ps.Get(), keys.aumid));
+        const uint32_t host_env = ReadPropUInt32(ps.Get(), keys.host_env, 0);
+        const uint32_t installed_by =
+            ReadPropUInt32(ps.Get(), keys.installed_by, 0);
+        const bool exclude_new =
+            ReadPropBool(ps.Get(), keys.exclude_new_install);
+        std::wstring shortcut_path =
+            TrimWideLocal(ReadBestShortcutPath(ps.Get(), keys.best_shortcut));
+        std::wstring target_path = TrimWideLocal(
+            ExpandEnvPathW(ReadPropString(ps.Get(), keys.link_target_path)));
+        std::wstring link_args =
+            TrimWideLocal(ReadPropString(ps.Get(), keys.link_arguments));
+        std::wstring pkg_family =
+            TrimWideLocal(ReadPropString(ps.Get(), keys.pkg_family));
+        std::wstring pkg_install_path = TrimWideLocal(
+            ExpandEnvPathW(ReadPropString(ps.Get(), keys.pkg_install_path)));
+        std::wstring suite_name =
+            TrimWideLocal(ReadPropString(ps.Get(), keys.suite_display_name));
+        const uint64_t thumb_cache_id =
+            ReadPropUInt64(ps.Get(), keys.thumbnail_cache_id, 0);
+
+        if (display_name.empty()) {
+          if (!shortcut_path.empty()) {
+            display_name = ExtractFileStemW(shortcut_path);
+          } else if (!target_path.empty()) {
+            display_name = ExtractFileStemW(target_path);
+          } else if (!aumid.empty()) {
+            display_name = aumid;
           }
         }
-      }
-      if (icon_ok) {
-        valid_apps.push_back(std::move(app));
+        if (display_name.empty() ||
+            (aumid.empty() && shortcut_path.empty() && target_path.empty())) {
+          item.Reset();
+          continue;
+        }
+
+        std::wstring canonical_id =
+            !aumid.empty()
+                ? aumid
+                : (!shortcut_path.empty() ? shortcut_path : target_path);
+        const std::wstring id_lower = ToLowerW(canonical_id);
+        if (!seen_ids.insert(id_lower).second) {
+          item.Reset();
+          continue;
+        }
+
+        std::string launch_type;
+        if (host_env == 1) {
+          launch_type = "uwp";
+        } else if (host_env == 2) {
+          launch_type = "msix";
+        } else if (target_path.empty() && !aumid.empty() &&
+                   (shortcut_path.empty() ||
+                    ToLowerW(aumid).rfind(L"microsoft.windows.", 0) == 0)) {
+          launch_type = "shell";
+        } else {
+          launch_type = "win32";
+        }
+
+        const bool is_packaged = (host_env == 1 || host_env == 2);
+        const std::wstring pkg_family_lower = ToLowerW(pkg_family);
+        const bool is_auxiliary =
+            !is_packaged && IsAuxiliaryWin32Shortcut(
+                                display_name, shortcut_path, target_path,
+                                link_args);
+
+        bool is_system_app = (installed_by == 1);
+        int64_t computed_ts = 0;
+
+        if (is_packaged) {
+          if (pkg_family_lower.rfind(L"windows.", 0) == 0 ||
+              pkg_family_lower.rfind(L"microsoftwindows.", 0) == 0 ||
+              preinstalled_families.find(pkg_family_lower) !=
+                  preinstalled_families.end()) {
+            is_system_app = true;
+          }
+          auto pkg_it = pkg_meta.find(pkg_family_lower);
+          if (pkg_it != pkg_meta.end()) {
+            if (pkg_it->second.is_system_signature) {
+              is_system_app = true;
+            }
+            computed_ts = pkg_it->second.installed_sec;
+          }
+          if (computed_ts == 0 && !pkg_install_path.empty()) {
+            computed_ts = GetFileCreationUnixSeconds(pkg_install_path);
+          }
+        } else {
+          const std::wstring aumid_low = ToLowerW(aumid);
+          if (aumid_low.rfind(L"microsoft.windows.", 0) == 0 ||
+              IsSystemWin32TargetPath(target_path)) {
+            is_system_app = true;
+          }
+          // Win32: use BestShortcut .lnk ftCreationTime ONLY (never
+          // ftLastWriteTime and never exe.ftCreationTime), cross-checked with
+          // Uninstall registry InstallDate when strictly an earlier date.
+          const int64_t lnk_created = GetFileCreationUnixSeconds(shortcut_path);
+          const int64_t reg_date =
+              uninstall_dates.Lookup(display_name, target_path);
+          if (lnk_created > 0 && reg_date > 0) {
+            computed_ts =
+                (reg_date + 86400LL < lnk_created) ? reg_date : lnk_created;
+          } else if (lnk_created > 0) {
+            computed_ts = lnk_created;
+          } else {
+            computed_ts = reg_date;
+          }
+        }
+
+        // Icon extraction with in-memory (id_lower, thumbnail_cache_id) cache.
+        // NEVER drop an app if icon extraction fails (emit icon_prgba empty).
+        std::vector<uint8_t> icon_prgba;
+        bool reused_cache = false;
+        if (icon_cache) {
+          auto cit = icon_cache->find(id_lower);
+          if (cit != icon_cache->end() &&
+              cit->second.thumbnail_cache_id == thumb_cache_id &&
+              (!force_refresh || thumb_cache_id != 0)) {
+            if (cit->second.has_icon) {
+              icon_prgba = cit->second.prgba;
+              reused_cache = true;
+            }
+          }
+        }
+        if (!reused_cache) {
+          const bool got_icon =
+              wic && ExtractShellItemIconPrgba(
+                         item.Get(), icon_size, wic.Get(), target_path,
+                         shortcut_path, &icon_prgba);
+          if (icon_cache) {
+            StartMenuCachedIcon cached{};
+            cached.thumbnail_cache_id = thumb_cache_id;
+            cached.has_icon = got_icon;
+            if (got_icon) {
+              cached.prgba = icon_prgba;
+            }
+            (*icon_cache)[id_lower] = std::move(cached);
+          }
+        }
+
+        EnumeratedItem ei{};
+        ei.entry.id = std::move(canonical_id);
+        ei.entry.aumid = std::move(aumid);
+        ei.entry.name = std::move(display_name);
+        ei.entry.launch_type = std::move(launch_type);
+        ei.entry.shortcut_path = std::move(shortcut_path);
+        ei.entry.target_path = std::move(target_path);
+        ei.entry.folder_name = suite_name;
+        ei.entry.installed_time_sec = computed_ts;
+        ei.entry.is_system_app = is_system_app;
+        ei.entry.is_auxiliary = is_auxiliary;
+        ei.entry.thumbnail_cache_id = thumb_cache_id;
+        ei.entry.icon_prgba = std::move(icon_prgba);
+        ei.entry.icon_reused_from_cache = reused_cache;
+        ei.pkg_family_lower = pkg_family_lower;
+        ei.raw_suite_name = std::move(suite_name);
+        ei.exclude_from_new_install = exclude_new;
+        raw_items.push_back(std::move(ei));
+
+        item.Reset();
       }
     }
   }
-  return valid_apps;
+
+  // Deduplicate standalone Microsoft.Windows.AdministrativeTools when the
+  // "Windows 工具" / Administrative Tools folder already has child items.
+  bool has_admin_tools_children = false;
+  for (const auto& ei : raw_items) {
+    const std::wstring suite_low = ToLowerW(ei.raw_suite_name);
+    if (suite_low == L"windows 工具" || suite_low == L"windows tools" ||
+        suite_low == L"windows administrative tools" ||
+        suite_low == L"administrative tools") {
+      has_admin_tools_children = true;
+      break;
+    }
+  }
+  if (has_admin_tools_children) {
+    raw_items.erase(
+        std::remove_if(raw_items.begin(), raw_items.end(),
+                       [](const EnumeratedItem& ei) {
+                         return _wcsicmp(ei.entry.aumid.c_str(),
+                                         L"Microsoft.Windows.AdministrativeTools") ==
+                                0;
+                       }),
+        raw_items.end());
+  }
+
+  // Keep folderName ONLY when a folder has >= 2 non-auxiliary items; otherwise
+  // promote lone real apps (and clear orphaned auxiliary folder names).
+  std::unordered_map<std::wstring, int> folder_real_counts;
+  for (const auto& ei : raw_items) {
+    if (!ei.entry.folder_name.empty() && !ei.entry.is_auxiliary) {
+      ++folder_real_counts[ToLowerW(ei.entry.folder_name)];
+    }
+  }
+  for (auto& ei : raw_items) {
+    if (!ei.entry.folder_name.empty()) {
+      const auto it = folder_real_counts.find(ToLowerW(ei.entry.folder_name));
+      if (it == folder_real_counts.end() || it->second < 2) {
+        ei.entry.folder_name.clear();
+      }
+    }
+  }
+
+  // Reconcile install timestamps against persistent first-seen history so
+  // auto-updates never reset install dates.
+  const int64_t now_sec = CurrentUnixSeconds();
+  bool history_dirty = false;
+  std::unordered_set<std::wstring> active_id_keys;
+  active_id_keys.reserve(raw_items.size());
+
+  for (auto& ei : raw_items) {
+    const std::wstring id_low = ToLowerW(ei.entry.id);
+    active_id_keys.insert(id_low);
+    const int64_t computed = ei.entry.installed_time_sec;
+    auto hit = history.find(id_low);
+    if (hit != history.end() && hit->second > 0) {
+      if (computed > 0 && computed < hit->second) {
+        hit->second = computed;
+        history_dirty = true;
+      }
+      ei.entry.installed_time_sec = hit->second;
+    } else {
+      int64_t effective = computed;
+      if (history_existed && effective > now_sec) {
+        effective = now_sec;
+      }
+      if (effective > 0) {
+        history[id_low] = effective;
+        history_dirty = true;
+      }
+      ei.entry.installed_time_sec = effective;
+    }
+  }
+
+  if (raw_items.size() >= 10) {
+    for (auto it = history.begin(); it != history.end();) {
+      if (active_id_keys.find(it->first) == active_id_keys.end()) {
+        it = history.erase(it);
+        history_dirty = true;
+      } else {
+        ++it;
+      }
+    }
+    if (icon_cache) {
+      for (auto it = icon_cache->begin(); it != icon_cache->end();) {
+        if (active_id_keys.find(it->first) == active_id_keys.end()) {
+          it = icon_cache->erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+  if (history_dirty || (!history_existed && !history.empty())) {
+    SaveStartAppsHistory(history);
+  }
+
+  // Compute native zh-CN Pinyin groupKey, folderGroupKey + searchAliases.
+  for (auto& ei : raw_items) {
+    ei.entry.group_key = grouper.LookupGroupKey(ei.entry.name);
+    if (!ei.entry.folder_name.empty()) {
+      ei.entry.folder_group_key = grouper.LookupGroupKey(ei.entry.folder_name);
+    }
+
+    std::vector<std::wstring> aliases;
+    std::unordered_set<std::wstring> seen_alias;
+    const std::wstring name_low = ToLowerW(ei.entry.name);
+    seen_alias.insert(name_low);
+
+    auto add_alias = [&](const std::wstring& raw) {
+      const std::wstring trimmed = TrimWideLocal(raw);
+      if (trimmed.empty()) return;
+      const std::wstring low = ToLowerW(trimmed);
+      if (seen_alias.insert(low).second) {
+        aliases.push_back(trimmed);
+      }
+    };
+
+    add_alias(ExtractFileStemW(ei.entry.target_path));
+    add_alias(ExtractFileStemW(ei.entry.shortcut_path));
+    add_alias(ei.entry.folder_name);
+    add_alias(ei.raw_suite_name);
+    add_alias(grouper.BuildPinyinInitials(ei.entry.name));
+
+    std::wstring joined;
+    for (size_t i = 0; i < aliases.size(); ++i) {
+      if (i > 0) joined.push_back(L' ');
+      joined += aliases[i];
+    }
+    ei.entry.search_aliases = std::move(joined);
+  }
+
+  // Sort by (groupKeyRank, CompareStringEx(LOCALE_NAME_USER_DEFAULT, ...), id).
+  std::sort(raw_items.begin(), raw_items.end(),
+            [](const EnumeratedItem& a, const EnumeratedItem& b) {
+              const int ra = GroupKeyRank(a.entry.group_key);
+              const int rb = GroupKeyRank(b.entry.group_key);
+              if (ra != rb) return ra < rb;
+              const int cmp = CompareStringEx(
+                  LOCALE_NAME_USER_DEFAULT,
+                  NORM_IGNORECASE | SORT_DIGITSASNUMBERS, a.entry.name.c_str(),
+                  -1, b.entry.name.c_str(), -1, nullptr, nullptr, 0);
+              if (cmp == CSTR_LESS_THAN) return true;
+              if (cmp == CSTR_GREATER_THAN) return false;
+              return ToLowerW(a.entry.id) < ToLowerW(b.entry.id);
+            });
+
+  // Build backend-curated recentApps: installed within 30 days, !system, !aux,
+  // deduplicated by PackageFamilyName / suite name (max 1 per suite),
+  // sorted descending by installed_time_sec.
+  constexpr int64_t kRecentWindowSec = 30LL * 86400LL;
+  std::vector<size_t> recent_candidates;
+  for (size_t i = 0; i < raw_items.size(); ++i) {
+    const auto& ei = raw_items[i];
+    if (ei.entry.is_system_app || ei.entry.is_auxiliary ||
+        ei.exclude_from_new_install) {
+      continue;
+    }
+    const int64_t ts = ei.entry.installed_time_sec;
+    if (ts <= 0 || ts > now_sec + 300LL || (now_sec - ts) > kRecentWindowSec) {
+      continue;
+    }
+    recent_candidates.push_back(i);
+  }
+  std::sort(recent_candidates.begin(), recent_candidates.end(),
+            [&raw_items](size_t a, size_t b) {
+              const int64_t ta = raw_items[a].entry.installed_time_sec;
+              const int64_t tb = raw_items[b].entry.installed_time_sec;
+              if (ta != tb) return ta > tb;
+              return a < b;
+            });
+
+  std::unordered_set<std::wstring> seen_recent_suites;
+  for (size_t idx : recent_candidates) {
+    const auto& ei = raw_items[idx];
+    std::wstring suite_key;
+    if (!ei.pkg_family_lower.empty()) {
+      suite_key = L"pkg:" + ei.pkg_family_lower;
+    } else if (!ei.raw_suite_name.empty()) {
+      suite_key = L"suite:" + ToLowerW(ei.raw_suite_name);
+    } else {
+      suite_key = L"id:" + ToLowerW(ei.entry.id);
+    }
+    if (seen_recent_suites.insert(suite_key).second) {
+      raw_items[idx].entry.is_recently_added = true;
+      scan.recent_indices.push_back(idx);
+    }
+  }
+
+  scan.apps.reserve(raw_items.size());
+  for (size_t i = 0; i < raw_items.size(); ++i) {
+    wchar_t sort_buf[32] = {};
+    std::swprintf(sort_buf, ARRAYSIZE(sort_buf), L"%02d_%05zu",
+                  GroupKeyRank(raw_items[i].entry.group_key), i);
+    raw_items[i].entry.sort_key = sort_buf;
+    scan.apps.push_back(std::move(raw_items[i].entry));
+  }
+
+  return scan;
 }
 
 }  // namespace shell_panels

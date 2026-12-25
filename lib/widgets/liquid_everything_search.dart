@@ -38,6 +38,12 @@ enum EverythingSearchSort {
   }
 }
 
+enum _ResultIconAtlas {
+  taskbar,
+  startMenu,
+  search,
+}
+
 class _UnifiedResultEntry {
   const _UnifiedResultEntry({
     required this.title,
@@ -46,7 +52,8 @@ class _UnifiedResultEntry {
     required this.isApp,
     required this.isFolder,
     required this.iconSlot,
-    required this.useMainAtlas,
+    required this.atlas,
+    this.startApp,
     this.sizeBytes = -1,
     this.modifiedSec = 0,
   });
@@ -57,16 +64,20 @@ class _UnifiedResultEntry {
   final bool isApp;
   final bool isFolder;
   final int iconSlot;
-  final bool useMainAtlas;
+  final _ResultIconAtlas atlas;
+  final StartMenuAppItem? startApp;
   final int sizeBytes;
   final int modifiedSec;
+
+  bool get hasFilesystemPath => fullPath.isNotEmpty;
 }
 
 /// Spotlight-inspired iOS 27 Liquid Glass Everything search popup.
 ///
 /// Combines instant 0 ms local Start Menu app matching with asynchronous
 /// native Everything IPC2 full-disk file/folder search, rendered over the
-/// single-pass [LiquidPopupShell] glass plate with isolated 8×8 search icons.
+/// single-pass [LiquidPopupShell] glass plate with isolated 8×8 search icons
+/// and dedicated Start Menu / taskbar icon atlases.
 class LiquidEverythingSearch extends StatefulWidget {
   const LiquidEverythingSearch({
     required this.isDarkGlass,
@@ -87,6 +98,10 @@ class LiquidEverythingSearch extends StatefulWidget {
     required this.onLaunchEverything,
     required this.onOpenInEverything,
     required this.onDismiss,
+    this.startMenuAtlasTextureId = -1,
+    this.startMenuAtlasCols = 24,
+    this.startMenuAtlasRows = 24,
+    this.onLaunchStartApp,
     this.glassSettings,
     this.targetWidth,
     this.targetHeight,
@@ -112,11 +127,16 @@ class LiquidEverythingSearch extends StatefulWidget {
   final int iconAtlasTextureId;
   final int iconAtlasCols;
   final int iconAtlasRows;
+  final int startMenuAtlasTextureId;
+  final int startMenuAtlasCols;
+  final int startMenuAtlasRows;
   final int searchAtlasTextureId;
   final int searchAtlasCols;
   final int searchAtlasRows;
   final void Function(String query, String filter, String sort) onQueryChanged;
   final void Function(String path, String queryToRecord) onOpenPath;
+  final void Function(StartMenuAppItem app, String queryToRecord)?
+      onLaunchStartApp;
   final ValueChanged<String> onRevealPath;
   final VoidCallback onLaunchEverything;
   final ValueChanged<String> onOpenInEverything;
@@ -280,6 +300,21 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
     });
   }
 
+  void _openEntry(_UnifiedResultEntry entry, String queryToRecord) {
+    if (entry.isApp && entry.startApp != null && widget.onLaunchStartApp != null) {
+      widget.onLaunchStartApp!(entry.startApp!, queryToRecord);
+      return;
+    }
+    if (entry.fullPath.isNotEmpty) {
+      widget.onOpenPath(entry.fullPath, queryToRecord);
+    }
+  }
+
+  void _revealEntry(_UnifiedResultEntry entry) {
+    if (!entry.hasFilesystemPath) return;
+    widget.onRevealPath(entry.fullPath);
+  }
+
   List<_UnifiedResultEntry> _buildUnifiedResults() {
     final trimmed = _query.trim();
     if (trimmed.isEmpty) return const [];
@@ -291,18 +326,33 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
         .toList(growable: false);
 
     final results = <_UnifiedResultEntry>[];
-    final seenPaths = <String>{};
+    final seenKeys = <String>{};
 
     // 1. Instant 0 ms local Start Menu app hits when filter allows apps.
     if (_filter == EverythingSearchFilter.all ||
         _filter == EverythingSearchFilter.apps) {
       final matchedApps = <(int score, StartMenuAppItem app)>[];
       for (final app in widget.startMenuData.apps) {
+        if (!app.hasLaunchTarget) continue;
         final nameLow = app.name.toLowerCase();
-        if (tokens.every((t) => nameLow.contains(t))) {
-          final score = nameLow == qLower
-              ? 0
-              : (nameLow.startsWith(qLower) ? 1 : 2);
+        final aliasesLow = app.searchAliases.toLowerCase();
+        final folderLow = app.folderName.toLowerCase();
+        final stemLow = app.executableStem.toLowerCase();
+        final combined = '$nameLow $aliasesLow $folderLow $stemLow';
+        if (tokens.every(combined.contains)) {
+          int score;
+          if (nameLow == qLower) {
+            score = 0;
+          } else if (nameLow.startsWith(qLower)) {
+            score = 1;
+          } else if (nameLow.contains(qLower)) {
+            score = 2;
+          } else if (aliasesLow.contains(qLower) || stemLow.contains(qLower)) {
+            score = 3;
+          } else {
+            score = 4;
+          }
+          if (app.isAuxiliary) score += 10;
           matchedApps.add((score, app));
         }
       }
@@ -315,22 +365,27 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
       final cap = _filter == EverythingSearchFilter.apps ? 10 : 4;
       for (final entry in matchedApps.take(cap)) {
         final app = entry.$2;
-        final launchPath =
-            app.shortcutPath.isNotEmpty ? app.shortcutPath : app.targetPath;
-        if (launchPath.isEmpty) continue;
-        seenPaths.add(launchPath.toLowerCase());
+        final launchPath = app.effectiveLaunchPath;
+        final dedupKey = app.effectivePinId.toLowerCase();
+        if (dedupKey.isNotEmpty && !seenKeys.add(dedupKey)) continue;
+        if (launchPath.isNotEmpty) {
+          seenKeys.add(launchPath.toLowerCase());
+        }
         if (app.targetPath.isNotEmpty) {
-          seenPaths.add(app.targetPath.toLowerCase());
+          seenKeys.add(app.targetPath.toLowerCase());
         }
         results.add(
           _UnifiedResultEntry(
             title: app.name,
-            subtitle: app.targetPath.isNotEmpty ? app.targetPath : '已安装应用',
+            subtitle: app.targetPath.isNotEmpty
+                ? app.targetPath
+                : (app.folderName.isNotEmpty ? app.folderName : '已安装应用'),
             fullPath: launchPath,
             isApp: true,
             isFolder: false,
             iconSlot: app.iconSlot,
-            useMainAtlas: true,
+            atlas: _ResultIconAtlas.startMenu,
+            startApp: app,
           ),
         );
       }
@@ -340,8 +395,8 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
     if (widget.searchResponse.query.trim() == trimmed) {
       for (final item in widget.searchResponse.items) {
         final low = item.fullPath.toLowerCase();
-        if (seenPaths.contains(low)) continue;
-        seenPaths.add(low);
+        if (seenKeys.contains(low)) continue;
+        seenKeys.add(low);
         results.add(
           _UnifiedResultEntry(
             title: item.name,
@@ -350,7 +405,7 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
             isApp: false,
             isFolder: item.isFolder,
             iconSlot: item.iconSlot,
-            useMainAtlas: false,
+            atlas: _ResultIconAtlas.search,
             sizeBytes: item.sizeBytes,
             modifiedSec: item.modifiedSec,
           ),
@@ -366,39 +421,57 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
     final seen = <String>{};
 
     for (final w in widget.pinnedWindows) {
-      if (!w.isPinned || w.exePath.isEmpty) continue;
-      final key = w.exePath.toLowerCase();
+      if (!w.isPinned || (w.exePath.isEmpty && w.aumid.isEmpty)) continue;
+      final useAumidLaunch =
+          w.aumid.contains('!') || (w.aumid.isNotEmpty && w.exePath.isEmpty);
+      final key = (useAumidLaunch
+              ? w.aumid
+              : (w.exePath.isNotEmpty ? w.exePath : w.aumid))
+          .toLowerCase();
       if (!seen.add(key)) continue;
       quick.add(
         _UnifiedResultEntry(
           title: w.displayAppName,
-          subtitle: w.exePath,
-          fullPath: w.exePath,
+          subtitle: !useAumidLaunch && w.exePath.isNotEmpty
+              ? w.exePath
+              : '已安装应用',
+          fullPath: useAumidLaunch ? '' : w.exePath,
           isApp: true,
           isFolder: false,
           iconSlot: w.iconSlot,
-          useMainAtlas: true,
+          atlas: _ResultIconAtlas.taskbar,
+          startApp: useAumidLaunch
+              ? StartMenuAppItem(
+                  name: w.displayAppName,
+                  aumid: w.aumid,
+                  launchType: 'uwp',
+                )
+              : null,
         ),
       );
       if (quick.length >= 8) return quick;
     }
 
     for (final app in widget.startMenuData.apps) {
-      final path =
-          app.shortcutPath.isNotEmpty ? app.shortcutPath : app.targetPath;
-      if (path.isEmpty) continue;
-      final key = (app.targetPath.isNotEmpty ? app.targetPath : path)
+      if (!app.hasLaunchTarget || app.isAuxiliary) continue;
+      final path = app.effectiveLaunchPath;
+      final key = (app.targetPath.isNotEmpty
+              ? app.targetPath
+              : (path.isNotEmpty ? path : app.effectivePinId))
           .toLowerCase();
       if (!seen.add(key)) continue;
       quick.add(
         _UnifiedResultEntry(
           title: app.name,
-          subtitle: app.targetPath.isNotEmpty ? app.targetPath : path,
+          subtitle: app.targetPath.isNotEmpty
+              ? app.targetPath
+              : (path.isNotEmpty ? path : '已安装应用'),
           fullPath: path,
           isApp: true,
           isFolder: false,
           iconSlot: app.iconSlot,
-          useMainAtlas: true,
+          atlas: _ResultIconAtlas.startMenu,
+          startApp: app,
         ),
       );
       if (quick.length >= 8) break;
@@ -499,9 +572,9 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
       final safeIdx = _selectedIndex.clamp(0, results.length - 1);
       final target = results[safeIdx];
       if (kb.isControlPressed) {
-        widget.onRevealPath(target.fullPath);
+        _revealEntry(target);
       } else {
-        widget.onOpenPath(target.fullPath, _query.trim());
+        _openEntry(target, _query.trim());
       }
       return KeyEventResult.handled;
     }
@@ -511,7 +584,9 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
         !kb.isShiftPressed &&
         _searchCtrl.selection.isCollapsed) {
       final safeIdx = _selectedIndex.clamp(0, results.length - 1);
-      _copyFullPath(results[safeIdx].fullPath);
+      if (results[safeIdx].hasFilesystemPath) {
+        _copyFullPath(results[safeIdx].fullPath);
+      }
       return KeyEventResult.handled;
     }
 
@@ -556,15 +631,23 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
   }
 
   Widget _buildIcon(_UnifiedResultEntry entry, double size) {
-    final texId = entry.useMainAtlas
-        ? widget.iconAtlasTextureId
-        : widget.searchAtlasTextureId;
-    final cols = entry.useMainAtlas
-        ? widget.iconAtlasCols
-        : widget.searchAtlasCols;
-    final rows = entry.useMainAtlas
-        ? widget.iconAtlasRows
-        : widget.searchAtlasRows;
+    final (int texId, int cols, int rows) = switch (entry.atlas) {
+      _ResultIconAtlas.taskbar => (
+          widget.iconAtlasTextureId,
+          widget.iconAtlasCols,
+          widget.iconAtlasRows,
+        ),
+      _ResultIconAtlas.startMenu => (
+          widget.startMenuAtlasTextureId,
+          widget.startMenuAtlasCols,
+          widget.startMenuAtlasRows,
+        ),
+      _ResultIconAtlas.search => (
+          widget.searchAtlasTextureId,
+          widget.searchAtlasCols,
+          widget.searchAtlasRows,
+        ),
+    };
 
     if (texId >= 0 &&
         entry.iconSlot >= 0 &&
@@ -869,7 +952,7 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
                   fg: fg,
                   surfaceBg: surfaceBg,
                   surfaceBorder: surfaceBorder,
-                  onTap: () => widget.onOpenPath(item.fullPath, ''),
+                  onTap: () => _openEntry(item, ''),
                 );
               },
             ),
@@ -978,9 +1061,10 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
             behavior: HitTestBehavior.opaque,
             onTap: () {
               setState(() => _selectedIndex = index);
-              widget.onOpenPath(item.fullPath, _query.trim());
+              _openEntry(item, _query.trim());
             },
-            onSecondaryTap: () => widget.onRevealPath(item.fullPath),
+            onSecondaryTap:
+                item.hasFilesystemPath ? () => _revealEntry(item) : null,
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 100),
               margin: const EdgeInsets.symmetric(vertical: 1.5),
@@ -1052,13 +1136,13 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  if (showActions) ...[
+                  if (showActions && item.hasFilesystemPath) ...[
                     _RowActionIconButton(
                       icon: Icons.folder_open_rounded,
                       tooltip: '定位所在文件夹 (Ctrl+Enter)',
                       fg: fg,
                       isDark: isDark,
-                      onTap: () => widget.onRevealPath(item.fullPath),
+                      onTap: () => _revealEntry(item),
                     ),
                     const SizedBox(width: 4),
                     _RowActionIconButton(
@@ -1211,7 +1295,7 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
                           if (results.isNotEmpty) {
                             final idx =
                                 _selectedIndex.clamp(0, results.length - 1);
-                            widget.onOpenPath(results[idx].fullPath, trimmed);
+                            _openEntry(results[idx], trimmed);
                           }
                         },
                       ),

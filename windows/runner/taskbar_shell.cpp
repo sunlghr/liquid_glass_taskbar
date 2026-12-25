@@ -23,12 +23,17 @@
 #include <powrprof.h>
 #include <propsys.h>
 #include <psapi.h>
+#include <roapi.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <shldisp.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <taskschd.h>
 #include <uiautomation.h>
+#include <windows.applicationmodel.h>
+#include <wrl/event.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include <algorithm>
 #include <atomic>
@@ -959,6 +964,43 @@ bool IsLikelyWebAppAumid(const std::wstring& aumid_lower) {
          aumid_lower.find(L"pwa") != std::wstring::npos;
 }
 
+bool IsPackagedOrHostPinExe(const std::wstring& exe_lower,
+                            const std::wstring& aumid) {
+  if (aumid.find(L'!') != std::wstring::npos) {
+    return true;
+  }
+  if (exe_lower.empty()) {
+    return false;
+  }
+  if (exe_lower.find(L"\\windowsapps\\") != std::wstring::npos) {
+    return true;
+  }
+  const size_t slash = exe_lower.find_last_of(L"\\/");
+  const std::wstring file =
+      (slash == std::wstring::npos) ? exe_lower : exe_lower.substr(slash + 1);
+  return file == L"applicationframehost.exe" || file == L"systemsettings.exe";
+}
+
+std::wstring ResolveAppsFolderDisplayName(const std::wstring& aumid) {
+  if (aumid.empty()) {
+    return {};
+  }
+  Microsoft::WRL::ComPtr<IShellItem> item;
+  if (FAILED(SHCreateItemInKnownFolder(FOLDERID_AppsFolder, 0, aumid.c_str(),
+                                       IID_PPV_ARGS(&item))) ||
+      !item) {
+    return {};
+  }
+  PWSTR raw_name = nullptr;
+  std::wstring result;
+  if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &raw_name)) &&
+      raw_name) {
+    result.assign(raw_name);
+    CoTaskMemFree(raw_name);
+  }
+  return result;
+}
+
 bool IsWindowCloaked(HWND hwnd) {
   DWORD cloaked = 0;
   if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
@@ -1298,6 +1340,7 @@ bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
   CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                    IID_PPV_ARGS(&wic_factory_));
   InitIconAtlas();
+  InitStartMenuAtlas();
   LoadPinnedApps();
   tooltip_.Initialize();
 
@@ -1339,6 +1382,9 @@ bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
 
   StartStatusWorker();
   StartPanelWorker();
+  StartStartMenuWorker();
+  RegisterStartMenuWatchers();
+  QueueStartMenuScan(false);
   everything_search_.Start(
       tex_registrar_, [this](EverythingSearchResult res) {
         if (shutting_down_.load(std::memory_order_acquire)) return;
@@ -1365,6 +1411,12 @@ bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
 
 void TaskbarShell::Shutdown() {
   shutting_down_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    if (panel_shutdown_flag_) {
+      panel_shutdown_flag_->store(true, std::memory_order_release);
+    }
+  }
   ++reveal_callback_seq_;
   reveal_waiting_ = false;
   pending_overlay_reveal_ = false;
@@ -1376,6 +1428,7 @@ void TaskbarShell::Shutdown() {
   tray_proxy_.Stop();
   tray_icon_slots_.clear();
   UnregisterPowerAndSessionNotifications();
+  UnregisterStartMenuWatchers();
   UninstallGlobalHotkeyHook();
   UninstallContextMenuDismissHooks();
   UninstallFlyoutLocationHook();
@@ -1389,9 +1442,11 @@ void TaskbarShell::Shutdown() {
     KillTimer(self_hwnd_, kOverlayRevealTimerId);
     KillTimer(self_hwnd_, kOverlayRevealPresentTimerId);
     KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
+    KillTimer(self_hwnd_, kStartMenuRescanTimerId);
   }
 
   everything_search_.Stop();
+  StopStartMenuWorker();
   StopPanelWorker();
   StopStatusWorker();
   if (overflow_thread_.joinable()) {
@@ -1409,14 +1464,16 @@ void TaskbarShell::Shutdown() {
     channel_.reset();
   }
   ShutdownIconAtlas();
+  ShutdownStartMenuAtlas();
   ClearWindowThumbnails();
   ordered_windows_.clear();
   group_last_active_hwnds_.clear();
   pinned_apps_.clear();
   icon_cache_.clear();
   window_meta_cache_.clear();
-  start_app_icon_slots_.clear();
+  start_menu_icon_slots_.clear();
   cached_start_apps_cache_.clear();
+  cached_recent_apps_cache_.clear();
   winx_locked_hwnd_ = nullptr;
   wic_factory_.Reset();
 
@@ -1973,11 +2030,13 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "pinApp") {
     tooltip_.Hide();
-    ClearContextMenuRegion();
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     int64_t target = 0;
     std::string exe_path;
     std::string title;
+    std::string aumid;
+    std::string shortcut_path;
+    bool keep_overlay_open = false;
     ExtractInt64Arg(args, "hwnd", &target);
     if (args) {
       auto it_exe = args->find(flutter::EncodableValue("exePath"));
@@ -1992,8 +2051,29 @@ void TaskbarShell::HandleMethodCall(
           title = *s;
         }
       }
+      auto it_aumid = args->find(flutter::EncodableValue("aumid"));
+      if (it_aumid != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_aumid->second)) {
+          aumid = *s;
+        }
+      }
+      auto it_shortcut = args->find(flutter::EncodableValue("shortcutPath"));
+      if (it_shortcut != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_shortcut->second)) {
+          shortcut_path = *s;
+        }
+      }
+      auto it_keep = args->find(flutter::EncodableValue("keepOverlayOpen"));
+      if (it_keep != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it_keep->second)) {
+          keep_overlay_open = *b;
+        }
+      }
     }
-    bool ok = PinApp(target, exe_path, title);
+    if (!keep_overlay_open) {
+      ClearContextMenuRegion();
+    }
+    bool ok = PinApp(target, exe_path, title, aumid, shortcut_path);
     if (ok && channel_) {
       channel_->InvokeMethod("onWindowsChanged", nullptr);
     }
@@ -2007,6 +2087,7 @@ void TaskbarShell::HandleMethodCall(
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     int64_t target = 0;
     std::string exe_path;
+    std::string aumid;
     ExtractInt64Arg(args, "hwnd", &target);
     if (args) {
       auto it_exe = args->find(flutter::EncodableValue("exePath"));
@@ -2015,8 +2096,14 @@ void TaskbarShell::HandleMethodCall(
           exe_path = *s;
         }
       }
+      auto it_aumid = args->find(flutter::EncodableValue("aumid"));
+      if (it_aumid != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_aumid->second)) {
+          aumid = *s;
+        }
+      }
     }
-    bool ok = UnpinApp(target, exe_path);
+    bool ok = UnpinApp(target, exe_path, aumid);
     if (ok && channel_) {
       channel_->InvokeMethod("onWindowsChanged", nullptr);
     }
@@ -2038,6 +2125,33 @@ void TaskbarShell::HandleMethodCall(
       }
     }
     LaunchAppPath(exe_path);
+    result->Success();
+    return;
+  }
+
+  if (method == "launchStartApp") {
+    tooltip_.Hide();
+    ClearContextMenuRegion();
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string aumid;
+    std::string shortcut_path;
+    std::string target_path;
+    std::string launch_type;
+    if (args) {
+      auto read_str = [args](const char* key, std::string* dst) {
+        auto it = args->find(flutter::EncodableValue(key));
+        if (it != args->end()) {
+          if (const auto* s = std::get_if<std::string>(&it->second)) {
+            *dst = *s;
+          }
+        }
+      };
+      read_str("aumid", &aumid);
+      read_str("shortcutPath", &shortcut_path);
+      read_str("targetPath", &target_path);
+      read_str("launchType", &launch_type);
+    }
+    LaunchStartApp(aumid, shortcut_path, target_path, launch_type);
     result->Success();
     return;
   }
@@ -2406,7 +2520,17 @@ void TaskbarShell::HandleMethodCall(
   }
 
   if (method == "getStartMenuApps") {
-    result->Success(flutter::EncodableValue(QueryStartMenuApps()));
+    bool force_refresh = false;
+    if (const auto* args =
+            std::get_if<flutter::EncodableMap>(call.arguments())) {
+      auto it = args->find(flutter::EncodableValue("forceRefresh"));
+      if (it != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          force_refresh = *b;
+        }
+      }
+    }
+    result->Success(flutter::EncodableValue(QueryStartMenuApps(force_refresh)));
     return;
   }
 
@@ -2758,6 +2882,12 @@ flutter::EncodableMap TaskbarShell::BuildBackdropMetricsMap() const {
       flutter::EncodableValue(kIconAtlasCols);
   map[flutter::EncodableValue("iconAtlasRows")] =
       flutter::EncodableValue(kIconAtlasRows);
+  map[flutter::EncodableValue("startMenuAtlasTextureId")] =
+      flutter::EncodableValue(start_menu_atlas_texture_id_);
+  map[flutter::EncodableValue("startMenuAtlasCols")] =
+      flutter::EncodableValue(kStartMenuAtlasCols);
+  map[flutter::EncodableValue("startMenuAtlasRows")] =
+      flutter::EncodableValue(kStartMenuAtlasRows);
   map[flutter::EncodableValue("searchAtlasTextureId")] =
       flutter::EncodableValue(everything_search_.atlas_texture_id());
   map[flutter::EncodableValue("searchAtlasCols")] =
@@ -5073,7 +5203,9 @@ flutter::EncodableList TaskbarShell::EnumerateRunningWindows() {
     }
 
     const bool pinned =
-        (pin != nullptr) || (!grp.exe_lower.empty() && IsExePinned(grp.exe_lower));
+        (pin != nullptr) || IsAppPinned(grp.exe_lower, grp.aumid_lower);
+    const std::wstring item_aumid =
+        (pin && !pin->aumid.empty()) ? pin->aumid : grp.aumid_lower;
 
     flutter::EncodableMap item;
     item[flutter::EncodableValue("groupKey")] =
@@ -5085,6 +5217,8 @@ flutter::EncodableList TaskbarShell::EnumerateRunningWindows() {
         flutter::EncodableValue(WideToUtf8(app_name));
     item[flutter::EncodableValue("exePath")] =
         flutter::EncodableValue(WideToUtf8(exe_path));
+    item[flutter::EncodableValue("aumid")] =
+        flutter::EncodableValue(WideToUtf8(item_aumid));
     item[flutter::EncodableValue("isActive")] =
         flutter::EncodableValue(active_member != nullptr);
     item[flutter::EncodableValue("isMinimized")] =
@@ -5109,11 +5243,19 @@ flutter::EncodableList TaskbarShell::EnumerateRunningWindows() {
     int matched_group = -1;
     int fallback_group = -1;
     for (size_t g = 0; g < groups.size(); ++g) {
-      if (group_consumed[g] || groups[g].exe_lower.empty() ||
-          groups[g].exe_lower != pin.exe_lower) {
+      if (group_consumed[g]) {
         continue;
       }
-      if (!IsLikelyWebAppAumid(groups[g].aumid_lower)) {
+      const bool aumid_match =
+          !pin.aumid_lower.empty() && !groups[g].aumid_lower.empty() &&
+          groups[g].aumid_lower == pin.aumid_lower;
+      const bool exe_match =
+          !pin.exe_lower.empty() && !groups[g].exe_lower.empty() &&
+          groups[g].exe_lower == pin.exe_lower;
+      if (!aumid_match && !exe_match) {
+        continue;
+      }
+      if (aumid_match || !IsLikelyWebAppAumid(groups[g].aumid_lower)) {
         matched_group = static_cast<int>(g);
         break;
       }
@@ -5134,10 +5276,28 @@ flutter::EncodableList TaskbarShell::EnumerateRunningWindows() {
       const std::wstring app_name =
           !pin.display_name.empty()
               ? pin.display_name
-              : ResolveFriendlyAppName(pin.exe_path, L"");
+              : ResolveFriendlyAppName(pin.exe_path, pin.aumid);
+      const std::wstring pin_group_key =
+          !pin.exe_lower.empty() ? (L"exe:" + pin.exe_lower)
+                                 : (L"aumid:" + pin.aumid_lower);
+      std::wstring pin_launch_path;
+      if (pin.aumid.find(L'!') == std::wstring::npos) {
+        if (!pin.shortcut_path.empty()) {
+          const DWORD shortcut_attrs =
+              GetFileAttributesW(pin.shortcut_path.c_str());
+          if (shortcut_attrs != INVALID_FILE_ATTRIBUTES &&
+              (shortcut_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            pin_launch_path = pin.shortcut_path;
+          }
+        }
+        if (pin_launch_path.empty()) {
+          pin_launch_path =
+              !pin.exe_path.empty() ? pin.exe_path : pin.shortcut_path;
+        }
+      }
       flutter::EncodableMap item;
       item[flutter::EncodableValue("groupKey")] =
-          flutter::EncodableValue(WideToUtf8(L"exe:" + pin.exe_lower));
+          flutter::EncodableValue(WideToUtf8(pin_group_key));
       item[flutter::EncodableValue("hwnd")] =
           flutter::EncodableValue(static_cast<int64_t>(0));
       item[flutter::EncodableValue("title")] =
@@ -5145,7 +5305,9 @@ flutter::EncodableList TaskbarShell::EnumerateRunningWindows() {
       item[flutter::EncodableValue("appName")] =
           flutter::EncodableValue(WideToUtf8(app_name));
       item[flutter::EncodableValue("exePath")] =
-          flutter::EncodableValue(WideToUtf8(pin.exe_path));
+          flutter::EncodableValue(WideToUtf8(pin_launch_path));
+      item[flutter::EncodableValue("aumid")] =
+          flutter::EncodableValue(WideToUtf8(pin.aumid));
       item[flutter::EncodableValue("isActive")] =
           flutter::EncodableValue(false);
       item[flutter::EncodableValue("isMinimized")] =
@@ -5411,6 +5573,169 @@ int TaskbarShell::AllocateIconAtlasSlot(int64_t hwnd_key) {
   for (int i = 0; i < kIconAtlasMaxSlots; ++i) {
     if (icon_atlas_slot_hwnd_[static_cast<size_t>(i)] == 0) {
       icon_atlas_slot_hwnd_[static_cast<size_t>(i)] = hwnd_key;
+      return i;
+    }
+  }
+  return -1;
+}
+
+bool TaskbarShell::InitStartMenuAtlas() {
+  ShutdownStartMenuAtlas();
+  if (!tex_registrar_) {
+    return false;
+  }
+
+  start_menu_atlas_pixels_.assign(
+      static_cast<size_t>(kStartMenuAtlasWidth) * kStartMenuAtlasHeight * 4u,
+      uint8_t{0});
+  for (auto& key : start_menu_atlas_slot_key_) {
+    key.clear();
+  }
+  start_menu_icon_slots_.clear();
+  start_menu_atlas_dirty_ = false;
+
+  start_menu_atlas_state_ = std::make_shared<IconAtlasSharedState>();
+  for (auto& slot : start_menu_atlas_state_->pool) {
+    slot.owner = start_menu_atlas_state_.get();
+  }
+
+  start_menu_atlas_user_data_ =
+      new std::weak_ptr<IconAtlasSharedState>(start_menu_atlas_state_);
+
+  FlutterDesktopTextureInfo info{};
+  info.type = kFlutterDesktopPixelBufferTexture;
+  info.pixel_buffer_config.callback = &TaskbarShell::CopyIconAtlasCallback;
+  info.pixel_buffer_config.user_data = start_menu_atlas_user_data_;
+
+  start_menu_atlas_texture_id_ =
+      FlutterDesktopTextureRegistrarRegisterExternalTexture(tex_registrar_,
+                                                            &info);
+  if (start_menu_atlas_texture_id_ < 0) {
+    delete start_menu_atlas_user_data_;
+    start_menu_atlas_user_data_ = nullptr;
+    start_menu_atlas_state_.reset();
+    return false;
+  }
+
+  PublishStartMenuAtlas();
+  return true;
+}
+
+void TaskbarShell::ShutdownStartMenuAtlas() {
+  if (start_menu_atlas_state_) {
+    start_menu_atlas_state_->shutting_down.store(true,
+                                                 std::memory_order_release);
+    std::lock_guard<std::mutex> lock(start_menu_atlas_state_->mutex);
+    start_menu_atlas_state_->alive = false;
+    start_menu_atlas_state_->latest_frame.reset();
+  }
+
+  if (tex_registrar_ && start_menu_atlas_texture_id_ >= 0) {
+    FlutterDesktopTextureRegistrarUnregisterExternalTexture(
+        tex_registrar_, start_menu_atlas_texture_id_,
+        &TaskbarShell::UnregisterIconAtlasCallback,
+        start_menu_atlas_user_data_);
+    start_menu_atlas_user_data_ = nullptr;
+    start_menu_atlas_texture_id_ = -1;
+  } else if (start_menu_atlas_user_data_) {
+    delete start_menu_atlas_user_data_;
+    start_menu_atlas_user_data_ = nullptr;
+  }
+
+  start_menu_atlas_state_.reset();
+  start_menu_atlas_pixels_.clear();
+  for (auto& key : start_menu_atlas_slot_key_) {
+    key.clear();
+  }
+  start_menu_icon_slots_.clear();
+  start_menu_atlas_dirty_ = false;
+}
+
+void TaskbarShell::PublishStartMenuAtlas() {
+  if (!start_menu_atlas_state_ || start_menu_atlas_pixels_.empty()) {
+    return;
+  }
+  auto frame = std::make_shared<AtlasFrameBuffer>();
+  frame->width = static_cast<size_t>(kStartMenuAtlasWidth);
+  frame->height = static_cast<size_t>(kStartMenuAtlasHeight);
+  frame->pixels = start_menu_atlas_pixels_;
+  {
+    std::lock_guard<std::mutex> lock(start_menu_atlas_state_->mutex);
+    if (start_menu_atlas_state_->alive &&
+        !start_menu_atlas_state_->shutting_down.load(
+            std::memory_order_acquire)) {
+      start_menu_atlas_state_->latest_frame = std::move(frame);
+    }
+  }
+  if (tex_registrar_ && start_menu_atlas_texture_id_ >= 0 &&
+      !shutting_down_.load(std::memory_order_acquire)) {
+    FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+        tex_registrar_, start_menu_atlas_texture_id_);
+  }
+}
+
+void TaskbarShell::ClearStartMenuAtlasSlot(int slot_index) {
+  if (slot_index < 0 || slot_index >= kStartMenuAtlasMaxSlots ||
+      start_menu_atlas_pixels_.empty()) {
+    return;
+  }
+  const int col = slot_index % kStartMenuAtlasCols;
+  const int row = slot_index / kStartMenuAtlasCols;
+  const int base_x = col * kIconCellSize;
+  const int base_y = row * kIconCellSize;
+  for (int y = 0; y < kIconCellSize; ++y) {
+    uint8_t* dst =
+        start_menu_atlas_pixels_.data() +
+        (static_cast<size_t>(base_y + y) * kStartMenuAtlasWidth +
+         static_cast<size_t>(base_x)) *
+            4u;
+    std::fill_n(dst, static_cast<size_t>(kIconCellSize) * 4u, uint8_t{0});
+  }
+  start_menu_atlas_dirty_ = true;
+}
+
+bool TaskbarShell::WriteStartMenuAtlasCell(
+    int slot_index,
+    const std::vector<uint8_t>& cell_rgba) {
+  if (slot_index < 0 || slot_index >= kStartMenuAtlasMaxSlots ||
+      start_menu_atlas_pixels_.empty() ||
+      cell_rgba.size() !=
+          static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u) {
+    return false;
+  }
+
+  ClearStartMenuAtlasSlot(slot_index);
+  const int col = slot_index % kStartMenuAtlasCols;
+  const int row = slot_index / kStartMenuAtlasCols;
+  const int dst_x = col * kIconCellSize + kIconInnerPad;
+  const int dst_y = row * kIconCellSize + kIconInnerPad;
+  const size_t row_bytes = static_cast<size_t>(kIconInnerSize) * 4u;
+  for (int y = 0; y < kIconInnerSize; ++y) {
+    const uint8_t* src_row =
+        cell_rgba.data() + static_cast<size_t>(y) * row_bytes;
+    uint8_t* dst_row =
+        start_menu_atlas_pixels_.data() +
+        (static_cast<size_t>(dst_y + y) * kStartMenuAtlasWidth +
+         static_cast<size_t>(dst_x)) *
+            4u;
+    std::copy_n(src_row, row_bytes, dst_row);
+  }
+  start_menu_atlas_dirty_ = true;
+  return true;
+}
+
+int TaskbarShell::AllocateStartMenuAtlasSlot(const std::wstring& key) {
+  if (key.empty()) {
+    return -1;
+  }
+  for (int i = 0; i < kStartMenuAtlasMaxSlots; ++i) {
+    if (start_menu_atlas_slot_key_[static_cast<size_t>(i)] == key) {
+      return i;
+    }
+  }
+  for (int i = 0; i < kStartMenuAtlasMaxSlots; ++i) {
+    if (start_menu_atlas_slot_key_[static_cast<size_t>(i)].empty()) {
+      start_menu_atlas_slot_key_[static_cast<size_t>(i)] = key;
       return i;
     }
   }
@@ -5788,22 +6113,28 @@ void ForceBringWindowToForeground(HWND target, HWND self_hwnd = nullptr) {
   ensure_taskbar_on_top();
 }
 
-std::wstring ResolveShortcutTargetExe(const std::wstring& path) {
+struct ShortcutLinkInfo {
+  std::wstring target_path;
+  std::wstring arguments;
+};
+
+ShortcutLinkInfo ResolveShortcutInfo(const std::wstring& path) {
+  ShortcutLinkInfo info{};
   if (path.size() < 4) {
-    return {};
+    return info;
   }
   const std::wstring tail = ToLowerStr(path.substr(path.size() - 4));
   if (tail != L".lnk") {
-    return path;
+    info.target_path = path;
+    return info;
   }
   IShellLinkW* link = nullptr;
   if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
                               IID_IShellLinkW,
                               reinterpret_cast<void**>(&link))) ||
       !link) {
-    return {};
+    return info;
   }
-  std::wstring resolved;
   IPersistFile* pf = nullptr;
   if (SUCCEEDED(link->QueryInterface(IID_IPersistFile,
                                      reinterpret_cast<void**>(&pf))) &&
@@ -5813,13 +6144,63 @@ std::wstring ResolveShortcutTargetExe(const std::wstring& path) {
       if (SUCCEEDED(link->GetPath(target_buf, ARRAYSIZE(target_buf), nullptr,
                                   SLGP_RAWPATH)) &&
           target_buf[0] != L'\0') {
-        resolved.assign(target_buf);
+        wchar_t expanded[MAX_PATH * 4] = {};
+        const DWORD exp_len = ExpandEnvironmentStringsW(target_buf, expanded,
+                                                        ARRAYSIZE(expanded));
+        info.target_path = (exp_len > 0 && exp_len < ARRAYSIZE(expanded))
+                               ? std::wstring(expanded)
+                               : std::wstring(target_buf);
+      }
+      wchar_t args_buf[2048] = {};
+      if (SUCCEEDED(link->GetArguments(args_buf, ARRAYSIZE(args_buf))) &&
+          args_buf[0] != L'\0') {
+        std::wstring args(args_buf);
+        while (!args.empty() && std::iswspace(args.front())) {
+          args.erase(args.begin());
+        }
+        while (!args.empty() && std::iswspace(args.back())) {
+          args.pop_back();
+        }
+        info.arguments = std::move(args);
       }
     }
     pf->Release();
   }
   link->Release();
-  return resolved;
+  return info;
+}
+
+bool IsMultiInstanceHostExe(const std::wstring& exe_lower) {
+  if (exe_lower.empty()) {
+    return false;
+  }
+  const size_t slash = exe_lower.find_last_of(L"\\/");
+  const std::wstring fname =
+      (slash == std::wstring::npos) ? exe_lower : exe_lower.substr(slash + 1);
+  static constexpr const wchar_t* kMultiInstanceHosts[] = {
+      L"cmd.exe",      L"powershell.exe", L"pwsh.exe",
+      L"mmc.exe",      L"explorer.exe",   L"wt.exe",
+      L"python.exe",   L"pythonw.exe",    L"rundll32.exe",
+  };
+  for (const wchar_t* host : kMultiInstanceHosts) {
+    if (fname == host) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::wstring GetFullExplorerExePath() {
+  wchar_t win_dir[MAX_PATH] = {};
+  const UINT len = GetWindowsDirectoryW(win_dir, ARRAYSIZE(win_dir));
+  if (len > 0 && len < ARRAYSIZE(win_dir)) {
+    std::wstring path(win_dir, len);
+    if (!path.empty() && path.back() != L'\\') {
+      path.push_back(L'\\');
+    }
+    return path + L"explorer.exe";
+  }
+  return L"C:\\Windows\\explorer.exe";
 }
 
 bool IsIgnoredHelperWindowClass(const std::wstring& cls) {
@@ -6078,11 +6459,19 @@ void TaskbarShell::SyncWindowThumbnails(
     SIZE src_size{};
     if (FAILED(DwmQueryThumbnailSourceSize(thumb, &src_size)) ||
         src_size.cx <= 0 || src_size.cy <= 0) {
-      RECT wr{};
-      if (GetWindowRect(s.hwnd, &wr) && (wr.right - wr.left) > 0 &&
-          (wr.bottom - wr.top) > 0) {
-        src_size.cx = wr.right - wr.left;
-        src_size.cy = wr.bottom - wr.top;
+      RECT ef{};
+      if (SUCCEEDED(DwmGetWindowAttribute(s.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                          &ef, sizeof(ef))) &&
+          (ef.right - ef.left) > 0 && (ef.bottom - ef.top) > 0) {
+        src_size.cx = ef.right - ef.left;
+        src_size.cy = ef.bottom - ef.top;
+      } else {
+        RECT wr{};
+        if (GetWindowRect(s.hwnd, &wr) && (wr.right - wr.left) > 0 &&
+            (wr.bottom - wr.top) > 0) {
+          src_size.cx = wr.right - wr.left;
+          src_size.cy = wr.bottom - wr.top;
+        }
       }
     }
 
@@ -6176,21 +6565,53 @@ int TaskbarShell::EnsurePinnedAppIconSlot(PinnedAppEntry* entry) {
           entry->slot_key) {
     return entry->icon_slot;
   }
-  if (entry->exe_path.empty()) {
-    return -1;
-  }
-
-  SHFILEINFOW sfi{};
-  if (!SHGetFileInfoW(entry->exe_path.c_str(), 0, &sfi, sizeof(sfi),
-                      SHGFI_ICON | SHGFI_LARGEICON) ||
-      !sfi.hIcon) {
+  if (entry->exe_path.empty() && entry->aumid.empty() &&
+      entry->shortcut_path.empty()) {
     return -1;
   }
 
   std::vector<uint8_t> cell_rgba;
-  const bool rasterized =
-      RasterizeHiconToPrgba(sfi.hIcon, kIconInnerSize, &cell_rgba);
-  DestroyIcon(sfi.hIcon);
+  bool rasterized = false;
+
+  // Prefer AppsFolder icon extraction for packaged UWP/MSIX/shell AUMID pins
+  // (or when no direct filesystem target exists).
+  const bool prefer_apps_folder_icon =
+      !entry->aumid.empty() &&
+      (entry->exe_path.empty() ||
+       entry->aumid.find(L'!') != std::wstring::npos);
+  if (prefer_apps_folder_icon && wic_factory_) {
+    rasterized = shell_panels::ExtractAppsFolderIconPrgba(
+        entry->aumid, kIconInnerSize, wic_factory_.Get(), &cell_rgba);
+  }
+
+  if (!rasterized) {
+    const std::wstring* file_sources[2] = {&entry->shortcut_path,
+                                           &entry->exe_path};
+    for (const std::wstring* src : file_sources) {
+      if (!src || src->empty()) continue;
+      const DWORD attrs = GetFileAttributesW(src->c_str());
+      if (attrs == INVALID_FILE_ATTRIBUTES ||
+          (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        continue;
+      }
+      SHFILEINFOW sfi{};
+      if (SHGetFileInfoW(src->c_str(), 0, &sfi, sizeof(sfi),
+                         SHGFI_ICON | SHGFI_LARGEICON) &&
+          sfi.hIcon) {
+        rasterized =
+            RasterizeHiconToPrgba(sfi.hIcon, kIconInnerSize, &cell_rgba);
+        DestroyIcon(sfi.hIcon);
+        if (rasterized) break;
+      }
+    }
+  }
+
+  if (!rasterized && !prefer_apps_folder_icon && !entry->aumid.empty() &&
+      wic_factory_) {
+    rasterized = shell_panels::ExtractAppsFolderIconPrgba(
+        entry->aumid, kIconInnerSize, wic_factory_.Get(), &cell_rgba);
+  }
+
   if (!rasterized ||
       cell_rgba.size() !=
           static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u) {
@@ -6226,11 +6647,21 @@ int TaskbarShell::EnsurePinnedAppIconSlot(PinnedAppEntry* entry) {
 }
 
 bool TaskbarShell::IsExePinned(const std::wstring& exe_lower) const {
-  if (exe_lower.empty()) {
+  return IsAppPinned(exe_lower, L"");
+}
+
+bool TaskbarShell::IsAppPinned(const std::wstring& exe_lower,
+                               const std::wstring& aumid_lower) const {
+  if (exe_lower.empty() && aumid_lower.empty()) {
     return false;
   }
   for (const auto& pin : pinned_apps_) {
-    if (pin.exe_lower == exe_lower) {
+    if (!aumid_lower.empty() && !pin.aumid_lower.empty() &&
+        pin.aumid_lower == aumid_lower) {
+      return true;
+    }
+    if (!exe_lower.empty() && !pin.exe_lower.empty() &&
+        pin.exe_lower == exe_lower) {
       return true;
     }
   }
@@ -6273,25 +6704,48 @@ void TaskbarShell::LoadPinnedApps() {
     }
     std::string exe_utf8;
     std::string name_utf8;
+    std::string aumid_utf8;
+    std::string shortcut_utf8;
     item.GetString("exe", &exe_utf8);
     item.GetString("name", &name_utf8);
+    item.GetString("aumid", &aumid_utf8);
+    item.GetString("shortcutPath", &shortcut_utf8);
 
-    if (!exe_utf8.empty()) {
-      std::wstring exe_w = Utf8ToWide(exe_utf8);
-      std::wstring exe_low = ToLowerStr(exe_w);
-      if (!exe_low.empty() && !IsExePinned(exe_low) &&
-          GetFileAttributesW(exe_w.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        PinnedAppEntry entry{};
+    std::wstring exe_w = Utf8ToWide(exe_utf8);
+    std::wstring exe_low = ToLowerStr(exe_w);
+    std::wstring aumid_w = Utf8ToWide(aumid_utf8);
+    std::wstring aumid_low = ToLowerStr(aumid_w);
+    std::wstring shortcut_w = Utf8ToWide(shortcut_utf8);
+
+    if (IsPackagedOrHostPinExe(exe_low, aumid_w)) {
+      exe_w.clear();
+      exe_low.clear();
+    }
+
+    const bool has_aumid = !aumid_low.empty();
+    const DWORD exe_attrs =
+        exe_low.empty() ? INVALID_FILE_ATTRIBUTES
+                        : GetFileAttributesW(exe_w.c_str());
+    const bool has_valid_exe =
+        exe_attrs != INVALID_FILE_ATTRIBUTES &&
+        (exe_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+
+    if ((has_aumid || has_valid_exe) && !IsAppPinned(exe_low, aumid_low)) {
+      PinnedAppEntry entry{};
+      if (has_valid_exe) {
         entry.exe_path = exe_w;
         entry.exe_lower = exe_low;
-        entry.display_name =
-            name_utf8.empty()
-                ? ResolveFriendlyAppName(exe_w, L"")
-                : Utf8ToWide(name_utf8);
-        entry.slot_key = -(++next_pinned_slot_key_);
-        entry.icon_slot = -1;
-        pinned_apps_.push_back(std::move(entry));
       }
+      entry.aumid = aumid_w;
+      entry.aumid_lower = aumid_low;
+      entry.shortcut_path = shortcut_w;
+      entry.display_name =
+          name_utf8.empty()
+              ? ResolveFriendlyAppName(entry.exe_path, aumid_w)
+              : Utf8ToWide(name_utf8);
+      entry.slot_key = -(++next_pinned_slot_key_);
+      entry.icon_slot = -1;
+      pinned_apps_.push_back(std::move(entry));
     }
   }
 }
@@ -6302,6 +6756,13 @@ void TaskbarShell::SavePinnedApps() const {
     lg_json::Value obj = lg_json::Value::Object();
     obj.Set("exe", lg_json::Value::String(WideToUtf8(pin.exe_path)));
     obj.Set("name", lg_json::Value::String(WideToUtf8(pin.display_name)));
+    if (!pin.aumid.empty()) {
+      obj.Set("aumid", lg_json::Value::String(WideToUtf8(pin.aumid)));
+    }
+    if (!pin.shortcut_path.empty()) {
+      obj.Set("shortcutPath",
+              lg_json::Value::String(WideToUtf8(pin.shortcut_path)));
+    }
     arr.PushBack(std::move(obj));
   }
   std::string out = lg_json::Serialize(arr, true) + "\n";
@@ -6327,8 +6788,12 @@ void TaskbarShell::SavePinnedApps() const {
 
 bool TaskbarShell::PinApp(int64_t hwnd_val,
                           const std::string& exe_path_utf8,
-                          const std::string& fallback_title_utf8) {
+                          const std::string& fallback_title_utf8,
+                          const std::string& aumid_utf8,
+                          const std::string& shortcut_path_utf8) {
   std::wstring exe_path;
+  std::wstring aumid = Utf8ToWide(aumid_utf8);
+  std::wstring shortcut_path = Utf8ToWide(shortcut_path_utf8);
   std::wstring fallback_title = Utf8ToWide(fallback_title_utf8);
   if (hwnd_val != 0) {
     HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
@@ -6337,23 +6802,62 @@ bool TaskbarShell::PinApp(int64_t hwnd_val,
       if (fallback_title.empty()) {
         fallback_title = GetWindowTitleStr(target);
       }
+      if (aumid.empty()) {
+        const std::wstring raw_aumid = GetWindowAppUserModelId(target);
+        const std::wstring aumid_low_tmp = ToLowerStr(raw_aumid);
+        if (!aumid_low_tmp.empty() && !IsLikelyWebAppAumid(aumid_low_tmp)) {
+          aumid = raw_aumid;
+        }
+      }
     }
   }
   if (exe_path.empty() && !exe_path_utf8.empty()) {
     exe_path = Utf8ToWide(exe_path_utf8);
   }
-  if (exe_path.empty()) {
+  if (!exe_path.empty()) {
+    const DWORD attrs = GetFileAttributesW(exe_path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES &&
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      exe_path.clear();
+    }
+  }
+  if (IsPackagedOrHostPinExe(ToLowerStr(exe_path), aumid)) {
+    exe_path.clear();
+  }
+  if (exe_path.empty() && aumid.empty() && !shortcut_path.empty()) {
+    exe_path = shortcut_path;
+  }
+  if (exe_path.empty() && aumid.empty()) {
     return false;
   }
   const std::wstring exe_low = ToLowerStr(exe_path);
-  if (IsExePinned(exe_low)) {
+  const std::wstring aumid_low = ToLowerStr(aumid);
+  if (IsAppPinned(exe_low, aumid_low)) {
     return true;
   }
 
   PinnedAppEntry entry{};
   entry.exe_path = exe_path;
   entry.exe_lower = exe_low;
-  entry.display_name = ResolveFriendlyAppName(exe_path, fallback_title);
+  entry.aumid = aumid;
+  entry.aumid_lower = aumid_low;
+  entry.shortcut_path = shortcut_path;
+  if (hwnd_val != 0 && !exe_path.empty()) {
+    entry.display_name = ResolveFriendlyAppName(exe_path, fallback_title);
+  } else {
+    std::wstring resolved_name = fallback_title;
+    if (hwnd_val != 0 && !aumid.empty()) {
+      const std::wstring apps_folder_name =
+          ResolveAppsFolderDisplayName(aumid);
+      if (!apps_folder_name.empty()) {
+        resolved_name = apps_folder_name;
+      }
+    }
+    entry.display_name =
+        !resolved_name.empty()
+            ? resolved_name
+            : ResolveFriendlyAppName(exe_path, aumid);
+  }
   entry.slot_key = -(++next_pinned_slot_key_);
   entry.icon_slot = -1;
   pinned_apps_.push_back(std::move(entry));
@@ -6367,24 +6871,46 @@ bool TaskbarShell::PinApp(int64_t hwnd_val,
 }
 
 bool TaskbarShell::UnpinApp(int64_t hwnd_val,
-                            const std::string& exe_path_utf8) {
+                            const std::string& exe_path_utf8,
+                            const std::string& aumid_utf8) {
   std::wstring exe_path;
+  std::wstring aumid = Utf8ToWide(aumid_utf8);
   if (!exe_path_utf8.empty()) {
     exe_path = Utf8ToWide(exe_path_utf8);
   }
-  if (exe_path.empty() && hwnd_val != 0) {
+  if (hwnd_val != 0) {
     HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
     if (target && IsWindow(target)) {
-      exe_path = GetWindowExecutablePath(target);
+      if (exe_path.empty()) {
+        exe_path = GetWindowExecutablePath(target);
+      }
+      if (aumid.empty()) {
+        std::wstring tmp_aumid;
+        BuildWindowGroupKey(target, ToLowerStr(exe_path), &tmp_aumid);
+        aumid = tmp_aumid;
+      }
     }
   }
-  if (exe_path.empty()) {
+  if (!aumid.empty() && IsPackagedOrHostPinExe(ToLowerStr(exe_path), aumid)) {
+    exe_path.clear();
+  }
+  if (exe_path.empty() && aumid.empty()) {
     return false;
   }
   const std::wstring exe_low = ToLowerStr(exe_path);
+  const std::wstring aumid_low = ToLowerStr(aumid);
   bool removed = false;
   for (auto it = pinned_apps_.begin(); it != pinned_apps_.end();) {
-    if (it->exe_lower == exe_low) {
+    const bool match_aumid =
+        !aumid_low.empty() && !it->aumid_lower.empty() &&
+        it->aumid_lower == aumid_low;
+    const bool match_exe =
+        !exe_low.empty() && !it->exe_lower.empty() &&
+        it->exe_lower == exe_low;
+    const bool match_shortcut =
+        !exe_low.empty() && !it->shortcut_path.empty() &&
+        ToLowerStr(it->shortcut_path) == exe_low;
+    if (match_aumid || match_exe || match_shortcut) {
       const int slot = it->icon_slot;
       if (slot >= 0 && slot < kIconAtlasMaxSlots &&
           icon_atlas_slot_hwnd_[static_cast<size_t>(slot)] == it->slot_key) {
@@ -6407,6 +6933,61 @@ bool TaskbarShell::UnpinApp(int64_t hwnd_val,
   return removed;
 }
 
+bool TaskbarShell::ActivateAppByAumid(const std::wstring& aumid) {
+  if (aumid.empty()) {
+    return false;
+  }
+  AllowSetForegroundWindow(ASFW_ANY);
+
+  // When running as standard user (Medium IL), IApplicationActivationManager
+  // on the UI STA thread activates UWP/MSIX/shell apps directly and reliably.
+  if (!process_elevation::IsCurrentProcessElevated()) {
+    Microsoft::WRL::ComPtr<IApplicationActivationManager> aam;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ApplicationActivationManager, nullptr,
+                                   CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&aam))) &&
+        aam) {
+      DWORD pid = 0;
+      if (SUCCEEDED(aam->ActivateApplication(aumid.c_str(), nullptr, AO_NONE,
+                                             &pid))) {
+        return true;
+      }
+    }
+  }
+
+  // Elevated (High IL) or fallback: launch via full <WindowsDir>\explorer.exe
+  // path so LaunchViaExplorerToken's GetFileAttributesW check never fails.
+  const std::wstring explorer_exe = GetFullExplorerExePath();
+  const std::wstring args = L"\"shell:AppsFolder\\" + aumid + L"\"";
+  return process_elevation::LaunchUnelevated(explorer_exe, args);
+}
+
+void TaskbarShell::LaunchStartApp(const std::string& aumid_utf8,
+                                  const std::string& shortcut_path_utf8,
+                                  const std::string& target_path_utf8,
+                                  const std::string& launch_type) {
+  const std::wstring aumid = Utf8ToWide(aumid_utf8);
+  const bool prefer_aumid =
+      launch_type == "uwp" || launch_type == "msix" || launch_type == "shell" ||
+      (shortcut_path_utf8.empty() && target_path_utf8.empty());
+
+  if (prefer_aumid && !aumid.empty()) {
+    if (ActivateAppByAumid(aumid)) {
+      return;
+    }
+  }
+  if (!shortcut_path_utf8.empty()) {
+    LaunchAppPath(shortcut_path_utf8);
+    return;
+  }
+  if (!target_path_utf8.empty()) {
+    LaunchAppPath(target_path_utf8);
+    return;
+  }
+  if (!aumid.empty()) {
+    ActivateAppByAumid(aumid);
+  }
+}
+
 void TaskbarShell::LaunchAppPath(const std::string& exe_path_utf8) {
   if (exe_path_utf8.empty()) {
     return;
@@ -6416,9 +6997,27 @@ void TaskbarShell::LaunchAppPath(const std::string& exe_path_utf8) {
     return;
   }
 
-  const std::wstring resolved_exe = ResolveShortcutTargetExe(launch_path);
-  const std::wstring exe_lower =
-      ToLowerStr(resolved_exe.empty() ? launch_path : resolved_exe);
+  // Handle shell:AppsFolder\<aumid> or pinned AUMID targets cleanly.
+  const std::wstring launch_lower = ToLowerStr(launch_path);
+  constexpr wchar_t kShellAppsPrefix[] = L"shell:appsfolder\\";
+  if (launch_lower.rfind(kShellAppsPrefix, 0) == 0) {
+    ActivateAppByAumid(launch_path.substr(wcslen(kShellAppsPrefix)));
+    return;
+  }
+  if (GetFileAttributesW(launch_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    for (const auto& pin : pinned_apps_) {
+      if (!pin.aumid_lower.empty() && pin.aumid_lower == launch_lower) {
+        ActivateAppByAumid(pin.aumid);
+        return;
+      }
+    }
+  }
+
+  const ShortcutLinkInfo lnk_info = ResolveShortcutInfo(launch_path);
+  const std::wstring exe_lower = ToLowerStr(
+      lnk_info.target_path.empty() ? launch_path : lnk_info.target_path);
+  const bool skip_window_wakeup =
+      !lnk_info.arguments.empty() || IsMultiInstanceHostExe(exe_lower);
 
   auto try_wake_window = [this, &exe_lower](HWND candidate) -> bool {
     if (!candidate || !IsWindow(candidate)) {
@@ -6438,8 +7037,9 @@ void TaskbarShell::LaunchAppPath(const std::string& exe_path_utf8) {
     return false;
   };
 
-  // Tier 0: Exact cached HWND remembered before the app hid to the system tray.
-  if (!exe_lower.empty()) {
+  // Tier 0 / Tier 1: Wake existing or tray-hidden window ONLY when the target
+  // is not a parameterized shortcut or multi-instance host (cmd/powershell/mmc/etc.).
+  if (!skip_window_wakeup && !exe_lower.empty()) {
     auto it = last_known_app_hwnds_.find(exe_lower);
     if (it != last_known_app_hwnds_.end()) {
       HWND cached = it->second;
@@ -6453,76 +7053,17 @@ void TaskbarShell::LaunchAppPath(const std::string& exe_path_utf8) {
       }
     }
 
-    // Tier 1: Cold-start scan for a tray-hidden (or already-open) main window
-    // belonging to the same executable (handles apps hidden before taskbar start).
     HWND found = FindTrayHiddenOrExistingMainWindow(exe_lower, self_hwnd_);
     if (found && try_wake_window(found)) {
       return;
     }
   }
 
-  // Tier 2: Not running (or tray-only app that destroyed its BrowserWindow on
-  // close). Grant foreground permission and pass proper WorkingDirectory so
-  // single-instance IPC handoff can cleanly show and focus its window.
+  // Tier 2: Launch the shortcut (.lnk) or executable directly so shortcut
+  // arguments and working directory are always respected.
   AllowSetForegroundWindow(ASFW_ANY);
   const std::wstring working_dir = ExtractParentDir(launch_path);
   process_elevation::LaunchUnelevated(launch_path, L"", working_dir);
-}
-
-int TaskbarShell::EnsureStartAppIconSlot(const std::wstring& path_key,
-                                         const std::wstring& icon_source_path) {
-  if (icon_atlas_texture_id_ < 0 || icon_atlas_pixels_.empty() ||
-      path_key.empty() || icon_source_path.empty()) {
-    return -1;
-  }
-  auto it = start_app_icon_slots_.find(path_key);
-  if (it != start_app_icon_slots_.end()) {
-    return it->second;
-  }
-
-  SHFILEINFOW sfi{};
-  if (!SHGetFileInfoW(icon_source_path.c_str(), 0, &sfi, sizeof(sfi),
-                      SHGFI_ICON | SHGFI_LARGEICON) ||
-      !sfi.hIcon) {
-    start_app_icon_slots_[path_key] = -1;
-    return -1;
-  }
-
-  std::vector<uint8_t> cell_rgba;
-  const bool rasterized =
-      RasterizeHiconToPrgba(sfi.hIcon, kIconInnerSize, &cell_rgba);
-  DestroyIcon(sfi.hIcon);
-  if (!rasterized ||
-      cell_rgba.size() !=
-          static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u) {
-    start_app_icon_slots_[path_key] = -1;
-    return -1;
-  }
-
-  const int64_t slot_key = -(++next_start_slot_key_);
-  int slot = AllocateIconAtlasSlot(slot_key);
-  if (slot < 0) {
-    return -1;
-  }
-
-  ClearIconAtlasSlot(slot);
-  const int col = slot % kIconAtlasCols;
-  const int row = slot / kIconAtlasCols;
-  const int dst_x = col * kIconCellSize + kIconInnerPad;
-  const int dst_y = row * kIconCellSize + kIconInnerPad;
-  const size_t row_bytes = static_cast<size_t>(kIconInnerSize) * 4u;
-  for (int y = 0; y < kIconInnerSize; ++y) {
-    const uint8_t* src_row =
-        cell_rgba.data() + static_cast<size_t>(y) * row_bytes;
-    uint8_t* dst_row = icon_atlas_pixels_.data() +
-                       (static_cast<size_t>(dst_y + y) * kIconAtlasWidth +
-                        static_cast<size_t>(dst_x)) *
-                           4u;
-    std::copy_n(src_row, row_bytes, dst_row);
-  }
-  icon_atlas_dirty_ = true;
-  start_app_icon_slots_[path_key] = slot;
-  return slot;
 }
 
 void TaskbarShell::StartPanelWorker() {
@@ -6531,21 +7072,132 @@ void TaskbarShell::StartPanelWorker() {
     std::lock_guard<std::mutex> lock(panel_mutex_);
     panel_worker_stop_ = false;
     pending_cc_refresh_ = false;
-    pending_start_scan_ = false;
     pending_disconnect_wifi_ = false;
     pending_audio_device_id_.clear();
+    panel_shutdown_flag_ = std::make_shared<std::atomic<bool>>(false);
   }
   panel_thread_ = std::thread(&TaskbarShell::PanelWorkerLoop, this);
 }
 
 void TaskbarShell::StopPanelWorker() {
+  std::shared_ptr<std::atomic<bool>> flag;
   {
     std::lock_guard<std::mutex> lock(panel_mutex_);
     panel_worker_stop_ = true;
+    flag = panel_shutdown_flag_;
+  }
+  if (flag) {
+    flag->store(true, std::memory_order_release);
   }
   panel_cv_.notify_all();
   if (panel_thread_.joinable()) {
     panel_thread_.join();
+  }
+}
+
+void TaskbarShell::StartStartMenuWorker() {
+  StopStartMenuWorker();
+  {
+    std::lock_guard<std::mutex> lock(start_menu_mutex_);
+    start_menu_worker_stop_ = false;
+    pending_start_scan_ = false;
+    pending_start_force_refresh_ = false;
+    has_staged_start_scan_ = false;
+  }
+  start_menu_scanning_.store(false, std::memory_order_release);
+  start_menu_thread_ = std::thread(&TaskbarShell::StartMenuWorkerLoop, this);
+}
+
+void TaskbarShell::StopStartMenuWorker() {
+  {
+    std::lock_guard<std::mutex> lock(start_menu_mutex_);
+    start_menu_worker_stop_ = true;
+  }
+  start_menu_cv_.notify_all();
+  if (start_menu_thread_.joinable()) {
+    start_menu_thread_.join();
+  }
+  start_menu_scanning_.store(false, std::memory_order_release);
+}
+
+void TaskbarShell::RegisterStartMenuWatchers() {
+  UnregisterStartMenuWatchers();
+  if (!self_hwnd_) {
+    return;
+  }
+  PIDLIST_ABSOLUTE pidl_user = nullptr;
+  PIDLIST_ABSOLUTE pidl_common = nullptr;
+  SHGetKnownFolderIDList(FOLDERID_Programs, 0, nullptr, &pidl_user);
+  SHGetKnownFolderIDList(FOLDERID_CommonPrograms, 0, nullptr, &pidl_common);
+
+  SHChangeNotifyEntry entries[2]{};
+  int count = 0;
+  if (pidl_user) {
+    entries[count].pidl = pidl_user;
+    entries[count].fRecursive = TRUE;
+    ++count;
+  }
+  if (pidl_common) {
+    entries[count].pidl = pidl_common;
+    entries[count].fRecursive = TRUE;
+    ++count;
+  }
+  if (count > 0) {
+    const LONG events = SHCNE_CREATE | SHCNE_DELETE | SHCNE_RENAMEITEM |
+                        SHCNE_UPDATEDIR | SHCNE_MKDIR | SHCNE_RMDIR |
+                        SHCNE_RENAMEFOLDER | SHCNE_ASSOCCHANGED;
+    sh_notify_id_ = SHChangeNotifyRegister(
+        self_hwnd_,
+        SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery, events,
+        kWmShellNotify, count, entries);
+  }
+  if (pidl_user) {
+    CoTaskMemFree(pidl_user);
+  }
+  if (pidl_common) {
+    CoTaskMemFree(pidl_common);
+  }
+}
+
+void TaskbarShell::UnregisterStartMenuWatchers() {
+  if (sh_notify_id_ != 0) {
+    SHChangeNotifyDeregister(sh_notify_id_);
+    sh_notify_id_ = 0;
+  }
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kStartMenuRescanTimerId);
+  }
+}
+
+void TaskbarShell::ScheduleDebouncedStartMenuRescan() {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  SetTimer(self_hwnd_, kStartMenuRescanTimerId, 1500, nullptr);
+}
+
+void TaskbarShell::OnShellChangeNotifyMessage(WPARAM wparam, LPARAM lparam) {
+  PIDLIST_ABSOLUTE* pidls = nullptr;
+  LONG event = 0;
+  HANDLE lock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wparam),
+                                          static_cast<DWORD>(lparam), &pidls,
+                                          &event);
+  if (lock) {
+    SHChangeNotification_Unlock(lock);
+  }
+  ScheduleDebouncedStartMenuRescan();
+}
+
+void TaskbarShell::OnPackageCatalogChangedMessage() {
+  ScheduleDebouncedStartMenuRescan();
+}
+
+void TaskbarShell::OnStartMenuRescanTimer() {
+  if (self_hwnd_) {
+    KillTimer(self_hwnd_, kStartMenuRescanTimerId);
+  }
+  if (!shutting_down_.load(std::memory_order_acquire)) {
+    QueueStartMenuScan(false);
   }
 }
 
@@ -6557,12 +7209,16 @@ void TaskbarShell::QueueControlCenterRefresh() {
   panel_cv_.notify_one();
 }
 
-void TaskbarShell::QueueStartMenuScan() {
+void TaskbarShell::QueueStartMenuScan(bool force_refresh) {
   {
-    std::lock_guard<std::mutex> lock(panel_mutex_);
+    std::lock_guard<std::mutex> lock(start_menu_mutex_);
     pending_start_scan_ = true;
+    if (force_refresh) {
+      pending_start_force_refresh_ = true;
+    }
   }
-  panel_cv_.notify_one();
+  start_menu_scanning_.store(true, std::memory_order_release);
+  start_menu_cv_.notify_one();
 }
 
 void TaskbarShell::QueueSetAudioDevice(const std::string& id) {
@@ -6763,12 +7419,102 @@ void TaskbarShell::OnTrayIconsUpdatedMessage() {
 }
 
 void TaskbarShell::PanelWorkerLoop() {
-  const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  const bool com_init = SUCCEEDED(com_hr);
+  const HRESULT ro_hr = RoInitialize(RO_INIT_MULTITHREADED);
+  const bool ro_init = SUCCEEDED(ro_hr);
+  bool com_init = false;
+  if (!ro_init && ro_hr != RPC_E_CHANGED_MODE) {
+    com_init = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+  }
+
+  // Subscribe to WinRT PackageCatalog change events on this MTA worker so
+  // Microsoft Store / MSIX installs, updates, and uninstalls trigger live
+  // Start Menu refreshes automatically.
+  using namespace ABI::Windows::ApplicationModel;
+  using namespace ABI::Windows::Foundation;
+  Microsoft::WRL::ComPtr<IPackageCatalog> pkg_catalog;
+  EventRegistrationToken tok_installing{};
+  EventRegistrationToken tok_uninstalling{};
+  EventRegistrationToken tok_updating{};
+  bool has_tok_installing = false;
+  bool has_tok_uninstalling = false;
+  bool has_tok_updating = false;
+
+  std::shared_ptr<std::atomic<bool>> shut_flag;
+  {
+    std::lock_guard<std::mutex> lock(panel_mutex_);
+    if (!panel_shutdown_flag_) {
+      panel_shutdown_flag_ = std::make_shared<std::atomic<bool>>(false);
+    }
+    shut_flag = panel_shutdown_flag_;
+  }
+
+  if (ro_init || ro_hr == RPC_E_CHANGED_MODE) {
+    Microsoft::WRL::ComPtr<IPackageCatalogStatics> cat_statics;
+    Microsoft::WRL::Wrappers::HStringReference cat_cls(
+        RuntimeClass_Windows_ApplicationModel_PackageCatalog);
+    if (SUCCEEDED(RoGetActivationFactory(cat_cls.Get(),
+                                         IID_PPV_ARGS(&cat_statics))) &&
+        cat_statics &&
+        SUCCEEDED(cat_statics->OpenForCurrentUser(&pkg_catalog)) &&
+        pkg_catalog) {
+      HWND notify_hwnd = self_hwnd_;
+
+      using InstallingHandler =
+          ITypedEventHandler<PackageCatalog*, PackageInstallingEventArgs*>;
+      auto on_installing = Microsoft::WRL::Callback<InstallingHandler>(
+          [notify_hwnd, shut_flag](IPackageCatalog*,
+                                   IPackageInstallingEventArgs* args) -> HRESULT {
+            boolean done = FALSE;
+            if (args && SUCCEEDED(args->get_IsComplete(&done)) && done &&
+                notify_hwnd && !shut_flag->load(std::memory_order_acquire)) {
+              PostMessageW(notify_hwnd, kWmPackageCatalogChanged, 0, 0);
+            }
+            return S_OK;
+          });
+      if (SUCCEEDED(pkg_catalog->add_PackageInstalling(on_installing.Get(),
+                                                       &tok_installing))) {
+        has_tok_installing = true;
+      }
+
+      using UninstallingHandler =
+          ITypedEventHandler<PackageCatalog*, PackageUninstallingEventArgs*>;
+      auto on_uninstalling = Microsoft::WRL::Callback<UninstallingHandler>(
+          [notify_hwnd, shut_flag](
+              IPackageCatalog*,
+              IPackageUninstallingEventArgs* args) -> HRESULT {
+            boolean done = FALSE;
+            if (args && SUCCEEDED(args->get_IsComplete(&done)) && done &&
+                notify_hwnd && !shut_flag->load(std::memory_order_acquire)) {
+              PostMessageW(notify_hwnd, kWmPackageCatalogChanged, 0, 0);
+            }
+            return S_OK;
+          });
+      if (SUCCEEDED(pkg_catalog->add_PackageUninstalling(
+              on_uninstalling.Get(), &tok_uninstalling))) {
+        has_tok_uninstalling = true;
+      }
+
+      using UpdatingHandler =
+          ITypedEventHandler<PackageCatalog*, PackageUpdatingEventArgs*>;
+      auto on_updating = Microsoft::WRL::Callback<UpdatingHandler>(
+          [notify_hwnd, shut_flag](IPackageCatalog*,
+                                   IPackageUpdatingEventArgs* args) -> HRESULT {
+            boolean done = FALSE;
+            if (args && SUCCEEDED(args->get_IsComplete(&done)) && done &&
+                notify_hwnd && !shut_flag->load(std::memory_order_acquire)) {
+              PostMessageW(notify_hwnd, kWmPackageCatalogChanged, 0, 0);
+            }
+            return S_OK;
+          });
+      if (SUCCEEDED(pkg_catalog->add_PackageUpdating(on_updating.Get(),
+                                                     &tok_updating))) {
+        has_tok_updating = true;
+      }
+    }
+  }
 
   while (true) {
     bool do_cc = false;
-    bool do_start = false;
     bool do_disconnect_wifi = false;
     bool do_wifi_toggle = false;
     bool wifi_target = true;
@@ -6782,10 +7528,9 @@ void TaskbarShell::PanelWorkerLoop() {
       panel_cv_.wait(lock, [this]() {
         return panel_worker_stop_ ||
                shutting_down_.load(std::memory_order_acquire) ||
-               pending_cc_refresh_ || pending_start_scan_ ||
-               pending_disconnect_wifi_ || has_pending_wifi_toggle_ ||
-               has_pending_bt_toggle_ || !pending_clash_mode_.empty() ||
-               !pending_audio_device_id_.empty();
+               pending_cc_refresh_ || pending_disconnect_wifi_ ||
+               has_pending_wifi_toggle_ || has_pending_bt_toggle_ ||
+               !pending_clash_mode_.empty() || !pending_audio_device_id_.empty();
       });
       if (panel_worker_stop_ ||
           shutting_down_.load(std::memory_order_acquire)) {
@@ -6793,8 +7538,6 @@ void TaskbarShell::PanelWorkerLoop() {
       }
       do_cc = pending_cc_refresh_;
       pending_cc_refresh_ = false;
-      do_start = pending_start_scan_;
-      pending_start_scan_ = false;
       do_disconnect_wifi = pending_disconnect_wifi_;
       pending_disconnect_wifi_ = false;
       do_wifi_toggle = has_pending_wifi_toggle_;
@@ -6847,23 +7590,89 @@ void TaskbarShell::PanelWorkerLoop() {
         PostMessageW(self_hwnd_, kWmControlCenterUpdated, 0, 0);
       }
     }
+  }
 
-    if (do_start && !shutting_down_.load(std::memory_order_acquire)) {
-      std::string user_utf8 = WideToUtf8(shell_panels::QueryCurrentUserName());
-      auto apps =
-          shell_panels::EnumerateStartMenuAppsWithIcons(kIconInnerSize);
-      {
-        std::lock_guard<std::mutex> lock(panel_mutex_);
-        staged_user_name_ = std::move(user_utf8);
-        staged_start_apps_ = std::move(apps);
+  if (shut_flag) {
+    shut_flag->store(true, std::memory_order_release);
+  }
+  if (pkg_catalog) {
+    if (has_tok_installing) {
+      pkg_catalog->remove_PackageInstalling(tok_installing);
+    }
+    if (has_tok_uninstalling) {
+      pkg_catalog->remove_PackageUninstalling(tok_uninstalling);
+    }
+    if (has_tok_updating) {
+      pkg_catalog->remove_PackageUpdating(tok_updating);
+    }
+    pkg_catalog.Reset();
+  }
+
+  if (ro_init) {
+    RoUninitialize();
+  } else if (com_init) {
+    CoUninitialize();
+  }
+}
+
+void TaskbarShell::StartMenuWorkerLoop() {
+  // Dedicated STA thread (RO_INIT_SINGLETHREADED initializes both STA COM for
+  // Shell FOLDERID_AppsFolder + IShellItemImageFactory AND WinRT for
+  // CharacterGroupings Pinyin collation).
+  const HRESULT ro_hr = RoInitialize(RO_INIT_SINGLETHREADED);
+  const bool ro_init = SUCCEEDED(ro_hr);
+  bool com_init = false;
+  if (!ro_init && ro_hr != RPC_E_CHANGED_MODE) {
+    com_init = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+  }
+
+  shell_panels::StartMenuIconCache icon_cache;
+
+  while (true) {
+    bool force_refresh = false;
+    {
+      std::unique_lock<std::mutex> lock(start_menu_mutex_);
+      start_menu_cv_.wait(lock, [this]() {
+        return start_menu_worker_stop_ ||
+               shutting_down_.load(std::memory_order_acquire) ||
+               pending_start_scan_;
+      });
+      if (start_menu_worker_stop_ ||
+          shutting_down_.load(std::memory_order_acquire)) {
+        break;
       }
-      if (self_hwnd_ && !shutting_down_.load(std::memory_order_acquire)) {
-        PostMessageW(self_hwnd_, kWmStartAppsUpdated, 0, 0);
-      }
+      pending_start_scan_ = false;
+      force_refresh = pending_start_force_refresh_;
+      pending_start_force_refresh_ = false;
+    }
+
+    start_menu_scanning_.store(true, std::memory_order_release);
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    auto scan = shell_panels::EnumerateStartMenuAppsOnSta(
+        kIconInnerSize, force_refresh, &icon_cache);
+
+    bool more_pending = false;
+    {
+      std::lock_guard<std::mutex> lock(start_menu_mutex_);
+      staged_start_scan_ = std::move(scan);
+      has_staged_start_scan_ = true;
+      more_pending = pending_start_scan_;
+    }
+    if (!more_pending) {
+      start_menu_scanning_.store(false, std::memory_order_release);
+    }
+    if (self_hwnd_ && !shutting_down_.load(std::memory_order_acquire)) {
+      PostMessageW(self_hwnd_, kWmStartAppsUpdated, 0, 0);
     }
   }
 
-  if (com_init) {
+  start_menu_scanning_.store(false, std::memory_order_release);
+  if (ro_init) {
+    RoUninitialize();
+  } else if (com_init) {
     CoUninitialize();
   }
 }
@@ -6932,88 +7741,169 @@ void TaskbarShell::OnStartAppsUpdatedMessage() {
   if (shutting_down_.load(std::memory_order_acquire)) {
     return;
   }
-  std::vector<shell_panels::StartMenuAppEntry> apps;
-  std::string user_name;
+  shell_panels::StartMenuScanResult scan{};
   {
-    std::lock_guard<std::mutex> lock(panel_mutex_);
-    apps = std::move(staged_start_apps_);
-    user_name = staged_user_name_;
+    std::lock_guard<std::mutex> lock(start_menu_mutex_);
+    if (!has_staged_start_scan_) {
+      return;
+    }
+    scan = std::move(staged_start_scan_);
+    has_staged_start_scan_ = false;
   }
+
+  const std::string user_name = WideToUtf8(scan.user_name);
   if (!user_name.empty()) {
-    cached_user_name_ = std::move(user_name);
+    cached_user_name_ = user_name;
   }
-  if (!apps.empty()) {
-    cached_start_apps_cache_.clear();
-    cached_start_apps_cache_.reserve(apps.size());
-    const size_t expected_bytes =
-        static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u;
-    for (const auto& app : apps) {
-      const std::wstring key = ToLowerStr(app.shortcut_path);
-      int slot = -1;
-      auto existing = start_app_icon_slots_.find(key);
-      if (existing != start_app_icon_slots_.end()) {
-        slot = existing->second;
-      } else if (app.icon_prgba.size() == expected_bytes &&
-                 !icon_atlas_pixels_.empty()) {
-        const int64_t slot_key = -(++next_start_slot_key_);
-        slot = AllocateIconAtlasSlot(slot_key);
+
+  if (scan.apps.empty() && !cached_start_apps_cache_.empty()) {
+    if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
+      channel_->InvokeMethod(
+          "onStartMenuUpdated",
+          std::make_unique<flutter::EncodableValue>(BuildStartMenuPayload()));
+    }
+    return;
+  }
+
+  // Reclaim Start Menu atlas slots belonging to uninstalled apps before
+  // allocating slots for newly installed apps.
+  std::unordered_set<std::wstring> alive_keys;
+  alive_keys.reserve(scan.apps.size());
+  for (const auto& app : scan.apps) {
+    alive_keys.insert(ToLowerStr(app.id));
+  }
+  for (auto it = start_menu_icon_slots_.begin();
+       it != start_menu_icon_slots_.end();) {
+    if (alive_keys.find(it->first) == alive_keys.end()) {
+      const int slot = it->second.slot;
+      if (slot >= 0 && slot < kStartMenuAtlasMaxSlots &&
+          start_menu_atlas_slot_key_[static_cast<size_t>(slot)] == it->first) {
+        start_menu_atlas_slot_key_[static_cast<size_t>(slot)].clear();
+        ClearStartMenuAtlasSlot(slot);
+      }
+      it = start_menu_icon_slots_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  cached_start_apps_cache_.clear();
+  cached_start_apps_cache_.reserve(scan.apps.size());
+  const size_t expected_bytes =
+      static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u;
+
+  for (const auto& app : scan.apps) {
+    const std::wstring key = ToLowerStr(app.id);
+    int slot = -1;
+    auto existing = start_menu_icon_slots_.find(key);
+    if (app.icon_prgba.size() == expected_bytes &&
+        !start_menu_atlas_pixels_.empty()) {
+      if (existing != start_menu_icon_slots_.end() &&
+          existing->second.slot >= 0 &&
+          existing->second.slot < kStartMenuAtlasMaxSlots) {
+        slot = existing->second.slot;
+        if (!app.icon_reused_from_cache ||
+            existing->second.thumb_id != app.thumbnail_cache_id) {
+          WriteStartMenuAtlasCell(slot, app.icon_prgba);
+          existing->second.thumb_id = app.thumbnail_cache_id;
+        }
+      } else {
+        slot = AllocateStartMenuAtlasSlot(key);
         if (slot >= 0) {
-          ClearIconAtlasSlot(slot);
-          const int col = slot % kIconAtlasCols;
-          const int row = slot / kIconAtlasCols;
-          const int dst_x = col * kIconCellSize + kIconInnerPad;
-          const int dst_y = row * kIconCellSize + kIconInnerPad;
-          const size_t row_bytes = static_cast<size_t>(kIconInnerSize) * 4u;
-          for (int y = 0; y < kIconInnerSize; ++y) {
-            const uint8_t* src_row =
-                app.icon_prgba.data() + static_cast<size_t>(y) * row_bytes;
-            uint8_t* dst_row =
-                icon_atlas_pixels_.data() +
-                (static_cast<size_t>(dst_y + y) * kIconAtlasWidth +
-                 static_cast<size_t>(dst_x)) *
-                    4u;
-            std::copy_n(src_row, row_bytes, dst_row);
-          }
-          icon_atlas_dirty_ = true;
-          start_app_icon_slots_[key] = slot;
+          WriteStartMenuAtlasCell(slot, app.icon_prgba);
+          start_menu_icon_slots_[key] =
+              StartMenuAtlasSlotInfo{slot, app.thumbnail_cache_id};
         }
       }
+    } else if (existing != start_menu_icon_slots_.end() &&
+               existing->second.slot >= 0 && app.icon_reused_from_cache) {
+      slot = existing->second.slot;
+    }
 
-      flutter::EncodableMap item;
-      item[flutter::EncodableValue("name")] =
-          flutter::EncodableValue(WideToUtf8(app.name));
-      item[flutter::EncodableValue("shortcutPath")] =
-          flutter::EncodableValue(WideToUtf8(app.shortcut_path));
-      item[flutter::EncodableValue("targetPath")] =
-          flutter::EncodableValue(WideToUtf8(app.target_path));
-      item[flutter::EncodableValue("iconSlot")] = flutter::EncodableValue(slot);
-      item[flutter::EncodableValue("installedTime")] =
-          flutter::EncodableValue(app.installed_time_sec);
-      cached_start_apps_cache_.push_back(std::move(item));
-    }
-    if (icon_atlas_dirty_) {
-      PublishIconAtlas();
-      icon_atlas_dirty_ = false;
-    }
-    last_start_scan_ms_ = GetTickCount64();
+    flutter::EncodableMap item;
+    item[flutter::EncodableValue("id")] =
+        flutter::EncodableValue(WideToUtf8(app.id));
+    item[flutter::EncodableValue("aumid")] =
+        flutter::EncodableValue(WideToUtf8(app.aumid));
+    item[flutter::EncodableValue("name")] =
+        flutter::EncodableValue(WideToUtf8(app.name));
+    item[flutter::EncodableValue("launchType")] =
+        flutter::EncodableValue(app.launch_type);
+    item[flutter::EncodableValue("shortcutPath")] =
+        flutter::EncodableValue(WideToUtf8(app.shortcut_path));
+    item[flutter::EncodableValue("targetPath")] =
+        flutter::EncodableValue(WideToUtf8(app.target_path));
+    item[flutter::EncodableValue("folderName")] =
+        flutter::EncodableValue(WideToUtf8(app.folder_name));
+    item[flutter::EncodableValue("folderGroupKey")] =
+        flutter::EncodableValue(app.folder_group_key);
+    item[flutter::EncodableValue("groupKey")] =
+        flutter::EncodableValue(app.group_key);
+    item[flutter::EncodableValue("sortKey")] =
+        flutter::EncodableValue(WideToUtf8(app.sort_key));
+    item[flutter::EncodableValue("searchAliases")] =
+        flutter::EncodableValue(WideToUtf8(app.search_aliases));
+    item[flutter::EncodableValue("iconSlot")] = flutter::EncodableValue(slot);
+    item[flutter::EncodableValue("installedTime")] =
+        flutter::EncodableValue(app.installed_time_sec);
+    item[flutter::EncodableValue("isRecentlyAdded")] =
+        flutter::EncodableValue(app.is_recently_added);
+    item[flutter::EncodableValue("isSystemApp")] =
+        flutter::EncodableValue(app.is_system_app);
+    item[flutter::EncodableValue("isAuxiliary")] =
+        flutter::EncodableValue(app.is_auxiliary);
+    cached_start_apps_cache_.push_back(std::move(item));
   }
+
+  cached_recent_apps_cache_.clear();
+  cached_recent_apps_cache_.reserve(scan.recent_indices.size());
+  for (size_t idx : scan.recent_indices) {
+    if (idx < cached_start_apps_cache_.size()) {
+      cached_recent_apps_cache_.push_back(cached_start_apps_cache_[idx]);
+    }
+  }
+
+  if (start_menu_atlas_dirty_) {
+    PublishStartMenuAtlas();
+    start_menu_atlas_dirty_ = false;
+  }
+
+  ++start_menu_revision_;
+  last_start_scan_ms_ = GetTickCount64();
 
   if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
-    flutter::EncodableList app_list;
-    app_list.reserve(cached_start_apps_cache_.size());
-    for (const auto& entry : cached_start_apps_cache_) {
-      app_list.push_back(flutter::EncodableValue(entry));
-    }
-    flutter::EncodableMap res;
-    res[flutter::EncodableValue("userName")] =
-        flutter::EncodableValue(cached_user_name_.empty() ? "Windows"
-                                                          : cached_user_name_);
-    res[flutter::EncodableValue("apps")] =
-        flutter::EncodableValue(std::move(app_list));
     channel_->InvokeMethod(
         "onStartMenuUpdated",
-        std::make_unique<flutter::EncodableValue>(std::move(res)));
+        std::make_unique<flutter::EncodableValue>(BuildStartMenuPayload()));
   }
+}
+
+flutter::EncodableMap TaskbarShell::BuildStartMenuPayload() const {
+  flutter::EncodableList app_list;
+  app_list.reserve(cached_start_apps_cache_.size());
+  for (const auto& entry : cached_start_apps_cache_) {
+    app_list.push_back(flutter::EncodableValue(entry));
+  }
+
+  flutter::EncodableList recent_list;
+  recent_list.reserve(cached_recent_apps_cache_.size());
+  for (const auto& entry : cached_recent_apps_cache_) {
+    recent_list.push_back(flutter::EncodableValue(entry));
+  }
+
+  flutter::EncodableMap res;
+  res[flutter::EncodableValue("userName")] =
+      flutter::EncodableValue(cached_user_name_.empty() ? "Windows"
+                                                        : cached_user_name_);
+  res[flutter::EncodableValue("revision")] =
+      flutter::EncodableValue(start_menu_revision_);
+  res[flutter::EncodableValue("isScanning")] = flutter::EncodableValue(
+      start_menu_scanning_.load(std::memory_order_acquire));
+  res[flutter::EncodableValue("apps")] =
+      flutter::EncodableValue(std::move(app_list));
+  res[flutter::EncodableValue("recentApps")] =
+      flutter::EncodableValue(std::move(recent_list));
+  return res;
 }
 
 flutter::EncodableMap TaskbarShell::QueryControlCenterState() {
@@ -7065,25 +7955,16 @@ flutter::EncodableMap TaskbarShell::QueryControlCenterState() {
   return res;
 }
 
-flutter::EncodableMap TaskbarShell::QueryStartMenuApps() {
+flutter::EncodableMap TaskbarShell::QueryStartMenuApps(bool force_refresh) {
   const ULONGLONG now = GetTickCount64();
-  if (cached_start_apps_cache_.empty() || (now - last_start_scan_ms_) > 60000) {
-    QueueStartMenuScan();
+  if (force_refresh) {
+    QueueStartMenuScan(true);
+  } else if (!start_menu_scanning_.load(std::memory_order_acquire) &&
+             (cached_start_apps_cache_.empty() ||
+              (now - last_start_scan_ms_) > 300000)) {
+    QueueStartMenuScan(false);
   }
-
-  flutter::EncodableList app_list;
-  app_list.reserve(cached_start_apps_cache_.size());
-  for (const auto& entry : cached_start_apps_cache_) {
-    app_list.push_back(flutter::EncodableValue(entry));
-  }
-
-  flutter::EncodableMap res;
-  res[flutter::EncodableValue("userName")] =
-      flutter::EncodableValue(cached_user_name_.empty() ? "Windows"
-                                                        : cached_user_name_);
-  res[flutter::EncodableValue("apps")] =
-      flutter::EncodableValue(std::move(app_list));
-  return res;
+  return BuildStartMenuPayload();
 }
 
 void TaskbarShell::OpenSystemUri(const std::string& uri) {

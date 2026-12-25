@@ -175,7 +175,9 @@ class NativeBridge {
           .map(AppWindowItem.fromMap)
           .where(
             (item) =>
-                item.hwnd != 0 || (item.isPinned && item.exePath.isNotEmpty),
+                item.hwnd != 0 ||
+                (item.isPinned &&
+                    (item.exePath.isNotEmpty || item.aumid.isNotEmpty)),
           )
           .toList(growable: false);
     } catch (_) {
@@ -267,12 +269,18 @@ class NativeBridge {
     int hwnd = 0,
     String exePath = '',
     String title = '',
+    String aumid = '',
+    String shortcutPath = '',
+    bool keepOverlayOpen = false,
   }) async {
     try {
       final res = await _channel.invokeMethod<bool>('pinApp', {
         'hwnd': hwnd,
         'exePath': exePath,
         'title': title,
+        'aumid': aumid,
+        'shortcutPath': shortcutPath,
+        'keepOverlayOpen': keepOverlayOpen,
       });
       return res ?? false;
     } catch (_) {}
@@ -282,11 +290,13 @@ class NativeBridge {
   Future<bool> unpinApp({
     int hwnd = 0,
     String exePath = '',
+    String aumid = '',
   }) async {
     try {
       final res = await _channel.invokeMethod<bool>('unpinApp', {
         'hwnd': hwnd,
         'exePath': exePath,
+        if (aumid.isNotEmpty) 'aumid': aumid,
       });
       return res ?? false;
     } catch (_) {}
@@ -296,6 +306,22 @@ class NativeBridge {
   Future<void> launchAppPath(String exePath) async {
     try {
       await _channel.invokeMethod<void>('launchAppPath', {'exePath': exePath});
+    } catch (_) {}
+  }
+
+  Future<void> launchStartApp({
+    required String aumid,
+    required String shortcutPath,
+    required String targetPath,
+    required String launchType,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('launchStartApp', {
+        'aumid': aumid,
+        'shortcutPath': shortcutPath,
+        'targetPath': targetPath,
+        'launchType': launchType,
+      });
     } catch (_) {}
   }
 
@@ -541,15 +567,17 @@ class NativeBridge {
     } catch (_) {}
   }
 
-  Future<StartMenuData> getStartMenuApps() async {
+  Future<StartMenuData?> getStartMenuApps({bool forceRefresh = false}) async {
     try {
-      final res = await _channel
-          .invokeMethod<Map<Object?, Object?>>('getStartMenuApps');
+      final res = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'getStartMenuApps',
+        {'forceRefresh': forceRefresh},
+      );
       if (res != null) {
         return StartMenuData.fromMap(res);
       }
     } catch (_) {}
-    return const StartMenuData();
+    return null;
   }
 
   Future<BackdropInfo?> setVolumePopupRegion({

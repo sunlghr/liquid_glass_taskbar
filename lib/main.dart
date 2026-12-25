@@ -75,6 +75,8 @@ class _ActiveOverlay {
     required this.left,
     required this.width,
     required this.height,
+    required this.baseWidth,
+    required this.baseHeight,
     required this.radius,
     this.contextMenuItems = const [],
     this.previewGroupKey,
@@ -88,6 +90,8 @@ class _ActiveOverlay {
   final double left;
   final double width;
   final double height;
+  final double baseWidth;
+  final double baseHeight;
   final double radius;
   final List<LiquidContextMenuAction> contextMenuItems;
   final String? previewGroupKey;
@@ -216,6 +220,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
   late SystemStatus _systemStatus = widget.initialSystemStatus;
   late ControlCenterState _controlState = widget.initialControlCenterState;
   late StartMenuData _startMenuData = widget.initialStartMenuData;
+  bool _startMenuLoading = false;
   late List<TrayIconItem> _trayIcons = widget.initialTrayIcons;
   late EverythingStatus _everythingStatus = widget.initialEverythingStatus;
   late EverythingSearchResponse _everythingResponse =
@@ -382,7 +387,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
 
     _startUpdatedSub = NativeBridge.instance.onStartMenuUpdated.listen((data) {
       if (!mounted) return;
-      setState(() => _startMenuData = data);
+      _applyStartMenuData(data);
     });
 
     _trayIconsSub = NativeBridge.instance.onTrayIconsUpdated.listen((icons) {
@@ -404,6 +409,11 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     });
 
     unawaited(_refreshTrayIcons());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_refreshStartMenuApps());
+      }
+    });
 
     // WinEventProc pushes onWindowsChanged and StatusWorkerLoop pushes
     // onStatusChanged on changes; keep a low-frequency 5s fallback only.
@@ -486,11 +496,32 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     setState(() => _controlState = state);
   }
 
-  Future<void> _refreshStartMenuApps() async {
+  void _applyStartMenuData(StartMenuData data) {
+    if (data.revision != 0 && data.revision < _startMenuData.revision) {
+      return;
+    }
+    setState(() {
+      _startMenuData = data;
+      _startMenuLoading = data.isScanning && data.apps.isEmpty;
+    });
+  }
+
+  Future<void> _refreshStartMenuApps({bool forceRefresh = false}) async {
     if (!widget.enableNativeBridge) return;
-    final data = await NativeBridge.instance.getStartMenuApps();
+    if (_startMenuData.apps.isEmpty && !_startMenuLoading && mounted) {
+      setState(() => _startMenuLoading = true);
+    }
+    final data = await NativeBridge.instance.getStartMenuApps(
+      forceRefresh: forceRefresh,
+    );
     if (!mounted) return;
-    setState(() => _startMenuData = data);
+    if (data == null) {
+      if (_startMenuLoading) {
+        setState(() => _startMenuLoading = false);
+      }
+      return;
+    }
+    _applyStartMenuData(data);
   }
 
   Future<void> _refreshEverythingStatus() async {
@@ -530,7 +561,10 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       a.marginBottom != b.marginBottom ||
       a.iconAtlasTextureId != b.iconAtlasTextureId ||
       a.iconAtlasCols != b.iconAtlasCols ||
-      a.iconAtlasRows != b.iconAtlasRows;
+      a.iconAtlasRows != b.iconAtlasRows ||
+      a.startMenuAtlasTextureId != b.startMenuAtlasTextureId ||
+      a.startMenuAtlasCols != b.startMenuAtlasCols ||
+      a.startMenuAtlasRows != b.startMenuAtlasRows;
 
   void _notifyOverlayChanged() {
     if (!mounted) return;
@@ -596,12 +630,19 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
         }),
       );
     }
+    final baseW = LiquidTrayOverflowPanel.widthForCount(_trayIcons.length);
+    final baseH = LiquidTrayOverflowPanel.heightForCount(
+      _trayIcons.length,
+      hasNotice: _trayUipiNotice != null && _trayUipiNotice!.isNotEmpty,
+    );
     _activeOverlay = _ActiveOverlay(
       id: active.id,
       kind: active.kind,
       left: nextLeft,
       width: nextWidth,
       height: nextHeight,
+      baseWidth: baseW,
+      baseHeight: baseH,
       radius: active.radius,
     );
     _notifyOverlayChanged();
@@ -678,6 +719,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       left: nextLeft,
       width: nextWidth,
       height: nextHeight,
+      baseWidth: layout.unscaledWidth,
+      baseHeight: layout.unscaledHeight,
       radius: active.radius,
       previewGroupKey: live.effectiveGroupKey,
       previewAnchorX: anchorX,
@@ -794,8 +837,22 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     _cancelPreviewTimers();
     if (!item.isRunning || item.effectiveSubWindows.isEmpty) {
       _closeOverlay();
-      if (item.exePath.isNotEmpty && widget.enableNativeBridge) {
-        NativeBridge.instance.launchAppPath(item.exePath);
+      if (widget.enableNativeBridge) {
+        final useAumidLaunch =
+            item.aumid.contains('!') ||
+            (item.aumid.isNotEmpty && item.exePath.isEmpty);
+        if (useAumidLaunch) {
+          unawaited(
+            NativeBridge.instance.launchStartApp(
+              aumid: item.aumid,
+              shortcutPath: '',
+              targetPath: '',
+              launchType: 'uwp',
+            ),
+          );
+        } else if (item.exePath.isNotEmpty) {
+          NativeBridge.instance.launchAppPath(item.exePath);
+        }
       }
       return;
     }
@@ -906,7 +963,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       kind: _OverlayKind.contextMenu,
       anchorX: anchorX,
       viewportWidth: viewportWidth,
-      width: LiquidTaskbarContextMenu.defaultWidth,
+      width: LiquidTaskbarContextMenu.computeWidth(context, items),
       height: LiquidTaskbarContextMenu.heightForCount(items.length),
       radius: LiquidTaskbarContextMenu.menuRadius,
       contextMenuItems: items,
@@ -962,10 +1019,10 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     }
     final scale = widget.tuning.popupScale.clamp(0.75, 1.25);
     final scaledW =
-        (width * scale).clamp(110.0, viewportWidth - 16.0).roundToDouble();
+        (width * scale).clamp(110.0, viewportWidth - 16.0).ceilToDouble();
     final scaledH = (height * scale)
         .clamp(40.0, _baseHeadroom - _menuGapAboveBar - 8.0)
-        .roundToDouble();
+        .ceilToDouble();
     final scaledRadius = (radius * scale).clamp(10.0, 34.0);
     final barHeight = widget.tuning.capsuleHeight;
     final bottomOffset = barHeight + _menuGapAboveBar;
@@ -1001,6 +1058,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       left: left,
       width: scaledW,
       height: scaledH,
+      baseWidth: width,
+      baseHeight: height,
       radius: scaledRadius,
       contextMenuItems: contextMenuItems,
       previewGroupKey: previewGroupKey,
@@ -1187,7 +1246,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       kind: _OverlayKind.contextMenu,
       anchorX: anchorX,
       viewportWidth: viewportWidth,
-      width: LiquidTaskbarContextMenu.defaultWidth,
+      width: LiquidTaskbarContextMenu.computeWidth(context, items),
       height: LiquidTaskbarContextMenu.heightForCount(items.length),
       radius: LiquidTaskbarContextMenu.menuRadius,
       contextMenuItems: items,
@@ -1210,12 +1269,14 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
               NativeBridge.instance.unpinApp(
                 hwnd: item.hwnd,
                 exePath: item.exePath,
+                aumid: item.aumid,
               );
             } else {
               NativeBridge.instance.pinApp(
                 hwnd: item.hwnd,
                 exePath: item.exePath,
-                title: item.title,
+                title: item.displayAppName,
+                aumid: item.aumid,
               );
             }
           } else {
@@ -1225,7 +1286,10 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
                     final same = (item.hwnd != 0 && w.hwnd == item.hwnd) ||
                         (item.exePath.isNotEmpty &&
                             w.exePath.toLowerCase() ==
-                                item.exePath.toLowerCase());
+                                item.exePath.toLowerCase()) ||
+                        (item.aumid.isNotEmpty &&
+                            w.aumid.toLowerCase() ==
+                                item.aumid.toLowerCase());
                     if (!same) return w;
                     return w.copyWith(isPinned: !item.isPinned);
                   })
@@ -1235,19 +1299,20 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           }
         },
       ),
-      LiquidContextMenuAction(
-        icon: Icons.folder_open_rounded,
-        label: '打开所在位置',
-        onTap: () {
-          _closeOverlay();
-          if (widget.enableNativeBridge) {
-            NativeBridge.instance.openWindowLocation(
-              hwnd: item.hwnd,
-              exePath: item.exePath,
-            );
-          }
-        },
-      ),
+      if (item.hwnd != 0 || item.exePath.isNotEmpty)
+        LiquidContextMenuAction(
+          icon: Icons.folder_open_rounded,
+          label: '打开所在位置',
+          onTap: () {
+            _closeOverlay();
+            if (widget.enableNativeBridge) {
+              NativeBridge.instance.openWindowLocation(
+                hwnd: item.hwnd,
+                exePath: item.exePath,
+              );
+            }
+          },
+        ),
       if (item.hasMultipleWindows && item.hwnd != 0)
         LiquidContextMenuAction(
           icon: Icons.add_box_outlined,
@@ -1285,7 +1350,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
       kind: _OverlayKind.contextMenu,
       anchorX: anchorX,
       viewportWidth: viewportWidth,
-      width: LiquidTaskbarContextMenu.defaultWidth,
+      width: LiquidTaskbarContextMenu.computeWidth(context, items),
       height: LiquidTaskbarContextMenu.heightForCount(items.length),
       radius: LiquidTaskbarContextMenu.menuRadius,
       contextMenuItems: items,
@@ -1319,7 +1384,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
         kind: _OverlayKind.contextMenu,
         anchorX: anchorX,
         viewportWidth: viewportWidth,
-        width: LiquidTaskbarContextMenu.wideWidth,
+        width: LiquidTaskbarContextMenu.computeWidth(context, items),
         height: LiquidTaskbarContextMenu.heightForCount(items.length),
         radius: LiquidTaskbarContextMenu.menuRadius,
         contextMenuItems: items,
@@ -1344,7 +1409,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
         kind: _OverlayKind.contextMenu,
         anchorX: anchorX,
         viewportWidth: viewportWidth,
-        width: LiquidTaskbarContextMenu.defaultWidth,
+        width: LiquidTaskbarContextMenu.computeWidth(context, items),
         height: LiquidTaskbarContextMenu.heightForCount(items.length),
         radius: LiquidTaskbarContextMenu.menuRadius,
         contextMenuItems: items,
@@ -1712,7 +1777,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           isDarkGlass: isDark,
           tuning: widget.tuning,
           glassSettings: glassSettings,
-          menuWidth: overlay.width / scale,
+          menuWidth: overlay.baseWidth,
           targetWidth: overlay.width,
           targetHeight: overlay.height,
           targetRadius: overlay.radius,
@@ -1894,21 +1959,60 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           targetRadius: overlay.radius,
           data: _startMenuData,
           pinnedWindows: _windows,
+          isLoading: _startMenuLoading,
           updatePending: _systemStatus.updatePending,
           iconAtlasTextureId: _overlayBackdrop.iconAtlasTextureId,
           iconAtlasCols: _overlayBackdrop.iconAtlasCols,
           iconAtlasRows: _overlayBackdrop.iconAtlasRows,
+          startMenuAtlasTextureId: _overlayBackdrop.startMenuAtlasTextureId,
+          startMenuAtlasCols: _overlayBackdrop.startMenuAtlasCols,
+          startMenuAtlasRows: _overlayBackdrop.startMenuAtlasRows,
           onLaunchPath: (path) {
             _closeOverlay();
             if (widget.enableNativeBridge) {
               NativeBridge.instance.launchAppPath(path);
             }
           },
-          onPinApp: (exePath, name) {
+          onLaunchApp: (app) {
+            _closeOverlay();
             if (widget.enableNativeBridge) {
-              NativeBridge.instance.pinApp(exePath: exePath, title: name);
+              unawaited(
+                NativeBridge.instance.launchStartApp(
+                  aumid: app.aumid,
+                  shortcutPath: app.shortcutPath,
+                  targetPath: app.targetPath,
+                  launchType: app.launchType,
+                ),
+              );
             }
           },
+          onPinApp: (exePath, name) {
+            if (widget.enableNativeBridge) {
+              unawaited(
+                NativeBridge.instance.pinApp(
+                  exePath: exePath,
+                  title: name,
+                  keepOverlayOpen: true,
+                ),
+              );
+            }
+          },
+          onPinStartApp: (app) {
+            if (widget.enableNativeBridge) {
+              unawaited(
+                NativeBridge.instance.pinApp(
+                  exePath: app.targetPath,
+                  title: app.name,
+                  aumid: app.aumid,
+                  shortcutPath: app.shortcutPath,
+                  keepOverlayOpen: true,
+                ),
+              );
+            }
+          },
+          onRefreshApps: () => unawaited(
+            _refreshStartMenuApps(forceRefresh: true),
+          ),
           onPowerAction: (action) {
             _closeOverlay();
             if (widget.enableNativeBridge) {
@@ -1934,6 +2038,9 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           iconAtlasTextureId: _overlayBackdrop.iconAtlasTextureId,
           iconAtlasCols: _overlayBackdrop.iconAtlasCols,
           iconAtlasRows: _overlayBackdrop.iconAtlasRows,
+          startMenuAtlasTextureId: _overlayBackdrop.startMenuAtlasTextureId,
+          startMenuAtlasCols: _overlayBackdrop.startMenuAtlasCols,
+          startMenuAtlasRows: _overlayBackdrop.startMenuAtlasRows,
           searchAtlasTextureId: _overlayBackdrop.searchAtlasTextureId,
           searchAtlasCols: _overlayBackdrop.searchAtlasCols,
           searchAtlasRows: _overlayBackdrop.searchAtlasRows,
@@ -1965,6 +2072,20 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
             _closeOverlay();
             if (widget.enableNativeBridge) {
               unawaited(NativeBridge.instance.openSearchResult(path));
+            }
+          },
+          onLaunchStartApp: (app, queryToRecord) {
+            _recordRecentSearchQuery(queryToRecord);
+            _closeOverlay();
+            if (widget.enableNativeBridge) {
+              unawaited(
+                NativeBridge.instance.launchStartApp(
+                  aumid: app.aumid,
+                  shortcutPath: app.shortcutPath,
+                  targetPath: app.targetPath,
+                  launchType: app.launchType,
+                ),
+              );
             }
           },
           onRevealPath: (path) {

@@ -5,7 +5,10 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+struct IWICImagingFactory;
 
 namespace shell_panels {
 
@@ -48,11 +51,39 @@ struct ClashVergeHotkeyInfo {
 };
 
 struct StartMenuAppEntry {
-  std::wstring name;
-  std::wstring shortcut_path;
-  std::wstring target_path;
+  std::wstring id;                  // Canonical unique id (AUMID or fallback)
+  std::wstring aumid;               // System.AppUserModel.ID
+  std::wstring name;                // Localized display name (SIGDN_NORMALDISPLAY)
+  std::string launch_type;          // "win32" | "uwp" | "msix" | "shell"
+  std::wstring shortcut_path;       // BestShortcut .lnk path (if any)
+  std::wstring target_path;         // TargetParsingPath / install path
+  std::wstring folder_name;         // SuiteDisplayName (>=2 non-aux items only)
+  std::string folder_group_key;     // "#" or "A".."Z" for folder_name (empty if none)
+  std::string group_key;            // "#" or "A".."Z"
+  std::wstring sort_key;            // Stable locale-collated sort key
+  std::wstring search_aliases;      // Space-separated aliases (exe/lnk/folder/pinyin)
   int64_t installed_time_sec = 0;   // Unix epoch seconds for "Recently Installed"
-  std::vector<uint8_t> icon_prgba;  // 60x60 premultiplied RGBA rasterized off-thread
+  bool is_recently_added = false;
+  bool is_system_app = false;
+  bool is_auxiliary = false;
+  uint64_t thumbnail_cache_id = 0;
+  std::vector<uint8_t> icon_prgba;  // icon_size x icon_size premultiplied RGBA
+  bool icon_reused_from_cache = false;
+};
+
+struct StartMenuCachedIcon {
+  uint64_t thumbnail_cache_id = 0;
+  bool has_icon = false;
+  std::vector<uint8_t> prgba;
+};
+
+using StartMenuIconCache =
+    std::unordered_map<std::wstring, StartMenuCachedIcon>;
+
+struct StartMenuScanResult {
+  std::wstring user_name;
+  std::vector<StartMenuAppEntry> apps;
+  std::vector<size_t> recent_indices;
 };
 
 ControlCenterSnapshot QueryControlCenterSnapshot(
@@ -68,7 +99,21 @@ ClashVergeHotkeyInfo QueryClashVergeHotkeyInfo();
 std::wstring QueryCurrentUserName();
 bool QueryWindowsUpdatePending();
 bool InitiatePowerActionWithUpdates(bool restart, bool install_updates);
-std::vector<StartMenuAppEntry> EnumerateStartMenuAppsWithIcons(int icon_size);
+
+// Enumerates FOLDERID_AppsFolder on a dedicated STA thread (with RoInitialize
+// single-threaded), resolving localized display names, Pinyin group keys,
+// true install timestamps (with first-seen persistence), and alpha-safe PRGBA
+// icons via IShellItemImageFactory.
+StartMenuScanResult EnumerateStartMenuAppsOnSta(int icon_size,
+                                                bool force_refresh,
+                                                StartMenuIconCache* icon_cache);
+
+// Extracts an alpha-safe icon for a single FOLDERID_AppsFolder item by AUMID
+// (must be called on an STA thread, such as the UI thread for pinned apps).
+bool ExtractAppsFolderIconPrgba(const std::wstring& aumid,
+                                int icon_size,
+                                IWICImagingFactory* wic,
+                                std::vector<uint8_t>* out_pixels);
 
 }  // namespace shell_panels
 

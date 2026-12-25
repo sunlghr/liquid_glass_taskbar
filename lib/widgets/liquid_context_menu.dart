@@ -42,6 +42,47 @@ class LiquidTaskbarContextMenu extends StatefulWidget {
 
   static double heightForCount(int count) => inset * 2 + rowHeight * count;
 
+  /// Measures every menu label using the hovered bold style (`FontWeight.w600`,
+  /// `letterSpacing: 0`) merged onto [Theme.of(context).textTheme.bodyMedium]
+  /// so hover bolding never truncates any label at any system text scale.
+  static double computeWidth(
+    BuildContext context,
+    List<LiquidContextMenuAction> items, {
+    double minWidth = defaultWidth,
+    double maxWidth = 260.0,
+  }) {
+    final baseStyle =
+        (Theme.of(context).textTheme.bodyMedium ?? const TextStyle()).copyWith(
+      fontSize: 13,
+      fontWeight: FontWeight.w600,
+      letterSpacing: 0,
+      height: 1.1,
+    );
+    final textScaler = MediaQuery.textScalerOf(context);
+    final textDirection =
+        Directionality.maybeOf(context) ?? TextDirection.ltr;
+    double maxTextWidth = 0.0;
+    final painter = TextPainter(
+      maxLines: 1,
+      textDirection: textDirection,
+      textScaler: textScaler,
+    );
+    for (final item in items) {
+      painter
+        ..text = TextSpan(text: item.label, style: baseStyle)
+        ..layout();
+      if (painter.width > maxTextWidth) {
+        maxTextWidth = painter.width;
+      }
+    }
+    painter.dispose();
+    // Horizontal overhead: outer inset*2 (8) + row horizontal padding (20) +
+    // icon (15) + icon-text gap (8) + safety buffer (8).
+    final requiredWidth =
+        maxTextWidth.ceilToDouble() + inset * 2 + 20.0 + 15.0 + 8.0 + 8.0;
+    return requiredWidth.clamp(minWidth, maxWidth).ceilToDouble();
+  }
+
   final bool isDarkGlass;
   final GlassTuningConfig tuning;
   final LiquidGlassSettings? glassSettings;
@@ -301,6 +342,7 @@ class _LiquidTaskbarContextMenuState extends State<LiquidTaskbarContextMenu> {
                 fontSize: 13,
                 fontWeight:
                     proximity > 0.5 ? FontWeight.w600 : FontWeight.w500,
+                letterSpacing: 0,
                 height: 1.1,
               ),
             ),

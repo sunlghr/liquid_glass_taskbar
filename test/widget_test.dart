@@ -11,6 +11,7 @@ import 'package:liquid_glass_taskbar/settings/liquid_glass_settings_app.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_context_menu.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_control_center.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_everything_search.dart';
+import 'package:liquid_glass_taskbar/widgets/liquid_popup_surface.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_start_menu.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_taskbar_tab_strip.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_tray_overflow.dart';
@@ -73,7 +74,12 @@ void main() {
     expect(find.text('任务管理器'), findsOneWidget);
     expect(find.text('Liquid Glass设置'), findsOneWidget);
     final taskbarMenuSize = tester.getSize(find.byType(LiquidTaskbarContextMenu));
-    expect(taskbarMenuSize.width, lessThanOrEqualTo(164));
+    // Dynamic bold-width measurement expands cleanly (Ahem test font is 13px/char
+    // so 14-char 'Liquid Glass设置' measures ~241px within maxWidth=260px).
+    expect(
+      taskbarMenuSize.width,
+      inInclusiveRange(LiquidTaskbarContextMenu.defaultWidth, 260.0),
+    );
     expect(taskbarMenuSize.height, lessThanOrEqualTo(76));
 
     // 2. Right-click network/volume tray -> 3-item Liquid Glass menu WITHOUT Mute
@@ -572,6 +578,8 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
     await tester.pumpWidget(
       LiquidGlassTaskbarApp(
         enableNativeBridge: false,
@@ -629,38 +637,38 @@ void main() {
             iconSlot: -1,
           ),
         ],
-        initialStartMenuData: const StartMenuData(
+        initialStartMenuData: StartMenuData(
           userName: 'Alex',
           apps: [
             StartMenuAppItem(
               name: 'Visual Studio Code',
               shortcutPath: r'C:\Apps\VSCode.lnk',
               targetPath: r'C:\Apps\Code.exe',
-              installedTime: 1764200000,
+              installedTime: nowSec - 1 * 86400,
             ),
             StartMenuAppItem(
               name: 'Windows Terminal',
               shortcutPath: r'C:\Apps\WT.lnk',
               targetPath: r'C:\Apps\wt.exe',
-              installedTime: 1764100000,
+              installedTime: nowSec - 3 * 86400,
             ),
             StartMenuAppItem(
               name: 'Obsidian',
               shortcutPath: r'C:\Apps\Obsidian.lnk',
               targetPath: r'C:\Apps\Obsidian.exe',
-              installedTime: 1764000000,
+              installedTime: nowSec - 6 * 86400,
             ),
             StartMenuAppItem(
               name: 'Blender',
               shortcutPath: r'C:\Apps\Blender.lnk',
               targetPath: r'C:\Apps\blender.exe',
-              installedTime: 1763900000,
+              installedTime: nowSec - 12 * 86400,
             ),
             StartMenuAppItem(
               name: 'Older Tool',
               shortcutPath: r'C:\Apps\Old.lnk',
               targetPath: r'C:\Apps\old.exe',
-              installedTime: 1700000000,
+              installedTime: nowSec - 90 * 86400,
             ),
           ],
         ),
@@ -1279,5 +1287,1128 @@ void main() {
     await tester.tap(find.text('启动 Everything'));
     await tester.pump();
     expect(launchedEverything, 1);
+  });
+
+  testWidgets(
+      'Issue 1: Start Menu supports UWP/AUMID apps, 30-day recency cutoff, A-Z grouping & jump grid, expandable folders, multi-atlas icons, loading/refresh, and Everything UWP routing',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // 1. Model deserialization: fallback name, UWP/MSIX fields, multi-atlas BackdropInfo
+    final parsed = StartMenuData.fromMap({
+      'userName': 'Dev',
+      'revision': 5,
+      'isScanning': false,
+      'apps': [
+        {
+          'id': 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App',
+          'aumid': 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App',
+          'name': '  计算器  ',
+          'launchType': 'uwp',
+          'shortcutPath': '',
+          'targetPath': '',
+          'groupKey': '拼音J',
+          'searchAliases': 'calc jisuanqi',
+          'iconSlot': 3,
+          'installedTime': 0,
+          'isSystemApp': true,
+        },
+        {
+          'aumid': 'Contoso.App_12345!MainEntry',
+          'name': '   ',
+          'launchType': 'msix',
+          'iconSlot': 4,
+        },
+      ],
+      'recentApps': const [],
+    });
+    expect(parsed.revision, 5);
+    expect(parsed.apps.length, 2);
+    expect(parsed.apps[0].name, '计算器');
+    expect(parsed.apps[0].hasLaunchTarget, isTrue);
+    expect(parsed.apps[0].normalizedGroupKey, 'J');
+    expect(parsed.apps[1].name, 'MainEntry');
+    expect(parsed.apps[1].hasLaunchTarget, isTrue);
+
+    final parsedBackdrop = BackdropInfo.fromMap({
+      'iconAtlasTextureId': 11,
+      'iconAtlasCols': 16,
+      'iconAtlasRows': 16,
+      'startMenuAtlasTextureId': 22,
+      'startMenuAtlasCols': 24,
+      'startMenuAtlasRows': 24,
+      'searchAtlasTextureId': 33,
+      'searchAtlasCols': 8,
+      'searchAtlasRows': 8,
+    });
+    expect(parsedBackdrop.startMenuAtlasTextureId, 22);
+    expect(parsedBackdrop.startMenuAtlasCols, 24);
+    expect(parsedBackdrop.startMenuAtlasRows, 24);
+
+    // 2. Empty/expired (>30d) & system/auxiliary apps hide '最近安装的应用' cleanly
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final launchedApps = <StartMenuAppItem>[];
+    final pinnedApps = <StartMenuAppItem>[];
+    var refreshCount = 0;
+
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidStartMenu(
+                isDarkGlass: true,
+                isLoading: true,
+                data: const StartMenuData(userName: 'Dev', isScanning: true),
+                pinnedWindows: const [],
+                iconAtlasTextureId: 101,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                startMenuAtlasTextureId: 202,
+                startMenuAtlasCols: 24,
+                startMenuAtlasRows: 24,
+                onLaunchPath: (_) {},
+                onLaunchApp: launchedApps.add,
+                onPinApp: (_, _) {},
+                onPinStartApp: pinnedApps.add,
+                onRefreshApps: () => refreshCount++,
+                onPowerAction: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('正在加载应用列表…'), findsOneWidget);
+    expect(find.text('未找到匹配的应用'), findsNothing);
+
+    // 3. No recent apps within 30 days (old + system + auxiliary) -> section hidden, refresh button works
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidStartMenu(
+                isDarkGlass: true,
+                data: StartMenuData(
+                  userName: 'Dev',
+                  apps: [
+                    StartMenuAppItem(
+                      name: 'Ancient App',
+                      shortcutPath: r'C:\Start\Ancient.lnk',
+                      targetPath: r'C:\Apps\ancient.exe',
+                      installedTime: nowSec - 60 * 86400,
+                    ),
+                    StartMenuAppItem(
+                      name: 'Inbox Store App',
+                      aumid: 'Microsoft.Inbox_1!App',
+                      launchType: 'uwp',
+                      isSystemApp: true,
+                      installedTime: nowSec - 1 * 86400,
+                    ),
+                    StartMenuAppItem(
+                      name: 'Uninstall Tool',
+                      shortcutPath: r'C:\Start\Uninstall.lnk',
+                      targetPath: r'C:\Apps\unins000.exe',
+                      isAuxiliary: true,
+                      installedTime: nowSec - 1 * 86400,
+                    ),
+                  ],
+                ),
+                pinnedWindows: const [],
+                iconAtlasTextureId: 101,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                startMenuAtlasTextureId: 202,
+                startMenuAtlasCols: 24,
+                startMenuAtlasRows: 24,
+                onLaunchPath: (_) {},
+                onLaunchApp: launchedApps.add,
+                onPinApp: (_, _) {},
+                onPinStartApp: pinnedApps.add,
+                onRefreshApps: () => refreshCount++,
+                onPowerAction: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('最近安装的应用'), findsNothing);
+    await tester.tap(find.byIcon(Icons.refresh_rounded));
+    await tester.pump();
+    expect(refreshCount, 1);
+
+    // 4. Multi-atlas distinction + A-Z grouping + Jump Grid + expandable folders + UWP launch & pin
+    final uwpApp = StartMenuAppItem(
+      id: 'Microsoft.Photos_8wekyb3d8bbwe!App',
+      aumid: 'Microsoft.Photos_8wekyb3d8bbwe!App',
+      name: 'Photos',
+      launchType: 'uwp',
+      groupKey: 'P',
+      searchAliases: 'zhaopian gallery',
+      iconSlot: 5,
+      installedTime: nowSec - 2 * 86400,
+    );
+    final suiteApp1 = StartMenuAppItem(
+      id: 'suite-1',
+      name: 'Builder CLI',
+      shortcutPath: r'C:\Start\DevSuite\Builder.lnk',
+      targetPath: r'C:\DevSuite\builder.exe',
+      folderName: 'DevSuite',
+      groupKey: 'B',
+      iconSlot: 6,
+      installedTime: nowSec - 50 * 86400,
+    );
+    final suiteApp2 = StartMenuAppItem(
+      id: 'suite-2',
+      name: 'Debugger UI',
+      shortcutPath: r'C:\Start\DevSuite\Debugger.lnk',
+      targetPath: r'C:\DevSuite\debugger.exe',
+      folderName: 'DevSuite',
+      groupKey: 'D',
+      iconSlot: 7,
+      installedTime: nowSec - 50 * 86400,
+    );
+    final numApp = StartMenuAppItem(
+      id: 'num-1',
+      name: '7-Zip File Manager',
+      shortcutPath: r'C:\Start\7z.lnk',
+      targetPath: r'C:\7z\7zFM.exe',
+      groupKey: '#',
+      iconSlot: 8,
+      installedTime: nowSec - 80 * 86400,
+    );
+
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidStartMenu(
+                isDarkGlass: true,
+                data: StartMenuData(
+                  userName: 'Dev',
+                  apps: [numApp, suiteApp1, suiteApp2, uwpApp],
+                ),
+                pinnedWindows: [
+                  AppWindowItem(
+                    hwnd: 0,
+                    title: 'Pinned Edge',
+                    appName: 'Edge',
+                    exePath: r'C:\Edge\msedge.exe',
+                    isActive: false,
+                    isMinimized: false,
+                    isPinned: true,
+                    isRunning: false,
+                    iconSlot: 2,
+                    iconPng: Uint8List(0),
+                  ),
+                ],
+                iconAtlasTextureId: 101,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                startMenuAtlasTextureId: 202,
+                startMenuAtlasCols: 24,
+                startMenuAtlasRows: 24,
+                onLaunchPath: (_) {},
+                onLaunchApp: launchedApps.add,
+                onPinApp: (_, _) {},
+                onPinStartApp: pinnedApps.add,
+                onPowerAction: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Verify taskbar atlas (101) is used for pinned window and Start Menu atlas (202) for recent UWP app
+    final textures = tester.widgetList<Texture>(find.byType(Texture)).toList();
+    expect(textures.map((t) => t.textureId), containsAll([101, 202]));
+    expect(find.text('最近安装的应用'), findsOneWidget);
+    expect(find.text('Photos'), findsOneWidget);
+
+    // Switch to '所有应用' -> verify '#' / 'D' / 'P' groups, '最近添加', and collapsed folder
+    await tester.tap(find.text('所有应用'));
+    await tester.pump();
+    expect(find.text('最近添加'), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(ListView), matching: find.text('#')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: find.byType(ListView), matching: find.text('D')),
+      findsOneWidget,
+    );
+    expect(find.text('DevSuite'), findsOneWidget);
+    expect(find.text('Builder CLI'), findsNothing);
+
+    // Expand 'DevSuite' folder -> children become visible
+    await tester.tap(find.text('DevSuite'));
+    await tester.pump();
+    expect(find.text('Builder CLI'), findsOneWidget);
+    expect(find.text('Debugger UI'), findsOneWidget);
+
+    // Tap section header '#' -> opens A-Z Letter Jump Grid overlay
+    await tester.tap(find.text('#'));
+    await tester.pump();
+    expect(find.text('选择首字母快速跳转'), findsOneWidget);
+    expect(find.text('P'), findsOneWidget);
+    expect(find.text('Z'), findsOneWidget);
+
+    // Tap available letter 'P' -> closes jump grid and shows 'Photos'
+    await tester.tap(find.text('P'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择首字母快速跳转'), findsNothing);
+    expect(find.text('Photos'), findsWidgets);
+
+    // IME composition must not dispatch search or hijack Enter mid-composition
+    final launchedBeforeIme = launchedApps.length;
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: "zhao'pian",
+        selection: TextSelection.collapsed(offset: 9),
+        composing: TextRange(start: 0, end: 9),
+      ),
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(launchedApps.length, launchedBeforeIme);
+
+    // Search via alias ('gallery') and launch UWP app with Enter
+    await tester.enterText(find.byType(TextField), 'gallery');
+    await tester.pump();
+    expect(find.text('Photos'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(launchedApps.last.aumid, uwpApp.aumid);
+    expect(launchedApps.last.launchType, 'uwp');
+
+    // Hover UWP search result -> '固定' appears and routes through onPinStartApp
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: tester.getCenter(find.text('Photos')));
+    await tester.pump();
+    expect(find.text('固定'), findsOneWidget);
+    await tester.tap(find.text('固定'));
+    await tester.pump();
+    await mouse.removePointer();
+    expect(pinnedApps.last.aumid, uwpApp.aumid);
+
+    // 5. Everything Search: keeps AUMID-only UWP apps, uses 3-way atlas, routes via onLaunchStartApp, guards Ctrl+Enter
+    final everythingLaunchedApps = <(StartMenuAppItem, String)>[];
+    final everythingRevealed = <String>[];
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidEverythingSearch(
+                isDarkGlass: true,
+                startMenuData: StartMenuData(apps: [uwpApp]),
+                pinnedWindows: const [],
+                everythingStatus: const EverythingStatus(
+                  running: true,
+                  installed: true,
+                ),
+                searchResponse: const EverythingSearchResponse(
+                  requestId: 1,
+                  query: 'photos',
+                  everythingRunning: true,
+                  succeeded: true,
+                  totalCount: 1,
+                  items: [
+                    EverythingSearchItem(
+                      name: 'photos_backup.zip',
+                      parentPath: r'D:\Backups',
+                      fullPath: r'D:\Backups\photos_backup.zip',
+                      isFolder: false,
+                      iconSlot: 1,
+                    ),
+                  ],
+                ),
+                recentQueries: const [],
+                iconAtlasTextureId: 101,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                startMenuAtlasTextureId: 202,
+                startMenuAtlasCols: 24,
+                startMenuAtlasRows: 24,
+                searchAtlasTextureId: 303,
+                searchAtlasCols: 8,
+                searchAtlasRows: 8,
+                onQueryChanged: (_, _, _) {},
+                onOpenPath: (_, _) {},
+                onLaunchStartApp: (app, q) =>
+                    everythingLaunchedApps.add((app, q)),
+                onRevealPath: everythingRevealed.add,
+                onLaunchEverything: () {},
+                onOpenInEverything: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), 'photos');
+    await tester.pump(const Duration(milliseconds: 90));
+
+    // UWP app uses Start Menu atlas (202), Everything file uses Search atlas (303)
+    final searchTextures =
+        tester.widgetList<Texture>(find.byType(Texture)).toList();
+    expect(searchTextures.map((t) => t.textureId), containsAll([202, 303]));
+
+    // Ctrl+Enter on AUMID-only UWP item (index 0) must NOT invoke revealSearchResult
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(everythingRevealed, isEmpty);
+
+    // Enter on AUMID-only UWP item routes through onLaunchStartApp
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(everythingLaunchedApps.length, 1);
+    expect(everythingLaunchedApps.single.$1.aumid, uwpApp.aumid);
+  });
+
+  testWidgets(
+      'Issue 2: LiquidWindowPreviewPanel renders single outer contour with zero inner BoxDecoration borders and borderless multi-window hover fill',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 620);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    void expectNoInnerBorders() {
+      final previewElement = tester.element(find.byType(LiquidWindowPreviewPanel));
+      void visit(Element element) {
+        if (element.widget is LiquidPopupGlassPlate) {
+          return;
+        }
+        final widget = element.widget;
+        if (widget is DecoratedBox && widget.decoration is BoxDecoration) {
+          final dec = widget.decoration as BoxDecoration;
+          expect(
+            dec.border,
+            isNull,
+            reason: 'Inner preview widget must not draw any BoxDecoration border',
+          );
+        }
+        element.visitChildren(visit);
+      }
+
+      previewElement.visitChildren(visit);
+    }
+
+    // 1. Single-window preview: zero inner borders and transparent card fill even when hovered
+    final singleLayout = WindowPreviewLayout.compute(
+      windowCount: 1,
+      viewportWidth: 1200,
+      popupScale: 1.0,
+    );
+    expect(WindowPreviewLayout.thumbWellInset, 0.0);
+    expect(WindowPreviewLayout.cardInnerPad, 4.0);
+    expect(WindowPreviewLayout.cardGap, 12.0);
+
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidWindowPreviewPanel(
+                appItem: AppWindowItem(
+                  hwnd: 901,
+                  title: 'Single Window',
+                  appName: 'Notes',
+                  isActive: true,
+                  isMinimized: false,
+                  iconPng: Uint8List(0),
+                ),
+                isDarkGlass: false,
+                popupLeft: 100,
+                popupTop: 100,
+                targetWidth: singleLayout.unscaledWidth,
+                targetHeight: singleLayout.unscaledHeight,
+                targetRadius: WindowPreviewLayout.panelRadius,
+                layout: singleLayout,
+                iconAtlasTextureId: -1,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                onActivateWindow: (_) {},
+                onCloseWindow: (_) {},
+                onSecondaryTapWindow: (_, _) {},
+                onSyncThumbnails: (_, _) {},
+                onClearThumbnails: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expectNoInnerBorders();
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: tester.getCenter(find.text('Single Window')));
+    await tester.pumpAndSettle();
+    expectNoInnerBorders();
+    await mouse.removePointer();
+
+    // 2. Multi-window preview: zero inner borders at rest AND on hover, soft borderless wash on hover
+    final multiLayout = WindowPreviewLayout.compute(
+      windowCount: 2,
+      viewportWidth: 1200,
+      popupScale: 1.0,
+    );
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidWindowPreviewPanel(
+                appItem: AppWindowItem(
+                  hwnd: 911,
+                  title: 'Tab A',
+                  appName: 'Browser',
+                  isActive: true,
+                  isMinimized: false,
+                  iconPng: Uint8List(0),
+                  subWindows: const [
+                    AppWindowInstance(
+                      hwnd: 911,
+                      title: 'Tab A',
+                      isActive: true,
+                      isMinimized: false,
+                    ),
+                    AppWindowInstance(
+                      hwnd: 912,
+                      title: 'Tab B',
+                      isActive: false,
+                      isMinimized: false,
+                    ),
+                  ],
+                ),
+                isDarkGlass: false,
+                popupLeft: 100,
+                popupTop: 100,
+                targetWidth: multiLayout.unscaledWidth,
+                targetHeight: multiLayout.unscaledHeight,
+                targetRadius: WindowPreviewLayout.panelRadius,
+                layout: multiLayout,
+                iconAtlasTextureId: -1,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                onActivateWindow: (_) {},
+                onCloseWindow: (_) {},
+                onSecondaryTapWindow: (_, _) {},
+                onSyncThumbnails: (_, _) {},
+                onClearThumbnails: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expectNoInnerBorders();
+
+    final multiMouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await multiMouse.addPointer(location: tester.getCenter(find.text('Tab B')));
+    await tester.pumpAndSettle();
+    expectNoInnerBorders();
+    await multiMouse.removePointer();
+  });
+
+  testWidgets(
+      'Issue 3: LiquidTaskbarContextMenu dynamically computes bold hover width with zero overflow for all Chinese/mixed labels',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final testLabels = const [
+      'Liquid Glass设置',
+      '网络和 Internet 设置',
+      '关闭所有窗口 (10)',
+      '取消固定到任务栏',
+    ];
+
+    late BuildContext capturedContext;
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          theme: ThemeData(
+            brightness: Brightness.light,
+            fontFamily: 'Microsoft YaHei UI',
+            fontFamilyFallback: const ['Segoe UI', 'Microsoft YaHei'],
+          ),
+          home: Builder(
+            builder: (context) {
+              capturedContext = context;
+              return const Scaffold(body: SizedBox.expand());
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    const nonTextOverhead =
+        LiquidTaskbarContextMenu.inset * 2 + 20.0 + 15.0 + 8.0; // 51.0 px
+    final baseBodyStyle =
+        (Theme.of(capturedContext).textTheme.bodyMedium ?? const TextStyle());
+    final textScaler = MediaQuery.textScalerOf(capturedContext);
+
+    for (final label in testLabels) {
+      final items = [
+        LiquidContextMenuAction(
+          icon: Icons.tune_rounded,
+          label: label,
+          onTap: () {},
+        ),
+      ];
+      final width = LiquidTaskbarContextMenu.computeWidth(capturedContext, items);
+      final textBudget = width - nonTextOverhead;
+
+      for (final weight in const [FontWeight.w500, FontWeight.w600]) {
+        final painter = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: baseBodyStyle.copyWith(
+              fontSize: 13,
+              fontWeight: weight,
+              letterSpacing: 0,
+              height: 1.1,
+            ),
+          ),
+          maxLines: 1,
+          textDirection: TextDirection.ltr,
+          textScaler: textScaler,
+        )..layout(maxWidth: textBudget);
+        expect(
+          painter.didExceedMaxLines,
+          isFalse,
+          reason: 'Label "$label" overflowed at $weight (width=$width, budget=$textBudget)',
+        );
+        painter.dispose();
+      }
+    }
+
+    // Verify hover bolding (FontWeight.w600) is preserved visually on hover
+    final menuItems = [
+      LiquidContextMenuAction(
+        icon: Icons.monitor_heart_outlined,
+        label: '任务管理器',
+        onTap: () {},
+      ),
+      LiquidContextMenuAction(
+        icon: Icons.tune_rounded,
+        label: 'Liquid Glass设置',
+        onTap: () {},
+      ),
+    ];
+    final computedW = LiquidTaskbarContextMenu.computeWidth(
+      capturedContext,
+      menuItems,
+    );
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidTaskbarContextMenu(
+                isDarkGlass: false,
+                tuning: const GlassTuningConfig(),
+                menuWidth: computedW,
+                items: menuItems,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(
+      location: tester.getCenter(find.text('Liquid Glass设置')),
+    );
+    await tester.pumpAndSettle();
+
+    final hoveredText = tester.widget<Text>(find.text('Liquid Glass设置'));
+    expect(hoveredText.style?.fontWeight, FontWeight.w600);
+    expect(hoveredText.style?.letterSpacing, 0);
+    await mouse.removePointer();
+  });
+
+  testWidgets(
+      'Bug #1 & Hardening #6: AUMID pins with non-empty exePath route via launchStartApp across Start Menu, Everything Search, and Taskbar; closed AUMID-only pin hides Open Location',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final uwpPinnedWithExe = AppWindowItem(
+      hwnd: 0,
+      title: 'Calculator',
+      appName: '计算器',
+      exePath:
+          r'C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.0\CalculatorApp.exe',
+      aumid: 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App',
+      isActive: false,
+      isMinimized: false,
+      isPinned: true,
+      isRunning: false,
+      iconPng: Uint8List(0),
+    );
+    final closedAumidOnlyPin = AppWindowItem(
+      hwnd: 0,
+      title: 'Settings',
+      appName: '设置',
+      exePath: '',
+      aumid: 'windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel',
+      isActive: false,
+      isMinimized: false,
+      isPinned: true,
+      isRunning: false,
+      iconPng: Uint8List(0),
+    );
+
+    // 1. LiquidStartMenu: tapping pinned UWP app with non-empty exePath routes to onLaunchApp, NOT onLaunchPath
+    final startLaunchedApps = <StartMenuAppItem>[];
+    final startLaunchedPaths = <String>[];
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidStartMenu(
+                isDarkGlass: true,
+                data: const StartMenuData(userName: 'Dev', revision: 1),
+                pinnedWindows: [uwpPinnedWithExe],
+                iconAtlasTextureId: -1,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                onLaunchPath: startLaunchedPaths.add,
+                onLaunchApp: startLaunchedApps.add,
+                onPinApp: (_, _) {},
+                onPowerAction: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('计算器'));
+    await tester.pump();
+    expect(startLaunchedPaths, isEmpty);
+    expect(startLaunchedApps.length, 1);
+    expect(startLaunchedApps.single.aumid, uwpPinnedWithExe.aumid);
+    expect(startLaunchedApps.single.launchType, 'uwp');
+
+    // 2. LiquidEverythingSearch: Quick Launch pinned UWP app with non-empty exePath routes to onLaunchStartApp, NOT onOpenPath
+    final searchLaunchedApps = <StartMenuAppItem>[];
+    final searchOpenedPaths = <String>[];
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidEverythingSearch(
+                isDarkGlass: true,
+                startMenuData: const StartMenuData(),
+                pinnedWindows: [uwpPinnedWithExe],
+                everythingStatus: const EverythingStatus(
+                  running: true,
+                  installed: true,
+                ),
+                searchResponse: const EverythingSearchResponse(
+                  everythingRunning: true,
+                ),
+                recentQueries: const [],
+                iconAtlasTextureId: -1,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                searchAtlasTextureId: -1,
+                searchAtlasCols: 8,
+                searchAtlasRows: 8,
+                onQueryChanged: (_, _, _) {},
+                onOpenPath: (path, _) => searchOpenedPaths.add(path),
+                onLaunchStartApp: (app, _) => searchLaunchedApps.add(app),
+                onRevealPath: (_) {},
+                onLaunchEverything: () {},
+                onOpenInEverything: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('计算器'));
+    await tester.pump();
+    expect(searchOpenedPaths, isEmpty);
+    expect(searchLaunchedApps.length, 1);
+    expect(searchLaunchedApps.single.aumid, uwpPinnedWithExe.aumid);
+
+    // 3. LiquidTaskbarTabStrip: tapping closed AUMID-only pin dispatches onTapAppItem
+    final tappedItems = <AppWindowItem>[];
+    const config = GlassTuningConfig(iconSize: 24.0, iconSpacing: 6.0);
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 400,
+                height: 58,
+                child: AdaptiveLiquidGlassLayer(
+                  quality: GlassQuality.premium,
+                  settings: config.toBarSettings(),
+                  child: LiquidTaskbarTabStrip(
+                    windows: [closedAumidOnlyPin],
+                    isDarkGlass: false,
+                    tuning: config,
+                    onSystemShortcut: (_, _) {},
+                    onActivateOrMinimizeWindow: (_) {},
+                    onLaunchNewInstance: (_) {},
+                    onTapAppItem: (item, _) => tappedItems.add(item),
+                    onShowWindowContextMenu: (_, _) {},
+                    onStartSecondaryTap: (_) {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final tabStripRect = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+    final slotW = config.slotWidth;
+    final trackW = 3 * slotW + 8.0;
+    final slot2Center = Offset(
+      tabStripRect.center.dx - trackW / 2 + 4.0 + 2 * slotW + slotW / 2,
+      tabStripRect.center.dy,
+    );
+    await tester.tapAt(slot2Center);
+    await tester.pump();
+    expect(tappedItems.length, 1);
+    expect(tappedItems.single.aumid, closedAumidOnlyPin.aumid);
+
+    // 4. Right-clicking closed AUMID-only pin on taskbar hides '打开所在位置'
+    await tester.pumpWidget(
+      LiquidGlassTaskbarApp(
+        enableNativeBridge: false,
+        initialWindows: [closedAumidOnlyPin],
+      ),
+    );
+    await tester.pump();
+    final appStripRect = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+    final appSlot2Center = Offset(
+      appStripRect.center.dx - trackW / 2 + 4.0 + 2 * slotW + slotW / 2,
+      appStripRect.center.dy,
+    );
+    await tester.tapAt(appSlot2Center, buttons: kSecondaryMouseButton);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byType(LiquidTaskbarContextMenu), findsOneWidget);
+    expect(find.text('取消固定到任务栏'), findsOneWidget);
+    expect(find.text('打开所在位置'), findsNothing);
+    expect(find.text('关闭窗口'), findsNothing);
+  });
+
+  testWidgets(
+      'Bug #3: revision > 0 with empty recentApps trusts backend and hides recent sections instead of running Dart 30-day fallback',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final freshApp = StartMenuAppItem(
+      id: 'fresh-app',
+      name: 'Fresh App',
+      shortcutPath: r'C:\Start\Fresh.lnk',
+      targetPath: r'C:\Apps\fresh.exe',
+      groupKey: 'F',
+      installedTime: nowSec - 86400,
+    );
+
+    Widget buildMenu(StartMenuData data) => LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: LiquidStartMenu(
+                  isDarkGlass: true,
+                  data: data,
+                  pinnedWindows: const [],
+                  iconAtlasTextureId: -1,
+                  iconAtlasCols: 16,
+                  iconAtlasRows: 16,
+                  onLaunchPath: (_) {},
+                  onPinApp: (_, _) {},
+                  onPowerAction: (_) {},
+                  onDismiss: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+
+    // Backend revision > 0 with intentionally empty recentApps -> hidden on both Home and All Apps
+    await tester.pumpWidget(
+      buildMenu(
+        StartMenuData(
+          userName: 'Dev',
+          revision: 3,
+          apps: [freshApp],
+          recentApps: const [],
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('最近安装的应用'), findsNothing);
+
+    await tester.tap(find.text('所有应用'));
+    await tester.pump();
+    expect(find.text('最近添加'), findsNothing);
+
+    // Legacy / test payload with revision == 0 still uses Dart 30-day fallback
+    await tester.pumpWidget(
+      buildMenu(
+        StartMenuData(
+          userName: 'Dev',
+          revision: 0,
+          apps: [freshApp],
+          recentApps: const [],
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('最近添加'), findsOneWidget);
+  });
+
+  testWidgets(
+      'Polish #4: All Apps uses folderGroupKey for Chinese folders, sorts folders into backend-ordered buckets, and counts only visible non-auxiliary apps',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final parsed = StartMenuData.fromMap({
+      'userName': 'Dev',
+      'revision': 2,
+      'isScanning': false,
+      'apps': [
+        // Child in bucket B belonging to folder 'Visual Studio 2022' (bucket V)
+        {
+          'id': 'vs-blend',
+          'name': 'Blend for Visual Studio',
+          'shortcutPath': r'C:\Start\VS\Blend.lnk',
+          'targetPath': r'C:\VS\blend.exe',
+          'folderName': 'Visual Studio 2022',
+          'folderGroupKey': 'V',
+          'groupKey': 'B',
+          'iconSlot': 1,
+        },
+        // Children in buckets Q and W belonging to Chinese folder '腾讯软件' (folderGroupKey 'T')
+        {
+          'id': 'tencent-qq',
+          'name': 'QQ',
+          'shortcutPath': r'C:\Start\Tencent\QQ.lnk',
+          'targetPath': r'C:\Tencent\QQ.exe',
+          'folderName': '腾讯软件',
+          'folderGroupKey': 'T',
+          'groupKey': 'Q',
+          'iconSlot': 2,
+        },
+        {
+          'id': 'app-telegram',
+          'name': 'Telegram',
+          'shortcutPath': r'C:\Start\Telegram.lnk',
+          'targetPath': r'C:\Telegram\Telegram.exe',
+          'groupKey': 'T',
+          'iconSlot': 3,
+        },
+        // Hidden top-level auxiliary app (must NOT be counted in '全部应用 (N)')
+        {
+          'id': 'aux-uninstall',
+          'name': 'Uninstall Helper',
+          'shortcutPath': r'C:\Start\Uninstall.lnk',
+          'targetPath': r'C:\Tools\unins000.exe',
+          'groupKey': 'U',
+          'isAuxiliary': true,
+          'iconSlot': 4,
+        },
+        // Bucket V top-level apps in backend order around 'Visual Studio 2022'
+        {
+          'id': 'app-vagrant',
+          'name': 'Vagrant',
+          'shortcutPath': r'C:\Start\Vagrant.lnk',
+          'targetPath': r'C:\Vagrant\vagrant.exe',
+          'groupKey': 'V',
+          'iconSlot': 5,
+        },
+        {
+          'id': 'vs-ide',
+          'name': 'Visual Studio 2022',
+          'shortcutPath': r'C:\Start\VS\VS.lnk',
+          'targetPath': r'C:\VS\devenv.exe',
+          'folderName': 'Visual Studio 2022',
+          'folderGroupKey': 'V',
+          'groupKey': 'V',
+          'iconSlot': 6,
+        },
+        {
+          'id': 'app-vlc',
+          'name': 'VLC',
+          'shortcutPath': r'C:\Start\VLC.lnk',
+          'targetPath': r'C:\VLC\vlc.exe',
+          'groupKey': 'V',
+          'iconSlot': 7,
+        },
+        {
+          'id': 'tencent-wechat',
+          'name': '微信',
+          'shortcutPath': r'C:\Start\Tencent\WeChat.lnk',
+          'targetPath': r'C:\Tencent\WeChat.exe',
+          'folderName': '腾讯软件',
+          'folderGroupKey': 'T',
+          'groupKey': 'W',
+          'iconSlot': 8,
+        },
+      ],
+      'recentApps': const [],
+    });
+
+    // Verify folderGroupKey parsed from payload
+    expect(parsed.apps.length, 8);
+    expect(
+      parsed.apps.firstWhere((a) => a.id == 'tencent-qq').folderGroupKey,
+      'T',
+    );
+    expect(
+      parsed.apps.firstWhere((a) => a.id == 'tencent-wechat').folderGroupKey,
+      'T',
+    );
+
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidStartMenu(
+                isDarkGlass: true,
+                data: parsed,
+                pinnedWindows: const [],
+                iconAtlasTextureId: -1,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                startMenuAtlasTextureId: 202,
+                startMenuAtlasCols: 24,
+                startMenuAtlasRows: 24,
+                onLaunchPath: (_) {},
+                onPinApp: (_, _) {},
+                onPowerAction: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.text('所有应用'));
+    await tester.pump();
+
+    // 1. Header count excludes top-level auxiliary app (7 visible non-auxiliary apps, not 8)
+    expect(find.text('全部应用 (7)'), findsOneWidget);
+    expect(find.text('全部应用 (8)'), findsNothing);
+    expect(find.text('Uninstall Helper'), findsNothing);
+
+    // 2. Chinese multi-letter folder '腾讯软件' buckets under 'T' (NOT '#')
+    expect(
+      find.descendant(of: find.byType(ListView), matching: find.text('#')),
+      findsNothing,
+    );
+    final tHeaderRect = tester.getRect(
+      find.descendant(of: find.byType(ListView), matching: find.text('T')),
+    );
+    final tencentFolderRect = tester.getRect(find.text('腾讯软件'));
+    final vHeaderRect = tester.getRect(
+      find.descendant(of: find.byType(ListView), matching: find.text('V')),
+    );
+    expect(tencentFolderRect.top, greaterThan(tHeaderRect.top));
+    expect(tencentFolderRect.top, lessThan(vHeaderRect.top));
+
+    // 3. 'Visual Studio 2022' folder is sorted between 'Vagrant' and 'VLC' in bucket 'V'
+    //    even though its child 'Blend' appeared earlier in bucket 'B'.
+    final vagrantRect = tester.getRect(find.text('Vagrant'));
+    final vsFolderRect = tester.getRect(find.text('Visual Studio 2022'));
+    final vlcRect = tester.getRect(find.text('VLC'));
+    expect(vagrantRect.top, greaterThan(vHeaderRect.top));
+    expect(vsFolderRect.top, greaterThan(vagrantRect.top));
+    expect(vlcRect.top, greaterThan(vsFolderRect.top));
   });
 }

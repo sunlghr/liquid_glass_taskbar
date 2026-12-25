@@ -237,7 +237,16 @@ bool LaunchViaExplorerToken(const std::wstring& target,
   if (!EndsWithIgnoreCase(target, L".exe")) {
     return false;
   }
-  DWORD attrs = GetFileAttributesW(target.c_str());
+  std::wstring resolved_target = target;
+  if (resolved_target.find_first_of(L"\\/") == std::wstring::npos) {
+    wchar_t found[MAX_PATH * 2] = {};
+    DWORD found_len = SearchPathW(nullptr, resolved_target.c_str(), nullptr,
+                                  ARRAYSIZE(found), found, nullptr);
+    if (found_len > 0 && found_len < ARRAYSIZE(found)) {
+      resolved_target.assign(found, found_len);
+    }
+  }
+  DWORD attrs = GetFileAttributesW(resolved_target.c_str());
   if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
     return false;
   }
@@ -282,7 +291,7 @@ bool LaunchViaExplorerToken(const std::wstring& target,
   LPVOID env_block = nullptr;
   const BOOL has_env = CreateEnvironmentBlock(&env_block, primary_token, FALSE);
 
-  std::wstring cmd = L"\"" + target + L"\"";
+  std::wstring cmd = L"\"" + resolved_target + L"\"";
   if (!params.empty()) {
     cmd += L" " + params;
   }
@@ -299,8 +308,8 @@ bool LaunchViaExplorerToken(const std::wstring& target,
   const DWORD flags =
       has_env ? CREATE_UNICODE_ENVIRONMENT : static_cast<DWORD>(0);
   BOOL created = CreateProcessWithTokenW(
-      primary_token, LOGON_WITH_PROFILE, target.c_str(), mutable_cmd.data(),
-      flags, has_env ? env_block : nullptr,
+      primary_token, LOGON_WITH_PROFILE, resolved_target.c_str(),
+      mutable_cmd.data(), flags, has_env ? env_block : nullptr,
       working_dir.empty() ? nullptr : working_dir.c_str(), &si, &pi);
 
   if (has_env && env_block) {

@@ -347,7 +347,9 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
       setState(() {
         _updateMotionTargets();
       });
-      if (win.exePath.isNotEmpty) {
+      if (widget.onTapAppItem != null) {
+        widget.onTapAppItem!(win, _slotGlobalCenterX(safeSlot));
+      } else if (win.exePath.isNotEmpty) {
         widget.onLaunchAppPath?.call(win.exePath);
       }
       return;
@@ -549,6 +551,8 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
                     final win = widget.windows[slot - 2];
                     if (win.isRunning && win.hwnd != 0) {
                       widget.onLaunchNewInstance(win.hwnd);
+                    } else if (widget.onTapAppItem != null) {
+                      widget.onTapAppItem!(win, _slotGlobalCenterX(slot));
                     } else if (win.exePath.isNotEmpty) {
                       widget.onLaunchAppPath?.call(win.exePath);
                     }

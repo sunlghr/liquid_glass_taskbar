@@ -1079,6 +1079,20 @@ FlutterWindow::MessageHandler(HWND hwnd,
         }
         break;
 
+      case TaskbarShell::kWmShellNotify:
+        if (taskbar_shell_) {
+          taskbar_shell_->OnShellChangeNotifyMessage(wparam, lparam);
+          return 0;
+        }
+        break;
+
+      case TaskbarShell::kWmPackageCatalogChanged:
+        if (taskbar_shell_) {
+          taskbar_shell_->OnPackageCatalogChangedMessage();
+          return 0;
+        }
+        break;
+
       case WM_TIMER:
         if (wparam == kFirstFrameShowTimerId) {
           RevealWindowOnce();
@@ -1115,6 +1129,10 @@ FlutterWindow::MessageHandler(HWND hwnd,
           }
           if (wparam == TaskbarShell::kOverlayCloseFallbackTimerId) {
             taskbar_shell_->OnOverlayCloseFallbackTimer();
+            return 0;
+          }
+          if (wparam == TaskbarShell::kStartMenuRescanTimerId) {
+            taskbar_shell_->OnStartMenuRescanTimer();
             return 0;
           }
         }
