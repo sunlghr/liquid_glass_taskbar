@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
 import 'app_tab_item.dart';
+import 'liquid_bubble_lens.dart';
 import 'liquid_popup_surface.dart';
 
 enum EverythingSearchFilter {
@@ -158,6 +159,13 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
     onKeyEvent: _handleFallbackKeyEvent,
   );
   final ScrollController _scrollCtrl = ScrollController();
+  final LiquidBubbleController _filterBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _quickBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _recentBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _resultsBubbleCtrl = LiquidBubbleController();
+  final Map<EverythingSearchFilter, GlobalKey> _filterKeys = {
+    for (final f in EverythingSearchFilter.values) f: GlobalKey(),
+  };
 
   String _query = '';
   EverythingSearchFilter _filter = EverythingSearchFilter.all;
@@ -173,13 +181,15 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
   void initState() {
     super.initState();
     _searchCtrl.addListener(_handleControllerChanged);
-    if (widget.autoFocusSearch) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+    _scrollCtrl.addListener(_syncResultRestingBubble);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        if (widget.autoFocusSearch) {
           _searchFocus.requestFocus();
         }
-      });
-    }
+        _syncFilterRestingBubble();
+      }
+    });
   }
 
   @override
@@ -194,6 +204,9 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
       if (_selectedIndex >= len) {
         _selectedIndex = len > 0 ? len - 1 : 0;
       }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _syncResultRestingBubble();
+      });
     }
   }
 
@@ -202,11 +215,69 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
     _debounce?.cancel();
     _copyBannerTimer?.cancel();
     _searchCtrl.removeListener(_handleControllerChanged);
+    _scrollCtrl.removeListener(_syncResultRestingBubble);
     _searchCtrl.dispose();
     _searchFocus.dispose();
     _panelFocus.dispose();
     _scrollCtrl.dispose();
+    _filterBubbleCtrl.dispose();
+    _quickBubbleCtrl.dispose();
+    _recentBubbleCtrl.dispose();
+    _resultsBubbleCtrl.dispose();
     super.dispose();
+  }
+
+  void _syncFilterRestingBubble() {
+    if (!mounted) return;
+    final ctx = _filterKeys[_filter]?.currentContext;
+    if (ctx == null) return;
+    final rect = _filterBubbleCtrl.resolveRectForContext(ctx);
+    if (rect == null || rect.isEmpty) return;
+    _filterBubbleCtrl.setRestingTarget(
+      LiquidBubbleTarget(
+        rect: rect,
+        borderRadius: 999.0,
+        tintColor: const Color(0xFF0A84FF),
+        restingOnly: true,
+      ),
+    );
+  }
+
+  void _syncResultRestingBubble() {
+    if (!mounted) return;
+    if (_query.trim().isEmpty) {
+      _resultsBubbleCtrl.setRestingTarget(null);
+      return;
+    }
+    final results = _buildUnifiedResults();
+    if (results.isEmpty) {
+      _resultsBubbleCtrl.setRestingTarget(null);
+      return;
+    }
+    final surfaceObj =
+        _resultsBubbleCtrl.surfaceKey.currentContext?.findRenderObject();
+    if (surfaceObj is! RenderBox || !surfaceObj.hasSize) return;
+    final safeIdx = _selectedIndex.clamp(0, results.length - 1);
+    final scrollOffset = _scrollCtrl.hasClients ? _scrollCtrl.offset : 0.0;
+    const padH = 16.0;
+    const padTop = 6.0;
+    final top = padTop + safeIdx * _rowExtent - scrollOffset + 1.5;
+    const rowH = _rowExtent - 3.0;
+    if (top + rowH <= 0 || top >= surfaceObj.size.height) {
+      _resultsBubbleCtrl.setRestingTarget(null);
+      return;
+    }
+    final rowW =
+        (surfaceObj.size.width - padH * 2.0).clamp(0.0, double.infinity);
+    _resultsBubbleCtrl.setRestingTarget(
+      LiquidBubbleTarget(
+        rect: Rect.fromLTWH(padH, top, rowW, rowH),
+        borderRadius: 12.0,
+        tintColor: const Color(0xFF0A84FF)
+            .withValues(alpha: widget.isDarkGlass ? 0.22 : 0.14),
+        restingOnly: true,
+      ),
+    );
   }
 
   bool get _everythingOnline =>
@@ -271,6 +342,7 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
       _filter = next;
       _selectedIndex = 0;
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncFilterRestingBubble());
     if (_query.trim().isNotEmpty) {
       _dispatchQuery(immediate: true);
     }
@@ -559,12 +631,14 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
       final next = (_selectedIndex + 1) % results.length;
       setState(() => _selectedIndex = next);
       _ensureSelectedVisible(next);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncResultRestingBubble());
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowUp) {
       final next = (_selectedIndex - 1 + results.length) % results.length;
       setState(() => _selectedIndex = next);
       _ensureSelectedVisible(next);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncResultRestingBubble());
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.enter ||
@@ -834,7 +908,7 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
         children: [
           if (!_everythingOnline) ...[
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
                 color: const Color(0xFFF59E0B)
                     .withValues(alpha: isDark ? 0.14 : 0.12),
@@ -848,15 +922,13 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
                 children: [
                   const Icon(
                     Icons.bolt_rounded,
-                    size: 18,
+                    size: 16,
                     color: Color(0xFFF59E0B),
                   ),
-                  const SizedBox(width: 9),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      widget.everythingStatus.installed
-                          ? 'Everything 未在运行，当前仅可检索本地应用'
-                          : '未检测到 Everything 运行中，请启动 Everything 以解锁全盘毫秒搜索',
+                      'Everything 未运行',
                       style: TextStyle(
                         color: fg.withValues(alpha: 0.92),
                         fontSize: 12.2,
@@ -889,21 +961,53 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
                 ),
               ),
             ),
-            Wrap(
-              spacing: 7,
-              runSpacing: 7,
-              children: [
-                for (final recent in widget.recentQueries.take(6))
-                  _SmallGlassPillButton(
-                    label: recent,
-                    icon: Icons.history_rounded,
-                    isDark: isDark,
-                    fg: fg.withValues(alpha: 0.90),
-                    fillColor: surfaceBg,
-                    borderColor: surfaceBorder,
-                    onTap: () => _setQueryText(recent, immediate: true),
-                  ),
-              ],
+            LiquidBubbleSurface(
+              controller: _recentBubbleCtrl,
+              isDarkGlass: isDark,
+              preset: LiquidBubblePreset.segmentedPill,
+              child: Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [
+                  for (final recent in widget.recentQueries.take(6))
+                    LiquidBubbleItem(
+                      id: 'recent_$recent',
+                      borderRadius: 999.0,
+                      onTap: () => _setQueryText(recent, immediate: true),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: surfaceBg,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: surfaceBorder, width: 0.8),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.history_rounded,
+                              size: 13,
+                              color: fg.withValues(alpha: 0.90),
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              recent,
+                              style: TextStyle(
+                                color: fg.withValues(alpha: 0.90),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                height: 1.1,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
             const SizedBox(height: 14),
           ],
@@ -928,33 +1032,38 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
                 border: Border.all(color: surfaceBorder, width: 0.8),
               ),
               child: Text(
-                '输入文件名、扩展名（如 *.pdf）或应用名称开始搜索',
+                '输入关键词开始搜索',
                 style: TextStyle(color: subFg, fontSize: 12.5),
               ),
             )
           else
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: quickApps.length,
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 4,
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
-                childAspectRatio: 1.52,
+            LiquidBubbleSurface(
+              controller: _quickBubbleCtrl,
+              isDarkGlass: isDark,
+              preset: LiquidBubblePreset.cardTile,
+              child: GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: quickApps.length,
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 4,
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 1.52,
+                ),
+                itemBuilder: (context, index) {
+                  final item = quickApps[index];
+                  return _QuickAppTile(
+                    id: 'quick_${item.title}_$index',
+                    label: item.title,
+                    icon: _buildIcon(item, 28),
+                    fg: fg,
+                    surfaceBg: surfaceBg,
+                    surfaceBorder: surfaceBorder,
+                    onTap: () => _openEntry(item, ''),
+                  );
+                },
               ),
-              itemBuilder: (context, index) {
-                final item = quickApps[index];
-                return _QuickAppTile(
-                  label: item.title,
-                  icon: _buildIcon(item, 28),
-                  isDark: isDark,
-                  fg: fg,
-                  surfaceBg: surfaceBg,
-                  surfaceBorder: surfaceBorder,
-                  onTap: () => _openEntry(item, ''),
-                );
-              },
             ),
         ],
       ),
@@ -1023,172 +1132,174 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
     }
 
     final safeSelected = _selectedIndex.clamp(0, results.length - 1);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncResultRestingBubble());
 
-    return ListView.builder(
-      controller: _scrollCtrl,
-      itemExtent: _rowExtent,
-      padding: const EdgeInsets.only(top: 2, bottom: 2),
-      itemCount: results.length,
-      itemBuilder: (context, index) {
-        final item = results[index];
-        final isSelected = index == safeSelected;
-        final isHovered = _hoveredIndex == index;
-        final showActions = isSelected || isHovered;
+    return ClipRect(
+      child: LiquidBubbleSurface(
+        controller: _resultsBubbleCtrl,
+        isDarkGlass: isDark,
+        preset: LiquidBubblePreset.textRow,
+        clampToSurface: false,
+        child: ListView.builder(
+          controller: _scrollCtrl,
+          itemExtent: _rowExtent,
+          padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
+          itemCount: results.length,
+          itemBuilder: (context, index) {
+            final item = results[index];
+            final isSelected = index == safeSelected;
+            final isHovered = _hoveredIndex == index;
+            final showActions = isSelected || isHovered;
 
-        final rowBg = isSelected
-            ? accent.withValues(alpha: isDark ? 0.22 : 0.14)
-            : (isHovered
-                ? (isDark
-                    ? Colors.white.withValues(alpha: 0.08)
-                    : Colors.white.withValues(alpha: 0.42))
-                : Colors.transparent);
-        final rowBorder = isSelected
-            ? accent.withValues(alpha: isDark ? 0.45 : 0.35)
-            : Colors.transparent;
+            final sizeStr = item.isApp ? '' : _formatSize(item.sizeBytes);
+            final dateStr = item.isApp ? '' : _formatModified(item.modifiedSec);
 
-        final sizeStr = item.isApp ? '' : _formatSize(item.sizeBytes);
-        final dateStr = item.isApp ? '' : _formatModified(item.modifiedSec);
-
-        return MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (_) => setState(() => _hoveredIndex = index),
-          onExit: (_) {
-            if (_hoveredIndex == index) {
-              setState(() => _hoveredIndex = null);
-            }
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              setState(() => _selectedIndex = index);
-              _openEntry(item, _query.trim());
-            },
-            onSecondaryTap:
-                item.hasFilesystemPath ? () => _revealEntry(item) : null,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 100),
-              margin: const EdgeInsets.symmetric(vertical: 1.5),
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              decoration: BoxDecoration(
-                color: rowBg,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: rowBorder, width: 0.85),
-              ),
-              child: Row(
-                children: [
-                  _buildIcon(item, 26),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 1.5),
+              child: LiquidBubbleItem(
+                id: 'res_${item.fullPath}_${item.title}_$index',
+                borderRadius: 12.0,
+                tintColor: isSelected
+                    ? accent.withValues(alpha: isDark ? 0.24 : 0.15)
+                    : null,
+                onHoverChanged: (hovered) {
+                  if (hovered) {
+                    setState(() => _hoveredIndex = index);
+                  } else if (_hoveredIndex == index) {
+                    setState(() => _hoveredIndex = null);
+                  }
+                },
+                onTap: () {
+                  setState(() => _selectedIndex = index);
+                  _openEntry(item, _query.trim());
+                },
+                onSecondaryTap:
+                    item.hasFilesystemPath ? () => _revealEntry(item) : null,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Row(
+                    children: [
+                      _buildIcon(item, 26),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Flexible(
-                              child: RichText(
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                text: _highlightTitle(item.title, fg, accent),
-                              ),
-                            ),
-                            if (item.isApp || item.isFolder) ...[
-                              const SizedBox(width: 6),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 5.5,
-                                  vertical: 1.5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: (item.isApp
-                                          ? accent
-                                          : const Color(0xFFF59E0B))
-                                      .withValues(alpha: isDark ? 0.22 : 0.14),
-                                  borderRadius: BorderRadius.circular(5),
-                                ),
-                                child: Text(
-                                  item.isApp ? '应用' : '文件夹',
-                                  style: TextStyle(
-                                    color: item.isApp
-                                        ? accent
-                                        : const Color(0xFFD97706),
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
-                                    height: 1.1,
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: RichText(
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    text: _highlightTitle(
+                                      item.title,
+                                      fg,
+                                      accent,
+                                    ),
                                   ),
                                 ),
+                                if (item.isApp || item.isFolder) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5.5,
+                                      vertical: 1.5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: (item.isApp
+                                              ? accent
+                                              : const Color(0xFFF59E0B))
+                                          .withValues(
+                                        alpha: isDark ? 0.22 : 0.14,
+                                      ),
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                    child: Text(
+                                      item.isApp ? '应用' : '文件夹',
+                                      style: TextStyle(
+                                        color: item.isApp
+                                            ? accent
+                                            : const Color(0xFFD97706),
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w600,
+                                        height: 1.1,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              item.subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: subFg.withValues(alpha: 0.82),
+                                fontSize: 11.2,
+                                height: 1.1,
                               ),
-                            ],
+                            ),
                           ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          item.subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: subFg.withValues(alpha: 0.82),
-                            fontSize: 11.2,
-                            height: 1.1,
-                          ),
+                      ),
+                      const SizedBox(width: 10),
+                      if (showActions && item.hasFilesystemPath) ...[
+                        _RowActionIconButton(
+                          icon: Icons.folder_open_rounded,
+                          tooltip: '定位所在文件夹',
+                          fg: fg,
+                          isDark: isDark,
+                          onTap: () => _revealEntry(item),
+                        ),
+                        const SizedBox(width: 4),
+                        _RowActionIconButton(
+                          icon: Icons.content_copy_rounded,
+                          tooltip: '复制路径',
+                          fg: fg,
+                          isDark: isDark,
+                          onTap: () => _copyFullPath(item.fullPath),
+                        ),
+                      ] else if (sizeStr.isNotEmpty || dateStr.isNotEmpty) ...[
+                        Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            if (sizeStr.isNotEmpty)
+                              Text(
+                                sizeStr,
+                                style: TextStyle(
+                                  color: fg.withValues(alpha: 0.78),
+                                  fontSize: 11.2,
+                                  fontWeight: FontWeight.w500,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            if (dateStr.isNotEmpty)
+                              Text(
+                                dateStr,
+                                style: TextStyle(
+                                  color: subFg.withValues(alpha: 0.76),
+                                  fontSize: 10.6,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                          ],
                         ),
                       ],
-                    ),
+                    ],
                   ),
-                  const SizedBox(width: 10),
-                  if (showActions && item.hasFilesystemPath) ...[
-                    _RowActionIconButton(
-                      icon: Icons.folder_open_rounded,
-                      tooltip: '定位所在文件夹 (Ctrl+Enter)',
-                      fg: fg,
-                      isDark: isDark,
-                      onTap: () => _revealEntry(item),
-                    ),
-                    const SizedBox(width: 4),
-                    _RowActionIconButton(
-                      icon: Icons.content_copy_rounded,
-                      tooltip: '复制完整路径 (Ctrl+C)',
-                      fg: fg,
-                      isDark: isDark,
-                      onTap: () => _copyFullPath(item.fullPath),
-                    ),
-                  ] else if (sizeStr.isNotEmpty || dateStr.isNotEmpty) ...[
-                    Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        if (sizeStr.isNotEmpty)
-                          Text(
-                            sizeStr,
-                            style: TextStyle(
-                              color: fg.withValues(alpha: 0.78),
-                              fontSize: 11.2,
-                              fontWeight: FontWeight.w500,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
-                          ),
-                        if (dateStr.isNotEmpty)
-                          Text(
-                            dateStr,
-                            style: TextStyle(
-                              color: subFg.withValues(alpha: 0.76),
-                              fontSize: 10.6,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
-                ],
+                ),
               ),
-            ),
-          ),
-        );
-      },
+            );
+          },
+        ),
+      ),
     );
   }
 
@@ -1232,7 +1343,7 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
         canRequestFocus: false,
         skipTraversal: true,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 15, 16, 10),
+          padding: const EdgeInsets.fromLTRB(0, 15, 0, 10),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -1240,171 +1351,189 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
               // Keep Row child structure and keys invariant across _searching /
               // result-count transitions so Flutter NEVER unmounts TextField
               // (which would drop focus and tear down the active Windows IME).
-              Container(
-                height: 44,
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                decoration: BoxDecoration(
-                  color: surfaceBg,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: surfaceBorder, width: 0.95),
-                ),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      key: const ValueKey('everything_search_leading_slot'),
-                      width: 18,
-                      height: 18,
-                      child: Center(
-                        child: _searching
-                            ? SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2.0,
-                                  color: accent,
-                                ),
-                              )
-                            : const SearchRingGlyph(size: 18),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      key: const ValueKey('everything_search_input_slot'),
-                      child: TextField(
-                        key: const ValueKey('everything_search_text_field'),
-                        controller: _searchCtrl,
-                        focusNode: _searchFocus,
-                        style: TextStyle(
-                          color: fg,
-                          fontSize: 14.8,
-                          fontWeight: FontWeight.w500,
-                        ),
-                        cursorColor: accent,
-                        decoration: InputDecoration(
-                          hintText: '搜索全盘文件、文件夹与应用（支持 *.pdf / folder:）',
-                          hintStyle: TextStyle(
-                            color: subFg.withValues(alpha: 0.80),
-                            fontSize: 13.0,
-                          ),
-                          border: InputBorder.none,
-                          isDense: true,
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                        onSubmitted: (_) {
-                          if (_searchCtrl.value.isComposingRangeValid) return;
-                          if (results.isNotEmpty) {
-                            final idx =
-                                _selectedIndex.clamp(0, results.length - 1);
-                            _openEntry(results[idx], trimmed);
-                          }
-                        },
-                      ),
-                    ),
-                    Row(
-                      key: const ValueKey('everything_search_trailing_slot'),
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (trimmed.isNotEmpty && matchedTotal > 0) ...[
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color:
-                                  accent.withValues(alpha: isDark ? 0.22 : 0.12),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Text(
-                              _formatCount(matchedTotal),
-                              style: const TextStyle(
-                                color: accent,
-                                fontSize: 11.0,
-                                fontWeight: FontWeight.w600,
-                                fontFeatures: [FontFeature.tabularFigures()],
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        ValueListenableBuilder<TextEditingValue>(
-                          valueListenable: _searchCtrl,
-                          builder: (context, value, _) {
-                            if (value.text.isEmpty) {
-                              return const SizedBox.shrink();
-                            }
-                            return MouseRegion(
-                              cursor: SystemMouseCursors.click,
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: () => _setQueryText('', immediate: true),
-                                child: Padding(
-                                  padding: const EdgeInsets.all(2),
-                                  child: Icon(
-                                    Icons.close_rounded,
-                                    size: 17,
-                                    color: subFg,
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Container(
+                  height: 44,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  decoration: BoxDecoration(
+                    color: surfaceBg,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: surfaceBorder, width: 0.95),
+                  ),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        key: const ValueKey('everything_search_leading_slot'),
+                        width: 18,
+                        height: 18,
+                        child: Center(
+                          child: _searching
+                              ? SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.0,
+                                    color: accent,
                                   ),
-                                ),
-                              ),
-                            );
+                                )
+                              : const SearchRingGlyph(size: 18),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        key: const ValueKey('everything_search_input_slot'),
+                        child: TextField(
+                          key: const ValueKey('everything_search_text_field'),
+                          controller: _searchCtrl,
+                          focusNode: _searchFocus,
+                          style: TextStyle(
+                            color: fg,
+                            fontSize: 14.8,
+                            fontWeight: FontWeight.w500,
+                          ),
+                          cursorColor: accent,
+                          decoration: InputDecoration(
+                            hintText: '搜索文件与应用',
+                            hintStyle: TextStyle(
+                              color: subFg.withValues(alpha: 0.80),
+                              fontSize: 13.0,
+                            ),
+                            border: InputBorder.none,
+                            isDense: true,
+                            contentPadding: EdgeInsets.zero,
+                          ),
+                          onSubmitted: (_) {
+                            if (_searchCtrl.value.isComposingRangeValid) return;
+                            if (results.isNotEmpty) {
+                              final idx =
+                                  _selectedIndex.clamp(0, results.length - 1);
+                              _openEntry(results[idx], trimmed);
+                            }
                           },
                         ),
-                      ],
-                    ),
-                  ],
+                      ),
+                      Row(
+                        key: const ValueKey('everything_search_trailing_slot'),
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (trimmed.isNotEmpty && matchedTotal > 0) ...[
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: accent.withValues(
+                                  alpha: isDark ? 0.22 : 0.12,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                _formatCount(matchedTotal),
+                                style: const TextStyle(
+                                  color: accent,
+                                  fontSize: 11.0,
+                                  fontWeight: FontWeight.w600,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: _searchCtrl,
+                            builder: (context, value, _) {
+                              if (value.text.isEmpty) {
+                                return const SizedBox.shrink();
+                              }
+                              return MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () =>
+                                      _setQueryText('', immediate: true),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(2),
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 17,
+                                      color: subFg,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
               const SizedBox(height: 10),
 
-              // 2. Category filter pills + Sort cycle button
-              Row(
-                children: [
-                  Expanded(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (final f in EverythingSearchFilter.values) ...[
-                            _FilterChipPill(
-                              label: f.label,
-                              selected: _filter == f,
-                              isDark: isDark,
-                              fg: fg,
-                              subFg: subFg,
-                              accent: accent,
-                              onTap: () => _setFilter(f),
-                            ),
-                            const SizedBox(width: 6),
-                          ],
-                        ],
+              // 2. Category filter pills with sliding liquid bubble + Sort cycle button
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: LiquidBubbleSurface(
+                          controller: _filterBubbleCtrl,
+                          isDarkGlass: isDark,
+                          preset: LiquidBubblePreset.segmentedPill,
+                          clampToSurface: false,
+                          child: Row(
+                            children: [
+                              for (final f in EverythingSearchFilter.values) ...[
+                                _FilterChipPill(
+                                  key: _filterKeys[f],
+                                  id: f.id,
+                                  label: f.label,
+                                  selected: _filter == f,
+                                  isDark: isDark,
+                                  fg: fg,
+                                  accent: accent,
+                                  onTap: () => _setFilter(f),
+                                ),
+                                const SizedBox(width: 6),
+                              ],
+                            ],
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  _SmallGlassPillButton(
-                    label: _sort.label,
-                    icon: Icons.sort_rounded,
-                    isDark: isDark,
-                    fg: fg.withValues(alpha: 0.86),
-                    fillColor: surfaceBg,
-                    borderColor: surfaceBorder,
-                    onTap: _cycleSort,
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    _SmallGlassPillButton(
+                      label: _sort.label,
+                      icon: Icons.sort_rounded,
+                      isDark: isDark,
+                      fg: fg.withValues(alpha: 0.86),
+                      fillColor: surfaceBg,
+                      borderColor: surfaceBorder,
+                      onTap: _cycleSort,
+                    ),
+                  ],
+                ),
               ),
-              const SizedBox(height: 8),
+              SizedBox(height: trimmed.isEmpty ? 8 : 4),
 
               // 3. Main Results / Empty state area
               Expanded(
                 child: trimmed.isEmpty
-                    ? _buildEmptyState(
-                        isDark,
-                        fg,
-                        subFg,
-                        surfaceBg,
-                        surfaceBorder,
-                        accent,
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: _buildEmptyState(
+                          isDark,
+                          fg,
+                          subFg,
+                          surfaceBg,
+                          surfaceBorder,
+                          accent,
+                        ),
                       )
                     : _buildResultsList(
                         results,
@@ -1417,101 +1546,35 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
                       ),
               ),
 
-              const SizedBox(height: 6),
-              Divider(
-                height: 1,
-                thickness: 0.7,
-                color: isDark
-                    ? Colors.white.withValues(alpha: 0.10)
-                    : const Color(0xFF0F172A).withValues(alpha: 0.08),
-              ),
-              const SizedBox(height: 7),
-
-              // 4. Footer: Everything live status + keyboard shortcut legend
-              Row(
-                children: [
-                  Expanded(
-                    child: _copiedPathNotice != null
-                        ? Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.check_circle_rounded,
-                                size: 13.5,
-                                color: Color(0xFF22C55E),
-                              ),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  _copiedPathNotice!,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: fg.withValues(alpha: 0.90),
-                                    fontSize: 11.4,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          )
-                        : MouseRegion(
-                            cursor: SystemMouseCursors.click,
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: _everythingOnline
-                                  ? () => widget.onOpenInEverything(trimmed)
-                                  : widget.onLaunchEverything,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 7,
-                                    height: 7,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: _everythingOnline
-                                          ? const Color(0xFF22C55E)
-                                          : const Color(0xFFF59E0B),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Flexible(
-                                    child: Text(
-                                      _everythingOnline
-                                          ? (trimmed.isEmpty
-                                              ? 'Everything 就绪'
-                                              : '在 Everything 中查看全部')
-                                          : 'Everything 未运行 · 点此启动',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: subFg,
-                                        fontSize: 11.3,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                  ),
-                  const SizedBox(width: 10),
-                  Flexible(
-                    child: Text(
-                      '↵ 打开 · Ctrl+↵ 定位 · Tab 筛选 · Esc 关闭',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.right,
-                      style: TextStyle(
-                        color: subFg.withValues(alpha: 0.78),
-                        fontSize: 11.0,
+              // 4. Contextual toast notice (only shown when path copied)
+              if (_copiedPathNotice != null) ...[
+                const SizedBox(height: 6),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.check_circle_rounded,
+                        size: 13.5,
+                        color: Color(0xFF22C55E),
                       ),
-                    ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          _copiedPathNotice!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: fg.withValues(alpha: 0.90),
+                            fontSize: 11.4,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ],
           ),
         ),
@@ -1542,72 +1605,58 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
   }
 }
 
-class _FilterChipPill extends StatefulWidget {
+class _FilterChipPill extends StatelessWidget {
   const _FilterChipPill({
+    required this.id,
     required this.label,
     required this.selected,
     required this.isDark,
     required this.fg,
-    required this.subFg,
     required this.accent,
     required this.onTap,
+    super.key,
   });
 
+  final String id;
   final String label;
   final bool selected;
   final bool isDark;
   final Color fg;
-  final Color subFg;
   final Color accent;
   final VoidCallback onTap;
 
   @override
-  State<_FilterChipPill> createState() => _FilterChipPillState();
-}
-
-class _FilterChipPillState extends State<_FilterChipPill> {
-  bool _hovered = false;
-
-  @override
   Widget build(BuildContext context) {
-    final bg = widget.selected
-        ? widget.accent
-        : (_hovered
-            ? (widget.isDark
-                ? Colors.white.withValues(alpha: 0.14)
-                : Colors.white.withValues(alpha: 0.65))
-            : (widget.isDark
-                ? Colors.white.withValues(alpha: 0.07)
-                : Colors.white.withValues(alpha: 0.38)));
+    final bg = selected
+        ? Colors.transparent
+        : (isDark
+            ? Colors.white.withValues(alpha: 0.07)
+            : Colors.white.withValues(alpha: 0.36));
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 130),
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: widget.selected
-                  ? widget.accent
-                  : Colors.white.withValues(alpha: widget.isDark ? 0.12 : 0.60),
-              width: 0.8,
-            ),
+    return LiquidBubbleItem(
+      id: id,
+      borderRadius: 999.0,
+      tintColor: selected ? accent : null,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected
+                ? Colors.transparent
+                : Colors.white.withValues(alpha: isDark ? 0.12 : 0.56),
+            width: 0.8,
           ),
-          child: Text(
-            widget.label,
-            style: TextStyle(
-              color: widget.selected ? Colors.white : widget.fg.withValues(alpha: 0.88),
-              fontSize: 11.8,
-              fontWeight: widget.selected ? FontWeight.w700 : FontWeight.w500,
-              height: 1.1,
-            ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? Colors.white : fg.withValues(alpha: 0.88),
+            fontSize: 11.8,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            height: 1.1,
           ),
         ),
       ),
@@ -1688,70 +1737,55 @@ class _SmallGlassPillButtonState extends State<_SmallGlassPillButton> {
   }
 }
 
-class _QuickAppTile extends StatefulWidget {
+class _QuickAppTile extends StatelessWidget {
   const _QuickAppTile({
+    required this.id,
     required this.label,
     required this.icon,
-    required this.isDark,
     required this.fg,
     required this.surfaceBg,
     required this.surfaceBorder,
     required this.onTap,
   });
 
+  final String id;
   final String label;
   final Widget icon;
-  final bool isDark;
   final Color fg;
   final Color surfaceBg;
   final Color surfaceBorder;
   final VoidCallback onTap;
 
   @override
-  State<_QuickAppTile> createState() => _QuickAppTileState();
-}
-
-class _QuickAppTileState extends State<_QuickAppTile> {
-  bool _hovered = false;
-
-  @override
   Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: _hovered
-                ? (widget.isDark
-                    ? Colors.white.withValues(alpha: 0.14)
-                    : Colors.white.withValues(alpha: 0.68))
-                : widget.surfaceBg,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: widget.surfaceBorder, width: 0.85),
-          ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              widget.icon,
-              const SizedBox(height: 6),
-              Text(
-                widget.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: widget.fg,
-                  fontSize: 11.6,
-                  fontWeight: FontWeight.w500,
-                ),
+    return LiquidBubbleItem(
+      id: id,
+      borderRadius: 14.0,
+      hoverScale: 1.04,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: surfaceBg,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: surfaceBorder, width: 0.85),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            icon,
+            const SizedBox(height: 6),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: fg,
+                fontSize: 11.6,
+                fontWeight: FontWeight.w500,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

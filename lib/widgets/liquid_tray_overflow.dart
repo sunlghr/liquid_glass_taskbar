@@ -4,12 +4,13 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import 'liquid_bubble_lens.dart';
 import 'liquid_popup_surface.dart';
 
 /// Compact floating Liquid Glass System Tray Overflow panel matching Windows 11's
 /// native overflow tray proportions (36x36 tiles, crisp 16x16 SM_CXSMICON icons),
-/// with unclipped native floating tooltips, snappy liquid pop animation, and
-/// right-click keep-alive support.
+/// with 2D refractive bubble lens glide, unclipped native floating tooltips,
+/// snappy liquid pop animation, and right-click keep-alive support.
 class LiquidTrayOverflowPanel extends StatefulWidget {
   const LiquidTrayOverflowPanel({
     required this.isDarkGlass,
@@ -18,7 +19,8 @@ class LiquidTrayOverflowPanel extends StatefulWidget {
     required this.iconAtlasCols,
     required this.iconAtlasRows,
     required this.onInteractIcon,
-    required this.onOpenNativeTray,
+    this.onInteractIconAt,
+    this.onOpenNativeTray,
     this.onRefreshTray,
     this.onHoverTooltip,
     this.onHideTooltip,
@@ -33,9 +35,7 @@ class LiquidTrayOverflowPanel extends StatefulWidget {
   static const double tileSize = 36.0;
   static const double tileGap = 2.0;
   static const double padH = 7.0;
-  static const double padTop = 5.0;
-  static const double padBottom = 7.0;
-  static const double headerHeight = 18.0;
+  static const double padV = 7.0;
   static const double panelRadius = 15.0;
 
   static int columnsForCount(int count) {
@@ -52,12 +52,9 @@ class LiquidTrayOverflowPanel extends StatefulWidget {
   static double heightForCount(int count, {bool hasNotice = false}) {
     final cols = columnsForCount(count);
     final rows = count <= 0 ? 1 : ((count + cols - 1) ~/ cols).clamp(1, 4);
-    return padTop +
-        headerHeight +
-        4.0 +
+    return padV * 2 +
         rows * tileSize +
         math.max(0, rows - 1) * tileGap +
-        padBottom +
         (hasNotice ? 22.0 : 0.0);
   }
 
@@ -72,7 +69,13 @@ class LiquidTrayOverflowPanel extends StatefulWidget {
   final double? targetRadius;
   final String? uipiNotice;
   final void Function(TrayIconItem item, String action) onInteractIcon;
-  final VoidCallback onOpenNativeTray;
+  final void Function(
+    TrayIconItem item,
+    String action,
+    Rect tileGlobalRect,
+    Offset tapGlobalPos,
+  )? onInteractIconAt;
+  final VoidCallback? onOpenNativeTray;
   final VoidCallback? onRefreshTray;
   final void Function(String text, double anchorX, double anchorY)?
       onHoverTooltip;
@@ -84,9 +87,12 @@ class LiquidTrayOverflowPanel extends StatefulWidget {
 }
 
 class _LiquidTrayOverflowPanelState extends State<LiquidTrayOverflowPanel> {
+  final LiquidBubbleController _bubbleCtrl = LiquidBubbleController();
+
   @override
   void dispose() {
     widget.onHideTooltip?.call();
+    _bubbleCtrl.dispose();
     super.dispose();
   }
 
@@ -125,6 +131,20 @@ class _LiquidTrayOverflowPanelState extends State<LiquidTrayOverflowPanel> {
     return Icon(Icons.apps_rounded, size: 16, color: fg.withValues(alpha: 0.85));
   }
 
+  void _dispatchInteract(
+    TrayIconItem item,
+    String action,
+    Rect tileGlobalRect,
+    Offset tapGlobalPos,
+  ) {
+    widget.onHideTooltip?.call();
+    if (widget.onInteractIconAt != null) {
+      widget.onInteractIconAt!(item, action, tileGlobalRect, tapGlobalPos);
+    } else {
+      widget.onInteractIcon(item, action);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = widget.isDarkGlass;
@@ -134,7 +154,6 @@ class _LiquidTrayOverflowPanelState extends State<LiquidTrayOverflowPanel> {
     final subFg = isDark
         ? Colors.white.withValues(alpha: 0.68)
         : const Color(0xFF0D1117).withValues(alpha: 0.64);
-    const accent = Color(0xFF0A84FF);
     final layerSettings = widget.glassSettings ?? const LiquidGlassSettings();
 
     final hasNotice =
@@ -156,64 +175,29 @@ class _LiquidTrayOverflowPanelState extends State<LiquidTrayOverflowPanel> {
       width: baseWidth,
       height: baseHeight,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-          LiquidTrayOverflowPanel.padH,
-          LiquidTrayOverflowPanel.padTop,
-          LiquidTrayOverflowPanel.padH,
-          LiquidTrayOverflowPanel.padBottom,
+        padding: const EdgeInsets.symmetric(
+          horizontal: LiquidTrayOverflowPanel.padH,
+          vertical: LiquidTrayOverflowPanel.padV,
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SizedBox(
-              height: LiquidTrayOverflowPanel.headerHeight,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  if (widget.onRefreshTray != null) ...[
-                    _HeaderIconAction(
-                      icon: Icons.refresh_rounded,
-                      tooltip: '重新同步托盘图标',
-                      isDark: isDark,
-                      fg: subFg,
-                      accent: accent,
-                      onTap: () {
-                        widget.onHideTooltip?.call();
-                        widget.onRefreshTray!();
-                      },
-                      onHoverTooltip: widget.onHoverTooltip,
-                      onHideTooltip: widget.onHideTooltip,
-                    ),
-                    const SizedBox(width: 4),
-                  ],
-                  _NativeTrayFallbackButton(
-                    isDark: isDark,
-                    fg: subFg,
-                    accent: accent,
-                    onTap: () {
-                      widget.onHideTooltip?.call();
-                      widget.onOpenNativeTray();
-                    },
-                    onHoverTooltip: widget.onHoverTooltip,
-                    onHideTooltip: widget.onHideTooltip,
-                  ),
-                ],
-              ),
-            ),
             if (hasNotice) ...[
-              const SizedBox(height: 3),
-              Text(
-                widget.uipiNotice!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Color(0xFFFF9F0A),
-                  fontSize: 9.8,
-                  fontWeight: FontWeight.w600,
+              Padding(
+                padding: const EdgeInsets.only(bottom: 5),
+                child: Text(
+                  widget.uipiNotice!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Color(0xFFFF9F0A),
+                    fontSize: 10.0,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
-            const SizedBox(height: 4),
             Expanded(
               child: widget.items.isEmpty
                   ? Center(
@@ -223,37 +207,36 @@ class _LiquidTrayOverflowPanelState extends State<LiquidTrayOverflowPanel> {
                         style: TextStyle(color: subFg, fontSize: 10.5),
                       ),
                     )
-                  : GridView.builder(
-                      padding: EdgeInsets.zero,
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: cols,
-                        mainAxisSpacing: LiquidTrayOverflowPanel.tileGap,
-                        crossAxisSpacing: LiquidTrayOverflowPanel.tileGap,
-                        childAspectRatio: 1.0,
+                  : LiquidBubbleSurface(
+                      controller: _bubbleCtrl,
+                      isDarkGlass: isDark,
+                      preset: LiquidBubblePreset.iconGrid,
+                      child: GridView.builder(
+                        padding: EdgeInsets.zero,
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: cols,
+                          mainAxisSpacing: LiquidTrayOverflowPanel.tileGap,
+                          crossAxisSpacing: LiquidTrayOverflowPanel.tileGap,
+                          childAspectRatio: 1.0,
+                        ),
+                        itemCount: widget.items.length,
+                        itemBuilder: (context, idx) {
+                          final item = widget.items[idx];
+                          return _TrayIconTile(
+                            item: item,
+                            icon: _buildAtlasIcon(item, fg),
+                            onHoverTooltip: widget.onHoverTooltip,
+                            onHideTooltip: widget.onHideTooltip,
+                            onInteract: (action, tileRect, tapPos) =>
+                                _dispatchInteract(
+                              item,
+                              action,
+                              tileRect,
+                              tapPos,
+                            ),
+                          );
+                        },
                       ),
-                      itemCount: widget.items.length,
-                      itemBuilder: (context, idx) {
-                        final item = widget.items[idx];
-                        return _TrayIconTile(
-                          item: item,
-                          isDark: isDark,
-                          icon: _buildAtlasIcon(item, fg),
-                          onHoverTooltip: widget.onHoverTooltip,
-                          onHideTooltip: widget.onHideTooltip,
-                          onLeftClick: () {
-                            widget.onHideTooltip?.call();
-                            widget.onInteractIcon(item, 'leftClick');
-                          },
-                          onDoubleClick: () {
-                            widget.onHideTooltip?.call();
-                            widget.onInteractIcon(item, 'doubleClick');
-                          },
-                          onRightClick: () {
-                            widget.onHideTooltip?.call();
-                            widget.onInteractIcon(item, 'rightClick');
-                          },
-                        );
-                      },
                     ),
             ),
           ],
@@ -277,188 +260,19 @@ class _LiquidTrayOverflowPanelState extends State<LiquidTrayOverflowPanel> {
   }
 }
 
-class _HeaderIconAction extends StatefulWidget {
-  const _HeaderIconAction({
-    required this.icon,
-    required this.tooltip,
-    required this.isDark,
-    required this.fg,
-    required this.accent,
-    required this.onTap,
-    this.onHoverTooltip,
-    this.onHideTooltip,
-  });
-
-  final IconData icon;
-  final String tooltip;
-  final bool isDark;
-  final Color fg;
-  final Color accent;
-  final VoidCallback onTap;
-  final void Function(String text, double anchorX, double anchorY)?
-      onHoverTooltip;
-  final VoidCallback? onHideTooltip;
-
-  @override
-  State<_HeaderIconAction> createState() => _HeaderIconActionState();
-}
-
-class _HeaderIconActionState extends State<_HeaderIconAction> {
-  bool _hovered = false;
-
-  void _reportHover() {
-    final cb = widget.onHoverTooltip;
-    if (cb == null) return;
-    final box = context.findRenderObject();
-    if (box is RenderBox && box.hasSize) {
-      final topCenter = box.localToGlobal(Offset(box.size.width * 0.5, 0.0));
-      cb(widget.tooltip, topCenter.dx, topCenter.dy);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) {
-        setState(() => _hovered = true);
-        _reportHover();
-      },
-      onExit: (_) {
-        setState(() => _hovered = false);
-        widget.onHideTooltip?.call();
-      },
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
-          width: 18,
-          height: 16,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: _hovered
-                ? widget.accent.withValues(alpha: 0.16)
-                : (widget.isDark ? Colors.white : const Color(0xFF0F172A))
-                    .withValues(alpha: widget.isDark ? 0.08 : 0.05),
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Icon(
-            widget.icon,
-            size: 11.0,
-            color: _hovered ? widget.accent : widget.fg,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _NativeTrayFallbackButton extends StatefulWidget {
-  const _NativeTrayFallbackButton({
-    required this.isDark,
-    required this.fg,
-    required this.accent,
-    required this.onTap,
-    this.onHoverTooltip,
-    this.onHideTooltip,
-  });
-
-  final bool isDark;
-  final Color fg;
-  final Color accent;
-  final VoidCallback onTap;
-  final void Function(String text, double anchorX, double anchorY)?
-      onHoverTooltip;
-  final VoidCallback? onHideTooltip;
-
-  @override
-  State<_NativeTrayFallbackButton> createState() =>
-      _NativeTrayFallbackButtonState();
-}
-
-class _NativeTrayFallbackButtonState extends State<_NativeTrayFallbackButton> {
-  bool _hovered = false;
-
-  void _reportHover() {
-    final cb = widget.onHoverTooltip;
-    if (cb == null) return;
-    final box = context.findRenderObject();
-    if (box is RenderBox && box.hasSize) {
-      final topCenter = box.localToGlobal(Offset(box.size.width * 0.5, 0.0));
-      cb('打开原生系统托盘（管理员程序兜底）', topCenter.dx, topCenter.dy);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) {
-        setState(() => _hovered = true);
-        _reportHover();
-      },
-      onExit: (_) {
-        setState(() => _hovered = false);
-        widget.onHideTooltip?.call();
-      },
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(
-            color: _hovered
-                ? widget.accent.withValues(alpha: 0.16)
-                : (widget.isDark ? Colors.white : const Color(0xFF0F172A))
-                    .withValues(alpha: widget.isDark ? 0.08 : 0.05),
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.open_in_new_rounded,
-                size: 10.0,
-                color: _hovered ? widget.accent : widget.fg,
-              ),
-              const SizedBox(width: 2.5),
-              Text(
-                '原生托盘',
-                style: TextStyle(
-                  color: _hovered ? widget.accent : widget.fg,
-                  fontSize: 9.6,
-                  fontWeight: FontWeight.w600,
-                  height: 1.0,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _TrayIconTile extends StatefulWidget {
   const _TrayIconTile({
     required this.item,
-    required this.isDark,
     required this.icon,
-    required this.onLeftClick,
-    required this.onDoubleClick,
-    required this.onRightClick,
+    required this.onInteract,
     this.onHoverTooltip,
     this.onHideTooltip,
   });
 
   final TrayIconItem item;
-  final bool isDark;
   final Widget icon;
-  final VoidCallback onLeftClick;
-  final VoidCallback onDoubleClick;
-  final VoidCallback onRightClick;
+  final void Function(String action, Rect tileGlobalRect, Offset tapGlobalPos)
+      onInteract;
   final void Function(String text, double anchorX, double anchorY)?
       onHoverTooltip;
   final VoidCallback? onHideTooltip;
@@ -468,78 +282,53 @@ class _TrayIconTile extends StatefulWidget {
 }
 
 class _TrayIconTileState extends State<_TrayIconTile> {
-  bool _hovered = false;
-  bool _pressed = false;
+  Rect _globalTileRect() {
+    final box = context.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      final tl = box.localToGlobal(Offset.zero);
+      return tl & box.size;
+    }
+    return Rect.zero;
+  }
 
   void _reportHover() {
     final cb = widget.onHoverTooltip;
     if (cb == null) return;
     final tip = widget.item.tooltip.trim();
     if (tip.isEmpty) return;
-    final box = context.findRenderObject();
-    if (box is RenderBox && box.hasSize) {
-      final topCenter = box.localToGlobal(Offset(box.size.width * 0.5, 0.0));
-      cb(tip, topCenter.dx, topCenter.dy);
+    final rect = _globalTileRect();
+    if (!rect.isEmpty) {
+      cb(tip, rect.center.dx, rect.top);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final pillBase = widget.isDark ? Colors.white : const Color(0xFF0F172A);
-    final bg = _pressed
-        ? pillBase.withValues(alpha: widget.isDark ? 0.22 : 0.14)
-        : (_hovered
-            ? pillBase.withValues(alpha: widget.isDark ? 0.14 : 0.09)
-            : Colors.transparent);
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) {
-        setState(() => _hovered = true);
-        _reportHover();
+    return LiquidBubbleItem(
+      id: widget.item.id,
+      borderRadius: 10.0,
+      expansion: const EdgeInsets.all(1.5),
+      hoverScale: 1.10,
+      onHoverChanged: (hovered) {
+        if (hovered) {
+          _reportHover();
+        } else {
+          widget.onHideTooltip?.call();
+        }
       },
-      onExit: (_) {
-        setState(() {
-          _hovered = false;
-          _pressed = false;
-        });
-        widget.onHideTooltip?.call();
+      onTapUp: (details) {
+        final rect = _globalTileRect();
+        widget.onInteract('leftClick', rect, details.globalPosition);
       },
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTapDown: (_) => setState(() => _pressed = true),
-        onTapCancel: () => setState(() => _pressed = false),
-        onTap: () {
-          setState(() => _pressed = false);
-          widget.onLeftClick();
-        },
-        onDoubleTap: () {
-          setState(() => _pressed = false);
-          widget.onDoubleClick();
-        },
-        onSecondaryTapUp: (_) {
-          setState(() => _pressed = false);
-          widget.onRightClick();
-        },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          curve: Curves.easeOutCubic,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(9),
-            border: _hovered
-                ? Border.all(
-                    color: Colors.white.withValues(
-                      alpha: widget.isDark ? 0.20 : 0.50,
-                    ),
-                    width: 0.7,
-                  )
-                : null,
-          ),
-          child: widget.icon,
-        ),
-      ),
+      onDoubleTap: () {
+        final rect = _globalTileRect();
+        widget.onInteract('doubleClick', rect, rect.center);
+      },
+      onSecondaryTapUp: (details) {
+        final rect = _globalTileRect();
+        widget.onInteract('rightClick', rect, details.globalPosition);
+      },
+      child: Center(child: widget.icon),
     );
   }
 }

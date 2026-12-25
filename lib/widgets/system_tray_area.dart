@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import 'liquid_bubble_lens.dart';
 
 class SystemTrayArea extends StatefulWidget {
   const SystemTrayArea({
@@ -41,6 +42,7 @@ class SystemTrayArea extends StatefulWidget {
 
 class _SystemTrayAreaState extends State<SystemTrayArea> {
   final GlobalKey _volumeIconKey = GlobalKey();
+  final LiquidBubbleController _bubbleCtrl = LiquidBubbleController();
 
   bool? _optimisticOverflowOpen;
   Timer? _overflowOptimisticTimer;
@@ -68,6 +70,7 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
   @override
   void dispose() {
     _overflowOptimisticTimer?.cancel();
+    _bubbleCtrl.dispose();
     super.dispose();
   }
 
@@ -141,114 +144,120 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
             ? Icons.volume_down_rounded
             : Icons.volume_up_rounded);
 
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        _TrayChipButton(
-          tooltip: _effectiveOverflowOpen ? '收起隐藏的系统托盘图标' : '显示隐藏的系统托盘图标',
-          isDarkGlass: widget.isDarkGlass,
-          onHoverTooltip: widget.onHoverTooltip,
-          onHideTooltip: widget.onHideTooltip,
-          onTap: _handleOverflowTap,
-          child: AnimatedRotation(
-            turns: _effectiveOverflowOpen ? 0.5 : 0.0,
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-            child: Icon(
-              Icons.keyboard_arrow_up_rounded,
-              size: 16,
-              color: fg,
-            ),
-          ),
-        ),
-        Listener(
-          behavior: HitTestBehavior.translucent,
-          onPointerSignal: (event) {
-            if (event is PointerScrollEvent && event.scrollDelta.dy != 0) {
-              _handleVolumeScroll(
-                event.scrollDelta.dy < 0 ? 0.04 : -0.04,
-                event.position.dx,
-              );
-            }
-          },
-          child: _TrayChipButton(
-            tooltip: !widget.status.networkConnected ||
-                    widget.status.networkType == 'none'
-                ? '网络未连接 (左键快捷设置 / 滚轮调音量 / 右键菜单)'
-                : (widget.status.networkType == 'ethernet'
-                    ? '有线网络与音量 (左键快捷设置 / 滚轮调音量 / 右键菜单)'
-                    : 'Wi-Fi 与音量 (左键快捷设置 / 滚轮调音量 / 右键菜单)'),
-            isDarkGlass: widget.isDarkGlass,
+    return LiquidBubbleSurface(
+      controller: _bubbleCtrl,
+      isDarkGlass: widget.isDarkGlass,
+      preset: LiquidBubblePreset.segmentedPill,
+      clampToSurface: false,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _TrayChipButton(
+            id: 'overflow',
+            tooltip: _effectiveOverflowOpen ? '收起隐藏图标' : '隐藏的图标',
             onHoverTooltip: widget.onHoverTooltip,
             onHideTooltip: widget.onHideTooltip,
-            onTap: widget.onOpenQuickSettings,
+            onTap: _handleOverflowTap,
+            child: AnimatedRotation(
+              turns: _effectiveOverflowOpen ? 0.5 : 0.0,
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              child: Icon(
+                Icons.keyboard_arrow_up_rounded,
+                size: 16,
+                color: fg,
+              ),
+            ),
+          ),
+          Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerSignal: (event) {
+              if (event is PointerScrollEvent && event.scrollDelta.dy != 0) {
+                _handleVolumeScroll(
+                  event.scrollDelta.dy < 0 ? 0.04 : -0.04,
+                  event.position.dx,
+                );
+              }
+            },
+            child: _TrayChipButton(
+              id: 'audioNetwork',
+              tooltip: !widget.status.networkConnected ||
+                      widget.status.networkType == 'none'
+                  ? '网络未连接'
+                  : (widget.status.networkType == 'ethernet'
+                      ? '有线网络与音量'
+                      : 'Wi-Fi 与音量'),
+              onHoverTooltip: widget.onHoverTooltip,
+              onHideTooltip: widget.onHideTooltip,
+              onTap: widget.onOpenQuickSettings,
+              onSecondaryTap: widget.onTrayContextMenu == null
+                  ? null
+                  : (anchorX) =>
+                      widget.onTrayContextMenu!('audioNetwork', anchorX),
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _buildNetworkIcon(fg),
+                  const SizedBox(width: 8),
+                  Icon(
+                    volumeIcon,
+                    key: _volumeIconKey,
+                    size: 17,
+                    color: fg,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 2),
+          _TrayChipButton(
+            id: 'clock',
+            tooltip: '通知与日历',
+            onHoverTooltip: widget.onHoverTooltip,
+            onHideTooltip: widget.onHideTooltip,
+            onTap: widget.onOpenNotifications,
             onSecondaryTap: widget.onTrayContextMenu == null
                 ? null
-                : (anchorX) =>
-                    widget.onTrayContextMenu!('audioNetwork', anchorX),
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
-            child: Row(
+                : (anchorX) => widget.onTrayContextMenu!('clock', anchorX),
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+            child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                _buildNetworkIcon(fg),
-                const SizedBox(width: 8),
-                Icon(
-                  volumeIcon,
-                  key: _volumeIconKey,
-                  size: 17,
-                  color: fg,
+                Text(
+                  timeStr,
+                  style: TextStyle(
+                    color: fg,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    height: 1.15,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                Text(
+                  dateStr,
+                  style: TextStyle(
+                    color: fg.withValues(alpha: 0.88),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    height: 1.15,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
                 ),
               ],
             ),
           ),
-        ),
-        const SizedBox(width: 2),
-        _TrayChipButton(
-          tooltip: '通知中心与日历 (Win+N)',
-          isDarkGlass: widget.isDarkGlass,
-          onHoverTooltip: widget.onHoverTooltip,
-          onHideTooltip: widget.onHideTooltip,
-          onTap: widget.onOpenNotifications,
-          onSecondaryTap: widget.onTrayContextMenu == null
-              ? null
-              : (anchorX) => widget.onTrayContextMenu!('clock', anchorX),
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                timeStr,
-                style: TextStyle(
-                  color: fg,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  height: 1.15,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-              Text(
-                dateStr,
-                style: TextStyle(
-                  color: fg.withValues(alpha: 0.88),
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                  height: 1.15,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
 
 class _TrayChipButton extends StatefulWidget {
   const _TrayChipButton({
+    required this.id,
     required this.tooltip,
-    required this.isDarkGlass,
     required this.onTap,
     required this.child,
     this.onSecondaryTap,
@@ -257,8 +266,8 @@ class _TrayChipButton extends StatefulWidget {
     this.padding = const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
   });
 
+  final String id;
   final String tooltip;
-  final bool isDarkGlass;
   final void Function(double anchorX) onTap;
   final void Function(double anchorX)? onSecondaryTap;
   final void Function(String text, double anchorX)? onHoverTooltip;
@@ -272,8 +281,6 @@ class _TrayChipButton extends StatefulWidget {
 
 class _TrayChipButtonState extends State<_TrayChipButton> {
   final GlobalKey _chipKey = GlobalKey();
-  bool _hovered = false;
-  bool _pressed = false;
 
   double _centerX() {
     final renderObject = _chipKey.currentContext?.findRenderObject();
@@ -287,64 +294,31 @@ class _TrayChipButtonState extends State<_TrayChipButton> {
 
   @override
   Widget build(BuildContext context) {
-    // Use same-RGB zero-alpha at rest so AnimatedContainer fades alpha cleanly
-    // without passing through white glare or muddy black-shadow midpoints.
-    final baseFill =
-        widget.isDarkGlass ? const Color(0xFFFFFFFF) : const Color(0xFF1E293B);
-    final fillColor = _pressed
-        ? baseFill.withValues(alpha: widget.isDarkGlass ? 0.16 : 0.12)
-        : (_hovered
-            ? baseFill.withValues(alpha: widget.isDarkGlass ? 0.11 : 0.08)
-            : baseFill.withValues(alpha: 0.0));
-    final rimColor = _hovered || _pressed
-        ? Colors.white.withValues(alpha: widget.isDarkGlass ? 0.20 : 0.28)
-        : Colors.white.withValues(alpha: 0.0);
-
-    return MouseRegion(
+    return LiquidBubbleItem(
       key: _chipKey,
-      onEnter: (_) {
-        setState(() => _hovered = true);
-        widget.onHoverTooltip?.call(widget.tooltip, _centerX());
-      },
-      onExit: (_) {
-        setState(() {
-          _hovered = false;
-          _pressed = false;
-        });
-        widget.onHideTooltip?.call();
-      },
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTapDown: (_) => setState(() => _pressed = true),
-        onTapUp: (_) => setState(() => _pressed = false),
-        onTapCancel: () => setState(() => _pressed = false),
-        onTap: () {
+      id: widget.id,
+      borderRadius: 12.0,
+      expansion: const EdgeInsets.symmetric(horizontal: 1.0, vertical: 1.0),
+      onHoverChanged: (hovered) {
+        if (hovered) {
+          widget.onHoverTooltip?.call(widget.tooltip, _centerX());
+        } else {
           widget.onHideTooltip?.call();
-          widget.onTap(_centerX());
-        },
-        onSecondaryTap: widget.onSecondaryTap == null
-            ? null
-            : () {
-                widget.onHideTooltip?.call();
-                widget.onSecondaryTap!(_centerX());
-              },
-        child: AnimatedScale(
-          scale: _pressed ? 0.96 : 1.0,
-          duration: const Duration(milliseconds: 90),
-          curve: Curves.easeOutCubic,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            curve: Curves.easeOutCubic,
-            padding: widget.padding,
-            decoration: BoxDecoration(
-              color: fillColor,
-              borderRadius: BorderRadius.circular(11),
-              border: Border.all(color: rimColor, width: 0.75),
-            ),
-            child: widget.child,
-          ),
-        ),
+        }
+      },
+      onTap: () {
+        widget.onHideTooltip?.call();
+        widget.onTap(_centerX());
+      },
+      onSecondaryTap: widget.onSecondaryTap == null
+          ? null
+          : () {
+              widget.onHideTooltip?.call();
+              widget.onSecondaryTap!(_centerX());
+            },
+      child: Padding(
+        padding: widget.padding,
+        child: widget.child,
       ),
     );
   }

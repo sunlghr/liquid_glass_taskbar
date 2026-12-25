@@ -9,6 +9,7 @@ import 'models/taskbar_models.dart';
 import 'services/native_bridge.dart';
 import 'settings/liquid_glass_settings_app.dart';
 import 'widgets/liquid_backdrop_layer.dart';
+import 'widgets/liquid_bubble_lens.dart';
 import 'widgets/liquid_context_menu.dart';
 import 'widgets/liquid_control_center.dart';
 import 'widgets/liquid_everything_search.dart';
@@ -1566,9 +1567,11 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
     final barGlassSettings = widget.tuning.toBarSettings();
     final popupScale = widget.tuning.popupScale.clamp(0.75, 1.25);
 
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      body: LayoutBuilder(
+    return LiquidBubbleTuningScope(
+      tuning: widget.tuning,
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        body: LayoutBuilder(
         builder: (context, constraints) {
           final viewportWidth = constraints.maxWidth;
           final viewportHeight = constraints.maxHeight;
@@ -1759,6 +1762,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
           );
         },
       ),
+    ),
     );
   }
 
@@ -1902,50 +1906,15 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
             unawaited(NativeBridge.instance.hideTooltip());
           },
           onInteractIcon: (item, action) async {
-            if (!widget.enableNativeBridge) {
-              if (action != 'rightClick') {
-                _closeOverlay();
-              }
-              return;
-            }
-            final res = await NativeBridge.instance.interactTrayIcon(
-              id: item.id,
-              action: action,
+            await _handleTrayInteract(item, action);
+          },
+          onInteractIconAt: (item, action, tileRect, tapPos) async {
+            await _handleTrayInteract(
+              item,
+              action,
+              tileRect: tileRect,
+              tapPos: tapPos,
             );
-            if (!mounted) return;
-            if (res.uipiBlocked) {
-              _trayUipiNotice = '该应用为管理员权限，可点「原生托盘」或在设置中提权运行';
-              _notifyOverlayChanged();
-              _syncOpenTrayOverlayGeometry();
-              return;
-            }
-            // Match native Windows tray overflow: right-click keeps the tray
-            // open while the app's native context menu displays on top; only
-            // left-click / double-click closes the tray immediately.
-            if (action != 'rightClick') {
-              _closeOverlay();
-            }
-          },
-          onRefreshTray: () {
-            if (!widget.enableNativeBridge) return;
-            unawaited(() async {
-              final icons = await NativeBridge.instance.refreshTrayIcons();
-              if (!mounted) return;
-              setState(() {
-                _trayUipiNotice = null;
-                _trayIcons = icons;
-              });
-              _syncOpenTrayOverlayGeometry();
-            }());
-          },
-          onOpenNativeTray: () {
-            _closeOverlay(immediate: true);
-            if (widget.enableNativeBridge) {
-              NativeBridge.instance.sendSystemShortcut(
-                'trayOverflow',
-                anchorX: _lastTrayAnchorX,
-              );
-            }
           },
         );
 
@@ -2010,9 +1979,6 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
               );
             }
           },
-          onRefreshApps: () => unawaited(
-            _refreshStartMenuApps(forceRefresh: true),
-          ),
           onPowerAction: (action) {
             _closeOverlay();
             if (widget.enableNativeBridge) {
@@ -2185,6 +2151,45 @@ class _TaskbarShellPageState extends State<TaskbarShellPage> {
             unawaited(NativeBridge.instance.clearWindowThumbnails());
           },
         );
+    }
+  }
+
+  Future<void> _handleTrayInteract(
+    TrayIconItem item,
+    String action, {
+    Rect? tileRect,
+    Offset? tapPos,
+  }) async {
+    if (!widget.enableNativeBridge) {
+      if (action != 'rightClick') {
+        _closeOverlay();
+      }
+      return;
+    }
+    final res = await NativeBridge.instance.interactTrayIcon(
+      id: item.id,
+      action: action,
+      anchorX: tapPos?.dx,
+      anchorY: tapPos?.dy,
+      tileLeft: (tileRect != null && !tileRect.isEmpty) ? tileRect.left : null,
+      tileTop: (tileRect != null && !tileRect.isEmpty) ? tileRect.top : null,
+      tileWidth:
+          (tileRect != null && !tileRect.isEmpty) ? tileRect.width : null,
+      tileHeight:
+          (tileRect != null && !tileRect.isEmpty) ? tileRect.height : null,
+    );
+    if (!mounted) return;
+    if (res.uipiBlocked) {
+      _trayUipiNotice = '需管理员权限运行';
+      _notifyOverlayChanged();
+      _syncOpenTrayOverlayGeometry();
+      return;
+    }
+    // Match native Windows tray overflow: right-click keeps the tray open
+    // while the app's native context menu displays on top; only left-click /
+    // double-click closes the tray immediately.
+    if (action != 'rightClick') {
+      _closeOverlay();
     }
   }
 

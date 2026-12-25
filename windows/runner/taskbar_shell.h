@@ -303,6 +303,7 @@ class TaskbarShell {
                              int* out_screen_x,
                              int* out_bar_top_y,
                              double* out_dpr = nullptr) const;
+  void GuardTrayContextMenuPosition(HWND hwnd);
   void ShowHoverTooltip(const std::string& utf8_text,
                         double anchor_x_logical,
                         bool is_dark,
@@ -481,6 +482,10 @@ class TaskbarShell {
   RECT bar_screen_rect_{};
   bool tray_rightclick_menu_active_ = false;
   DWORD tray_rightclick_pid_ = 0;
+  ULONGLONG tray_rightclick_started_ms_ = 0;
+  POINT tray_rightclick_anchor_pt_{};
+  RECT tray_rightclick_tile_rect_{};
+  HWND tray_rightclick_repositioned_hwnd_ = nullptr;
 
   uint64_t reveal_callback_seq_ = 0;
   uint64_t target_reveal_generation_ = 0;

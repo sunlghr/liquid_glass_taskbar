@@ -48,6 +48,21 @@ struct ShellTrayDataWire {
   uint32_t dwMessage;    // NIM_ADD=0, NIM_MODIFY=1, NIM_DELETE=2, ...
   NotifyIconDataWire nid;
 };
+
+// Empirically verified Windows 10/11 x64 wire layout sent by
+// shell32!Shell_NotifyIconGetRect via WM_COPYDATA (dwData == 3, cbData == 40):
+//   dwMessage == 2 -> returns MAKELONG(width, height)  (int16_t each)
+//   dwMessage == 1 -> returns MAKELONG(left, top)      (int16_t each)
+// shell32 then computes right = left + width, bottom = top + height.
+struct ShellTrayIconRectWire {
+  uint32_t dwMagic;     // off 0:  0x34753423
+  uint32_t dwMessage;   // off 4:  1 = (left, top), 2 = (width, height)
+  uint32_t cbSize;      // off 8:  0x20 (32)
+  uint32_t dwReserved;  // off 12: 0
+  uint32_t hWnd;        // off 16: 32-bit handle
+  uint32_t uID;         // off 20: icon uID
+  GUID guidItem;        // off 24: 16-byte GUID
+};
 #pragma pack(pop)
 
 static_assert(offsetof(ShellTrayDataWire, nid) == 8, "Unexpected nid offset");
@@ -55,6 +70,67 @@ static_assert(offsetof(ShellTrayDataWire, nid) +
                       offsetof(NotifyIconDataWire, szTip) ==
                   32,
               "Unexpected szTip offset");
+static_assert(sizeof(ShellTrayIconRectWire) == 40,
+              "Unexpected ShellTrayIconRectWire size");
+static_assert(offsetof(ShellTrayIconRectWire, hWnd) == 16,
+              "Unexpected ShellTrayIconRectWire hWnd offset");
+static_assert(offsetof(ShellTrayIconRectWire, uID) == 20,
+              "Unexpected ShellTrayIconRectWire uID offset");
+static_assert(offsetof(ShellTrayIconRectWire, guidItem) == 24,
+              "Unexpected ShellTrayIconRectWire guidItem offset");
+
+using PhysicalToLogicalPointForPerMonitorDPIFn = BOOL(WINAPI*)(HWND, LPPOINT);
+
+POINT ConvertPhysicalToTargetDpiPoint(HWND target_hwnd, POINT physical_pt) {
+  POINT out = physical_pt;
+  if (!target_hwnd || !IsWindow(target_hwnd)) {
+    return out;
+  }
+  static const auto fn = []() -> PhysicalToLogicalPointForPerMonitorDPIFn {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return nullptr;
+    return reinterpret_cast<PhysicalToLogicalPointForPerMonitorDPIFn>(
+        GetProcAddress(user32, "PhysicalToLogicalPointForPerMonitorDPI"));
+  }();
+  if (fn) {
+    POINT converted = physical_pt;
+    if (fn(target_hwnd, &converted)) {
+      out = converted;
+    }
+  }
+  return out;
+}
+
+WORD PackSignedCoord16(LONG v) {
+  const LONG clamped = std::clamp<LONG>(v, -32768, 32767);
+  return static_cast<WORD>(static_cast<int16_t>(clamped));
+}
+
+void EnsureForegroundHandoff(HWND target_hwnd, DWORD target_pid) {
+  if (target_pid != 0) {
+    AllowSetForegroundWindow(target_pid);
+  }
+  if (!target_hwnd || !IsWindow(target_hwnd)) {
+    return;
+  }
+  if (SetForegroundWindow(target_hwnd)) {
+    return;
+  }
+  // When our taskbar window is WS_EX_NOACTIVATE, Windows foreground lock can
+  // reject SetForegroundWindow from a non-foreground thread. Briefly attaching
+  // to the current foreground thread allows clean focus handoff to the tray
+  // app's owner window so TrackPopupMenuEx & custom popups anchor and dismiss
+  // reliably.
+  const HWND fg = GetForegroundWindow();
+  const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+  const DWORD cur_tid = GetCurrentThreadId();
+  if (fg_tid != 0 && fg_tid != cur_tid) {
+    if (AttachThreadInput(cur_tid, fg_tid, TRUE)) {
+      SetForegroundWindow(target_hwnd);
+      AttachThreadInput(cur_tid, fg_tid, FALSE);
+    }
+  }
+}
 
 HWND WireHandleToHwnd(uint32_t raw) {
   return reinterpret_cast<HWND>(static_cast<uintptr_t>(raw));
@@ -262,12 +338,43 @@ bool TrayProxy::Start(HWND owner_hwnd, UINT notify_message) {
   wc.lpszClassName = L"Shell_TrayWnd";
   class_atom_ = RegisterClassExW(&wc);
 
-  // Place TOPMOST + hidden 0x0 so shell32's FindWindowW(L"Shell_TrayWnd", NULL)
-  // delivers Shell_NotifyIcon WM_COPYDATA to us first, while we transparently
-  // forward every message straight to real_explorer_tray_.
+  // Initialize hidden proxy Shell_TrayWnd at Explorer's real taskbar rectangle
+  // (never at (0, 0, 0, 0) top-of-screen!) so apps calling
+  // GetWindowRect(FindWindowW(L"Shell_TrayWnd", NULL)) always see a bottom
+  // taskbar even before TaskbarShell::LayoutFloatingWindow calls SyncBounds().
+  int init_x = 0;
+  int init_y = 0;
+  int init_w = 0;
+  int init_h = 0;
+  RECT init_rc{};
+  if (real_explorer_tray_ && IsWindow(real_explorer_tray_) &&
+      GetWindowRect(real_explorer_tray_, &init_rc) &&
+      (init_rc.right - init_rc.left) > 0 &&
+      (init_rc.bottom - init_rc.top) > 0) {
+    init_x = init_rc.left;
+    init_y = init_rc.top;
+    init_w = init_rc.right - init_rc.left;
+    init_h = init_rc.bottom - init_rc.top;
+    proxy_bounds_ = init_rc;
+  } else {
+    const int sw = GetSystemMetrics(SM_CXSCREEN);
+    const int sh = GetSystemMetrics(SM_CYSCREEN);
+    if (sw > 0 && sh > 48) {
+      init_x = 0;
+      init_y = sh - 48;
+      init_w = sw;
+      init_h = 48;
+      proxy_bounds_ = RECT{init_x, init_y, sw, sh};
+    }
+  }
+
+  // Place TOPMOST + hidden (no WS_VISIBLE) so shell32's
+  // FindWindowW(L"Shell_TrayWnd", NULL) delivers Shell_NotifyIcon WM_COPYDATA
+  // to us first, while we transparently forward to real_explorer_tray_.
   proxy_hwnd_ = CreateWindowExW(
       WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"Shell_TrayWnd",
-      L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, this);
+      L"", WS_POPUP, init_x, init_y, init_w, init_h, nullptr, nullptr, inst,
+      this);
   if (!proxy_hwnd_) {
     return false;
   }
@@ -321,6 +428,24 @@ bool TrayProxy::EnsureFront() {
     SetTimer(proxy_hwnd_, kTrayDelayedResyncTimerId, 600, nullptr);
   }
   return at_front;
+}
+
+void TrayProxy::SyncBounds(const RECT& taskbar_rect) {
+  if (!proxy_hwnd_ || !IsWindow(proxy_hwnd_)) {
+    return;
+  }
+  const int w = taskbar_rect.right - taskbar_rect.left;
+  const int h = taskbar_rect.bottom - taskbar_rect.top;
+  if (w <= 0 || h <= 0) {
+    return;
+  }
+  if (EqualRect(&proxy_bounds_, &taskbar_rect)) {
+    return;
+  }
+  proxy_bounds_ = taskbar_rect;
+  SetWindowPos(proxy_hwnd_, nullptr, taskbar_rect.left, taskbar_rect.top, w, h,
+               SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                   SWP_NOREDRAW);
 }
 
 void TrayProxy::RequestResync() {
@@ -414,12 +539,16 @@ std::vector<TrayIconEntry> TrayProxy::GetSnapshot() {
 
 bool TrayProxy::Interact(int64_t icon_id,
                          const std::string& action,
+                         bool has_anchor,
+                         POINT anchor_screen_pt,
+                         bool has_tile_rect,
+                         RECT tile_screen_rect,
                          bool* out_uipi_blocked) {
   if (out_uipi_blocked) *out_uipi_blocked = false;
   PruneDeadItems();
 
-  const TrayIconEntry* target = nullptr;
-  for (const auto& item : items_) {
+  TrayIconEntry* target = nullptr;
+  for (auto& item : items_) {
     if (item.id == icon_id) {
       target = &item;
       break;
@@ -429,17 +558,30 @@ bool TrayProxy::Interact(int64_t icon_id,
     return false;
   }
 
+  POINT pt{};
+  if (has_anchor) {
+    pt = anchor_screen_pt;
+  } else {
+    GetCursorPos(&pt);
+  }
+
+  // Record the exact on-screen rectangle of the interacted tray tile so
+  // subsequent Shell_NotifyIconGetRect() calls from Electron / Tauri / Qt /
+  // WPF / WinUI tray apps anchor their context menu right on our clicked icon
+  // instead of Explorer's hidden/collapsed overflow window.
+  if (has_tile_rect && (tile_screen_rect.right - tile_screen_rect.left) > 2 &&
+      (tile_screen_rect.bottom - tile_screen_rect.top) > 2) {
+    target->last_screen_rect = tile_screen_rect;
+  } else {
+    target->last_screen_rect = RECT{pt.x - 18, pt.y - 18, pt.x + 18, pt.y + 18};
+  }
+  target->last_rect_ms = GetTickCount64();
+
   DWORD target_pid = 0;
   GetWindowThreadProcessId(target->owner_hwnd, &target_pid);
-  if (target_pid != 0) {
-    AllowSetForegroundWindow(target_pid);
-  }
   // Win32 tray contract: bring owner window to foreground before sending
   // WM_RBUTTONUP / WM_CONTEXTMENU so its popup menu auto-dismisses cleanly.
-  SetForegroundWindow(target->owner_hwnd);
-
-  POINT pt{};
-  GetCursorPos(&pt);
+  EnsureForegroundHandoff(target->owner_hwnd, target_pid);
 
   const UINT cb = target->callback_msg;
   if (cb == 0) {
@@ -453,11 +595,16 @@ bool TrayProxy::Interact(int64_t icon_id,
     return false;
   }
 
+  // Convert physical screen coordinates into the target window's DPI awareness
+  // space so DPI-Unaware / System-DPI-Aware v4 tray apps do not double-scale
+  // coordinates past screen bottom and wrap their popup menu to the top edge.
+  const POINT cb_pt = ConvertPhysicalToTargetDpiPoint(target->owner_hwnd, pt);
+
   auto post_tray = [&](UINT mouse_msg) -> bool {
     WPARAM wp = 0;
     LPARAM lp = 0;
     if (target->version >= 4) {
-      wp = MAKEWPARAM(static_cast<WORD>(pt.x), static_cast<WORD>(pt.y));
+      wp = MAKEWPARAM(PackSignedCoord16(cb_pt.x), PackSignedCoord16(cb_pt.y));
       lp = MAKELPARAM(static_cast<WORD>(mouse_msg),
                       static_cast<WORD>(target->uid));
     } else {
@@ -498,6 +645,76 @@ bool TrayProxy::Interact(int64_t icon_id,
     post_tray(NIN_SELECT);
   }
   return ok;
+}
+
+bool TrayProxy::TryHandleIconRectQuery(WPARAM wparam,
+                                       const COPYDATASTRUCT* cds,
+                                       LRESULT* out_result) {
+  if (!cds || cds->dwData != 3 || !cds->lpData ||
+      cds->cbData < sizeof(ShellTrayIconRectWire) || !out_result) {
+    return false;
+  }
+
+  ShellTrayIconRectWire req{};
+  std::memcpy(&req, cds->lpData, sizeof(req));
+  if (req.dwMagic != kShellTraySignature ||
+      (req.dwMessage != 1 && req.dwMessage != 2)) {
+    return false;
+  }
+
+  HWND query_hwnd = WireHandleToHwnd(req.hWnd);
+  if (!query_hwnd && wparam != 0) {
+    query_hwnd = reinterpret_cast<HWND>(wparam);
+  }
+  const bool has_guid = !IsZeroGuid(req.guidItem);
+
+  const TrayIconEntry* matched = nullptr;
+  for (const auto& item : items_) {
+    if (has_guid && item.has_guid && GuidsEqual(item.guid, req.guidItem)) {
+      matched = &item;
+      break;
+    }
+    if (query_hwnd && item.owner_hwnd == query_hwnd && item.uid == req.uID) {
+      matched = &item;
+      break;
+    }
+  }
+  // Single-icon HWND fallback when callers omit uID or pass guid-only variants.
+  if (!matched && query_hwnd) {
+    const TrayIconEntry* candidate = nullptr;
+    int count = 0;
+    for (const auto& item : items_) {
+      if (item.owner_hwnd == query_hwnd) {
+        candidate = &item;
+        ++count;
+      }
+    }
+    if (count == 1) {
+      matched = candidate;
+    }
+  }
+
+  if (!matched || matched->last_rect_ms == 0) {
+    return false;
+  }
+  const ULONGLONG now = GetTickCount64();
+  // Only override Explorer's rect query when the user recently interacted with
+  // this icon inside our Liquid Glass tray panel (within 12 seconds).
+  if (now < matched->last_rect_ms || (now - matched->last_rect_ms) > 12000) {
+    return false;
+  }
+
+  const RECT& rc = matched->last_screen_rect;
+  const int w = std::max(1, static_cast<int>(rc.right - rc.left));
+  const int h = std::max(1, static_cast<int>(rc.bottom - rc.top));
+  if (req.dwMessage == 1) {
+    *out_result = static_cast<LRESULT>(
+        MAKELONG(PackSignedCoord16(rc.left), PackSignedCoord16(rc.top)));
+    return true;
+  }
+  *out_result = static_cast<LRESULT>(
+      MAKELONG(PackSignedCoord16(w), PackSignedCoord16(h)));
+  return true;
 }
 
 LRESULT CALLBACK TrayProxy::StaticWndProc(HWND hwnd,
@@ -543,6 +760,15 @@ LRESULT TrayProxy::HandleMessage(HWND hwnd,
 
   if (message == WM_COPYDATA) {
     const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+
+    // Intercept Shell_NotifyIconGetRect (dwData == 3) for icons recently
+    // interacted with in our Liquid Glass tray panel so apps anchor their
+    // context menu right onto our tile rather than Explorer's hidden tray.
+    LRESULT rect_query_result = 0;
+    if (TryHandleIconRectQuery(wparam, cds, &rect_query_result)) {
+      return rect_query_result;
+    }
+
     uint32_t tray_msg = UINT32_MAX;
     bool is_tray_notify = false;
     if (cds && cds->dwData == 1 && cds->lpData && cds->cbData >= 32) {
@@ -606,8 +832,11 @@ LRESULT TrayProxy::HandleMessage(HWND hwnd,
     }
 
     if (is_tray_notify) {
-      const bool should_apply =
-          (tray_msg == NIM_DELETE) || !fwd_sent || (final_result != 0);
+      // Always apply NIM_DELETE and NIM_SETVERSION even if Explorer returned 0
+      // during a synthetic resync so NOTIFYICON_VERSION_4 state is never lost.
+      const bool should_apply = (tray_msg == NIM_DELETE) ||
+                                (tray_msg == NIM_SETVERSION) || !fwd_sent ||
+                                (final_result != 0);
       if (should_apply) {
         HandleTrayCopyData(cds, fwd_sent && final_result != 0);
       }
@@ -700,6 +929,22 @@ void TrayProxy::HandleTrayCopyData(const COPYDATASTRUCT* cds,
 
   if (msg == NIM_SETVERSION) {
     auto it = find_item();
+    if (it == items_.end() && target_hwnd) {
+      // Fallback: if an app owns exactly one tray icon under target_hwnd and
+      // sent NIM_SETVERSION with a slightly different uID/GUID combination,
+      // still record its callback protocol version.
+      auto single = items_.end();
+      int matches = 0;
+      for (auto cur = items_.begin(); cur != items_.end(); ++cur) {
+        if (cur->owner_hwnd == target_hwnd) {
+          single = cur;
+          ++matches;
+        }
+      }
+      if (matches == 1) {
+        it = single;
+      }
+    }
     if (it != items_.end() &&
         effective_size >= offsetof(NotifyIconDataWire, szInfoTitle)) {
       it->version = nid.uVersion;

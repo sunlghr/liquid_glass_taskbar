@@ -8,6 +8,7 @@ import 'package:liquid_glass_taskbar/installer/liquid_glass_installer_app.dart';
 import 'package:liquid_glass_taskbar/main.dart';
 import 'package:liquid_glass_taskbar/models/taskbar_models.dart';
 import 'package:liquid_glass_taskbar/settings/liquid_glass_settings_app.dart';
+import 'package:liquid_glass_taskbar/widgets/liquid_bubble_lens.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_context_menu.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_control_center.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_everything_search.dart';
@@ -699,9 +700,10 @@ void main() {
     );
 
     // Press 'U' to activate native power sub-shortcuts, then Esc to leave sub-mode
+    expect(find.text('关机或注销 (U)'), findsNothing);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyU);
     await tester.pump();
-    expect(find.textContaining('电源快捷键已激活'), findsOneWidget);
+    expect(find.textContaining('按 L / S / I / R / U 执行'), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump();
 
@@ -721,7 +723,10 @@ void main() {
     await tester.pump(const Duration(milliseconds: 420));
     expect(find.byType(LiquidWinXMenu), findsNothing);
     expect(find.byType(LiquidControlCenter), findsOneWidget);
-    expect(find.text('控制中心'), findsOneWidget);
+    expect(find.text('控制中心'), findsNothing);
+    expect(find.text('已接通电源'), findsNothing);
+    expect(find.text('声音设置'), findsNothing);
+    expect(find.text('夜间模式'), findsNothing);
     expect(find.text('有线以太网'), findsOneWidget);
     expect(find.text('蓝牙'), findsOneWidget);
     expect(find.text('Studio-5G'), findsOneWidget);
@@ -733,7 +738,14 @@ void main() {
     expect(find.text('投影显示'), findsNothing);
     expect(find.text('显示器亮度'), findsNothing);
     expect(find.text('液态玻璃设置'), findsNothing);
-    expect(find.text('切换'), findsOneWidget);
+    expect(find.text('切换'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(LiquidControlCenter),
+        matching: find.byIcon(Icons.chevron_right_rounded),
+      ),
+      findsOneWidget,
+    );
 
     // Direct Bluetooth toggle & Clash proxy mode switch update optimistically
     await tester.tap(find.text('蓝牙'));
@@ -751,11 +763,18 @@ void main() {
     await tester.pump(const Duration(milliseconds: 420));
     expect(find.byType(LiquidTrayOverflowPanel), findsOneWidget);
     expect(find.text('系统托盘'), findsNothing);
-    expect(find.text('原生托盘'), findsOneWidget);
+    expect(find.text('原生托盘'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(LiquidTrayOverflowPanel),
+        matching: find.byIcon(Icons.refresh_rounded),
+      ),
+      findsNothing,
+    );
     expect(find.byType(Tooltip), findsNothing);
     final traySize = tester.getSize(find.byType(LiquidTrayOverflowPanel));
     expect(traySize.width, lessThanOrEqualTo(180.0));
-    expect(traySize.height, lessThanOrEqualTo(85.0));
+    expect(traySize.height, lessThanOrEqualTo(60.0));
 
     // Right-clicking a tray icon keeps the overflow panel open (matches native tray)
     final firstTrayIcon = find.descendant(
@@ -787,11 +806,18 @@ void main() {
     expect(find.byType(LiquidStartMenu), findsOneWidget);
     expect(find.text('Alex'), findsOneWidget);
     expect(find.text('玻璃设置'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(LiquidStartMenu),
+        matching: find.byIcon(Icons.refresh_rounded),
+      ),
+      findsNothing,
+    );
     expect(find.text('更新并重启'), findsOneWidget);
     expect(find.text('更新并关机'), findsOneWidget);
     expect(find.text('Microsoft Edge'), findsOneWidget);
     expect(find.text('GitHub - Microsoft Edge'), findsNothing);
-    expect(find.text('最近安装的应用'), findsOneWidget);
+    expect(find.text('最近安装'), findsOneWidget);
     expect(find.text('Visual Studio Code'), findsOneWidget);
     expect(find.text('Windows Terminal'), findsOneWidget);
     expect(find.text('Obsidian'), findsOneWidget);
@@ -1020,7 +1046,8 @@ void main() {
 
     expect(find.byType(LiquidEverythingSearch), findsOneWidget);
     expect(find.byType(LiquidStartMenu), findsNothing);
-    expect(find.text('Everything 就绪'), findsOneWidget);
+    expect(find.text('Everything 就绪'), findsNothing);
+    expect(find.textContaining('↵ 打开'), findsNothing);
     expect(find.text('快速启动'), findsOneWidget);
 
     // 2. Standalone interactive flow: query, hybrid results, filter, sort, keyboard open & reveal
@@ -1348,11 +1375,10 @@ void main() {
     expect(parsedBackdrop.startMenuAtlasCols, 24);
     expect(parsedBackdrop.startMenuAtlasRows, 24);
 
-    // 2. Empty/expired (>30d) & system/auxiliary apps hide '最近安装的应用' cleanly
+    // 2. Empty/expired (>30d) & system/auxiliary apps hide '最近安装' cleanly
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final launchedApps = <StartMenuAppItem>[];
     final pinnedApps = <StartMenuAppItem>[];
-    var refreshCount = 0;
 
     await tester.pumpWidget(
       LiquidGlassWidgets.wrap(
@@ -1377,7 +1403,6 @@ void main() {
                 onLaunchApp: launchedApps.add,
                 onPinApp: (_, _) {},
                 onPinStartApp: pinnedApps.add,
-                onRefreshApps: () => refreshCount++,
                 onPowerAction: (_) {},
                 onDismiss: () {},
               ),
@@ -1437,7 +1462,6 @@ void main() {
                 onLaunchApp: launchedApps.add,
                 onPinApp: (_, _) {},
                 onPinStartApp: pinnedApps.add,
-                onRefreshApps: () => refreshCount++,
                 onPowerAction: (_) {},
                 onDismiss: () {},
               ),
@@ -1447,10 +1471,8 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.text('最近安装的应用'), findsNothing);
-    await tester.tap(find.byIcon(Icons.refresh_rounded));
-    await tester.pump();
-    expect(refreshCount, 1);
+    expect(find.text('最近安装'), findsNothing);
+    expect(find.byIcon(Icons.refresh_rounded), findsNothing);
 
     // 4. Multi-atlas distinction + A-Z grouping + Jump Grid + expandable folders + UWP launch & pin
     final uwpApp = StartMenuAppItem(
@@ -1544,7 +1566,7 @@ void main() {
     // Verify taskbar atlas (101) is used for pinned window and Start Menu atlas (202) for recent UWP app
     final textures = tester.widgetList<Texture>(find.byType(Texture)).toList();
     expect(textures.map((t) => t.textureId), containsAll([101, 202]));
-    expect(find.text('最近安装的应用'), findsOneWidget);
+    expect(find.text('最近安装'), findsOneWidget);
     expect(find.text('Photos'), findsOneWidget);
 
     // Switch to '所有应用' -> verify '#' / 'D' / 'P' groups, '最近添加', and collapsed folder
@@ -1571,14 +1593,13 @@ void main() {
     // Tap section header '#' -> opens A-Z Letter Jump Grid overlay
     await tester.tap(find.text('#'));
     await tester.pump();
-    expect(find.text('选择首字母快速跳转'), findsOneWidget);
-    expect(find.text('P'), findsOneWidget);
     expect(find.text('Z'), findsOneWidget);
+    expect(find.text('P'), findsOneWidget);
 
     // Tap available letter 'P' -> closes jump grid and shows 'Photos'
     await tester.tap(find.text('P'));
     await tester.pumpAndSettle();
-    expect(find.text('选择首字母快速跳转'), findsNothing);
+    expect(find.text('Z'), findsNothing);
     expect(find.text('Photos'), findsWidgets);
 
     // IME composition must not dispatch search or hijack Enter mid-composition
@@ -2223,7 +2244,7 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.text('最近安装的应用'), findsNothing);
+    expect(find.text('最近安装'), findsNothing);
 
     await tester.tap(find.text('所有应用'));
     await tester.pump();
@@ -2410,5 +2431,366 @@ void main() {
     expect(vagrantRect.top, greaterThan(vHeaderRect.top));
     expect(vsFolderRect.top, greaterThan(vagrantRect.top));
     expect(vlcRect.top, greaterThan(vsFolderRect.top));
+  });
+
+  testWidgets(
+      'Unified LiquidBubbleSurface glides across tray, Win+X, Control Center, Start Menu, Search, and Context Menu with streamlined UI',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final interacted = <(int, String, Rect, Offset)>[];
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+
+    // 1. Tray Overflow: compact grid with 2D LiquidBubbleSurface, no refresh/native buttons, reports tile geometry
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidTrayOverflowPanel(
+                isDarkGlass: true,
+                items: const [
+                  TrayIconItem(id: 11, hwnd: 101, uid: 1, tooltip: 'WeChat'),
+                  TrayIconItem(id: 12, hwnd: 102, uid: 2, tooltip: 'Clash'),
+                  TrayIconItem(id: 13, hwnd: 103, uid: 3, tooltip: 'Steam'),
+                ],
+                iconAtlasTextureId: -1,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                onInteractIcon: (_, _) {},
+                onInteractIconAt: (item, action, rect, tapPos) {
+                  interacted.add((item.id, action, rect, tapPos));
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(LiquidBubbleSurface), findsOneWidget);
+    expect(find.text('原生托盘'), findsNothing);
+    expect(find.byIcon(Icons.refresh_rounded), findsNothing);
+
+    final tiles = find.byType(LiquidBubbleItem);
+    expect(tiles, findsNWidgets(3));
+    await mouse.moveTo(tester.getCenter(tiles.at(0)));
+    await tester.pump(const Duration(milliseconds: 90));
+    await mouse.moveTo(tester.getCenter(tiles.at(2)));
+    await tester.pump(const Duration(milliseconds: 140));
+
+    await tester.tapAt(
+      tester.getCenter(tiles.at(1)),
+      buttons: kSecondaryMouseButton,
+    );
+    await tester.pump();
+    expect(interacted.length, 1);
+    expect(interacted.first.$1, 12);
+    expect(interacted.first.$2, 'rightClick');
+    expect(interacted.first.$3.width, greaterThan(20.0));
+    expect(interacted.first.$3.height, greaterThan(20.0));
+
+    // 2. Win+X Menu: cross-column + power strip LiquidBubbleSurface, no resting '关机或注销 (U)'
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidWinXMenu(
+                isDarkGlass: true,
+                onSelectAction: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(LiquidBubbleSurface), findsNWidgets(2));
+    expect(find.text('关机或注销 (U)'), findsNothing);
+    await mouse.moveTo(tester.getCenter(find.text('设备管理器')));
+    await tester.pump(const Duration(milliseconds: 80));
+    await mouse.moveTo(tester.getCenter(find.text('任务管理器')));
+    await tester.pump(const Duration(milliseconds: 140));
+
+    // 3. Control Center: tiles + Clash segmented bubble, no title/power/sound footer
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidControlCenter(
+                isDarkGlass: true,
+                status: const SystemStatus(),
+                controlState: const ControlCenterState(
+                  ethernetConnected: true,
+                  bluetoothOn: true,
+                  clashConnected: true,
+                  clashMode: 'rule',
+                ),
+                volume: 0.5,
+                onVolumeChanged: (_) {},
+                onToggleMute: () {},
+                onSelectAudioDevice: (_) {},
+                onDisconnectWifi: () {},
+                onRunAction: (_) {},
+                onSelectClashMode: (_) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(LiquidBubbleSurface), findsNWidgets(2));
+    expect(find.text('控制中心'), findsNothing);
+    expect(find.text('已接通电源'), findsNothing);
+    expect(find.text('声音设置'), findsNothing);
+    expect(find.text('夜间模式'), findsNothing);
+    await mouse.moveTo(tester.getCenter(find.text('规则')));
+    await tester.pump(const Duration(milliseconds: 80));
+    await mouse.moveTo(tester.getCenter(find.text('直连')));
+    await tester.pump(const Duration(milliseconds: 140));
+  });
+
+  test(
+      'LiquidBubbleJelly produces two-phase 2D travel stretch and landing squish/bulge with row-safe caps',
+      () {
+    // 1. Horizontal takeoff stretch (iconGrid): pulls leading right edge forward
+    //    and thins vertically for volume preservation.
+    final hStretch = LiquidBubbleJelly.resolveRect(
+      leadX: 100,
+      leadY: 50,
+      trailX: 90,
+      trailY: 50,
+      width: 40,
+      height: 40,
+      dirX: 1.0,
+      dirY: 0.0,
+      stretchX: 0.16,
+      stretchY: 0.0,
+      preset: LiquidBubblePreset.iconGrid,
+      enableJelly: true,
+    );
+    expect(hStretch.width, greaterThan(44.0));
+    expect(hStretch.height, lessThan(38.0));
+    expect(hStretch.right - 120.0, greaterThan(4.0));
+
+    // 2. Horizontal landing overshoot (trail passes lead in +X travel dir):
+    //    compresses width with right edge mostly pinned & bulges height outward.
+    final hSquish = LiquidBubbleJelly.resolveRect(
+      leadX: 100,
+      leadY: 50,
+      trailX: 108,
+      trailY: 50,
+      width: 40,
+      height: 40,
+      dirX: 1.0,
+      dirY: 0.0,
+      stretchX: 0.0,
+      stretchY: 0.0,
+      preset: LiquidBubblePreset.iconGrid,
+      enableJelly: true,
+    );
+    expect(hSquish.width, lessThan(36.0));
+    expect(hSquish.height, greaterThan(44.0));
+    // Leading edge stays anchored near 120 while trailing edge moves inward.
+    expect((120.0 - hSquish.right).abs(), lessThan(1.5));
+    expect(hSquish.left - 80.0, greaterThan(4.0));
+
+    // 3. Vertical landing overshoot on wide textRow (512x38): squishes height
+    //    while clamping transverse horizontal bulge cleanly within <= 8.5px/side.
+    final vRowSquish = LiquidBubbleJelly.resolveRect(
+      leadX: 274,
+      leadY: 120,
+      trailX: 274,
+      trailY: 130,
+      width: 512,
+      height: 38,
+      dirX: 0.0,
+      dirY: 1.0,
+      stretchX: 0.0,
+      stretchY: 0.0,
+      preset: LiquidBubblePreset.textRow,
+      enableJelly: true,
+    );
+    expect(vRowSquish.height, lessThan(33.0));
+    expect(vRowSquish.width, greaterThan(512.0));
+    expect(vRowSquish.width, lessThanOrEqualTo(512.0 + 17.01));
+
+    // 4. Disabled jelly returns exact unstretched bounds.
+    final disabled = LiquidBubbleJelly.resolveRect(
+      leadX: 100,
+      leadY: 50,
+      trailX: 112,
+      trailY: 60,
+      width: 40,
+      height: 40,
+      dirX: 1.0,
+      dirY: 1.0,
+      stretchX: 0.16,
+      stretchY: 0.16,
+      preset: LiquidBubblePreset.iconGrid,
+      enableJelly: false,
+    );
+    expect(disabled, const Rect.fromLTWH(80, 30, 40, 40));
+  });
+
+  testWidgets(
+      'Start Menu keeps shadow breathing room & appTile optics, and light Control Center replaces milky white cards with recessed glass wells',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // 1. Start Menu: Pinned Grid uses appTile preset + full-width bubble surface
+    //    with 18px horizontal internal padding so edge shadows never clip.
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidStartMenu(
+                isDarkGlass: false,
+                data: const StartMenuData(
+                  userName: 'Alex',
+                  apps: [
+                    StartMenuAppItem(
+                      name: 'Visual Studio Code Insiders Enterprise Edition',
+                      shortcutPath: r'C:\Apps\VSCode.lnk',
+                      targetPath: r'C:\Apps\Code.exe',
+                    ),
+                    StartMenuAppItem(
+                      name: 'Windows Terminal Preview',
+                      shortcutPath: r'C:\Apps\WT.lnk',
+                      targetPath: r'C:\Apps\wt.exe',
+                    ),
+                  ],
+                ),
+                pinnedWindows: [
+                  AppWindowItem(
+                    hwnd: 1,
+                    title: 'Visual Studio Code Insiders Enterprise Edition',
+                    appName: 'Visual Studio Code Insiders Enterprise Edition',
+                    exePath: r'C:\Apps\Code.exe',
+                    isActive: false,
+                    isMinimized: false,
+                    isPinned: true,
+                    iconPng: Uint8List(0),
+                  ),
+                ],
+                iconAtlasTextureId: -1,
+                iconAtlasCols: 16,
+                iconAtlasRows: 16,
+                onLaunchPath: (_) {},
+                onPinApp: (_, _) {},
+                onPowerAction: (_) {},
+                onDismiss: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final pinnedSurface = tester
+        .widgetList<LiquidBubbleSurface>(find.byType(LiquidBubbleSurface))
+        .firstWhere((s) => s.preset == LiquidBubblePreset.appTile);
+    expect(pinnedSurface.clampToSurface, isFalse);
+
+    final gridView = tester.widget<GridView>(find.byType(GridView).first);
+    expect(
+      gridView.padding,
+      const EdgeInsets.fromLTRB(18, 6, 18, 14),
+    );
+
+    // Switch to All Apps: ListView spans full width with 18px horizontal + 16px
+    // bottom shadow padding inside ClipRect.
+    await tester.tap(find.text('所有应用'));
+    await tester.pumpAndSettle();
+    final allAppsList = tester.widget<ListView>(find.byType(ListView).first);
+    expect(
+      allAppsList.padding,
+      const EdgeInsets.fromLTRB(18, 8, 18, 16),
+    );
+
+    // 2. Light-glass Control Center: cards use recessed cool-slate translucent
+    //    wells rather than opaque milky white fill.
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidControlCenter(
+                isDarkGlass: false,
+                status: const SystemStatus(),
+                controlState: const ControlCenterState(
+                  ethernetConnected: false,
+                  bluetoothOn: false,
+                  wifiRadioOn: false,
+                  clashConnected: false,
+                ),
+                volume: 0.5,
+                onVolumeChanged: (_) {},
+                onToggleMute: () {},
+                onSelectAudioDevice: (_) {},
+                onDisconnectWifi: () {},
+                onRunAction: (_) {},
+                onSelectClashMode: (_) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final tileContainers = tester.widgetList<Container>(
+      find.descendant(
+        of: find.byType(LiquidControlCenter),
+        matching: find.byType(Container),
+      ),
+    );
+    final recessedCards = tileContainers.where((c) {
+      final dec = c.decoration;
+      if (dec is! BoxDecoration || dec.color == null) return false;
+      final col = dec.color!;
+      return col.r < 0.2 && col.g < 0.2 && col.b < 0.3 && col.a > 0.05 && col.a < 0.12;
+    }).toList();
+    expect(recessedCards.length, greaterThanOrEqualTo(4));
+    final milkyWhiteCards = tileContainers.where((c) {
+      final dec = c.decoration;
+      if (dec is! BoxDecoration || dec.color == null) return false;
+      final col = dec.color!;
+      return col.r > 0.95 &&
+          col.g > 0.95 &&
+          col.b > 0.95 &&
+          col.a >= 0.35 &&
+          col.a < 0.95;
+    }).toList();
+    expect(milkyWhiteCards, isEmpty);
   });
 }

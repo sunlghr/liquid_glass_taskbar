@@ -2,6 +2,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import 'liquid_bubble_lens.dart';
 import 'liquid_popup_surface.dart';
 
 class LiquidContextMenuAction {
@@ -18,8 +19,8 @@ class LiquidContextMenuAction {
   final bool destructive;
 }
 
-/// Compact floating Liquid Glass context menu whose glass backdrop plate is
-/// isolated from its crisp direct-rendered foreground text & hover pill.
+/// Compact floating Liquid Glass context menu powered by the unified analytic
+/// SDF refractive [LiquidBubbleSurface] matching the main taskbar's droplet.
 class LiquidTaskbarContextMenu extends StatefulWidget {
   const LiquidTaskbarContextMenu({
     required this.isDarkGlass,
@@ -98,21 +99,13 @@ class LiquidTaskbarContextMenu extends StatefulWidget {
 }
 
 class _LiquidTaskbarContextMenuState extends State<LiquidTaskbarContextMenu> {
+  final LiquidBubbleController _bubbleCtrl = LiquidBubbleController();
   int? _hoveredIndex;
-  bool _pressed = false;
-  double _targetAlignY = -1.0;
 
-  int _indexFromDy(double dy) {
-    final local = dy - LiquidTaskbarContextMenu.inset;
-    return (local / LiquidTaskbarContextMenu.rowHeight)
-        .floor()
-        .clamp(0, widget.items.length - 1);
-  }
-
-  double _alignForIndex(int index) {
-    final count = widget.items.length;
-    if (count <= 1) return 0.0;
-    return -1.0 + (2.0 * index) / (count - 1);
+  @override
+  void dispose() {
+    _bubbleCtrl.dispose();
+    super.dispose();
   }
 
   @override
@@ -132,8 +125,6 @@ class _LiquidTaskbarContextMenuState extends State<LiquidTaskbarContextMenu> {
     final accent =
         widget.isDarkGlass ? const Color(0xFF60A5FA) : const Color(0xFF0A84FF);
     const destructiveColor = Color(0xFFFF453A);
-    final pillBase =
-        widget.isDarkGlass ? const Color(0xFFFFFFFF) : const Color(0xFF0F172A);
     final layerSettings = widget.glassSettings ?? widget.tuning.toBarSettings();
 
     final interactiveBody = SizedBox(
@@ -141,143 +132,38 @@ class _LiquidTaskbarContextMenuState extends State<LiquidTaskbarContextMenu> {
       height: baseHeight,
       child: Padding(
         padding: const EdgeInsets.all(LiquidTaskbarContextMenu.inset),
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (e) {
-            final idx = _indexFromDy(e.localPosition.dy);
-            setState(() {
-              _hoveredIndex = idx;
-              _targetAlignY = _alignForIndex(idx);
-            });
-          },
-          onHover: (e) {
-            final idx = _indexFromDy(e.localPosition.dy);
-            if (_hoveredIndex != idx) {
-              setState(() {
-                _hoveredIndex = idx;
-                _targetAlignY = _alignForIndex(idx);
-              });
-            }
-          },
-          onExit: (_) {
-            setState(() {
-              _hoveredIndex = null;
-              _pressed = false;
-            });
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: (d) {
-              final idx = _indexFromDy(d.localPosition.dy);
-              setState(() {
-                _hoveredIndex = idx;
-                _targetAlignY = _alignForIndex(idx);
-                _pressed = true;
-              });
-            },
-            onTapCancel: () => setState(() => _pressed = false),
-            onTapUp: (d) {
-              final idx = _indexFromDy(d.localPosition.dy);
-              setState(() => _pressed = false);
-              items[idx].onTap();
-            },
-            child: VelocitySpringBuilder(
-              value: _targetAlignY,
-              active: false,
-              springWhenActive: GlassSpring.interactive(),
-              springWhenReleased: GlassSpring.snappy(
-                duration: const Duration(milliseconds: 280),
-              ),
-              builder: (context, alignY, velocity, _) {
-                final hoverTarget = _hoveredIndex != null ? 1.0 : 0.0;
-                final stretchY = widget.tuning.enableJellyPhysics
-                    ? (1.0 + (velocity.abs() * 0.032).clamp(0.0, 0.13))
-                    : 1.0;
-                final squashX = widget.tuning.enableJellyPhysics
-                    ? (1.0 - (velocity.abs() * 0.014).clamp(0.0, 0.05))
-                    : 1.0;
-
-                return SpringBuilder(
-                  spring: GlassSpring.snappy(
-                    duration: const Duration(milliseconds: 210),
+        child: LiquidBubbleSurface(
+          controller: _bubbleCtrl,
+          isDarkGlass: widget.isDarkGlass,
+          tuning: widget.tuning,
+          preset: LiquidBubblePreset.textRow,
+          child: Column(
+            mainAxisSize: MainAxisSize.max,
+            children: [
+              for (var i = 0; i < items.length; i++)
+                Expanded(
+                  child: LiquidBubbleItem(
+                    id: i,
+                    borderRadius: 11.0,
+                    destructive: items[i].destructive,
+                    onHoverChanged: (hovered) {
+                      if (hovered) {
+                        setState(() => _hoveredIndex = i);
+                      } else if (_hoveredIndex == i) {
+                        setState(() => _hoveredIndex = null);
+                      }
+                    },
+                    onTap: items[i].onTap,
+                    child: _buildRow(
+                      item: items[i],
+                      fg: fg,
+                      accent:
+                          items[i].destructive ? destructiveColor : accent,
+                      hovered: _hoveredIndex == i,
+                    ),
                   ),
-                  value: hoverTarget,
-                  builder: (context, visibility, _) {
-                    final vis = visibility.clamp(0.0, 1.0);
-                    final pressScale = _pressed ? 0.97 : 1.0;
-                    final hoveredFloat = items.length <= 1
-                        ? 0.0
-                        : ((alignY + 1.0) * 0.5) * (items.length - 1);
-                    final activeIsDestructive = _hoveredIndex != null &&
-                        items[_hoveredIndex!].destructive;
-                    final activePillBase =
-                        activeIsDestructive ? destructiveColor : pillBase;
-
-                    return Stack(
-                      children: [
-                        // Gliding Liquid Glass hover pill with jelly squash/stretch
-                        if (vis > 0.01)
-                          Align(
-                            alignment: Alignment(0.0, alignY),
-                            child: Transform.scale(
-                              scaleX: squashX * pressScale,
-                              scaleY: stretchY * pressScale,
-                              child: Container(
-                                height: LiquidTaskbarContextMenu.rowHeight,
-                                decoration: BoxDecoration(
-                                  color: activePillBase.withValues(
-                                    alpha: (activeIsDestructive
-                                            ? 0.18
-                                            : (widget.isDarkGlass
-                                                ? 0.16
-                                                : 0.09)) *
-                                        vis,
-                                  ),
-                                  borderRadius: BorderRadius.circular(11),
-                                  border: Border.all(
-                                    color: (activeIsDestructive
-                                            ? destructiveColor
-                                            : Colors.white)
-                                        .withValues(
-                                      alpha: (activeIsDestructive
-                                              ? 0.34
-                                              : (widget.isDarkGlass
-                                                  ? 0.24
-                                                  : 0.44)) *
-                                          vis,
-                                    ),
-                                    width: 0.75,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-
-                        // Compact menu rows with subtle proximity lift
-                        Column(
-                          mainAxisSize: MainAxisSize.max,
-                          children: [
-                            for (var i = 0; i < items.length; i++)
-                              Expanded(
-                                child: _buildRow(
-                                  item: items[i],
-                                  fg: fg,
-                                  accent: items[i].destructive
-                                      ? destructiveColor
-                                      : accent,
-                                  proximity: vis *
-                                      (1.0 - (hoveredFloat - i).abs())
-                                          .clamp(0.0, 1.0),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                    );
-                  },
-                );
-              },
-            ),
+                ),
+            ],
           ),
         ),
       ),
@@ -319,12 +205,10 @@ class _LiquidTaskbarContextMenuState extends State<LiquidTaskbarContextMenu> {
     required LiquidContextMenuAction item,
     required Color fg,
     required Color accent,
-    required double proximity,
+    required bool hovered,
   }) {
-    final iconColor = Color.lerp(fg.withValues(alpha: 0.88), accent, proximity);
-    final textColor = item.destructive
-        ? Color.lerp(fg, accent, proximity)
-        : fg;
+    final iconColor = hovered ? accent : fg.withValues(alpha: 0.88);
+    final textColor = item.destructive && hovered ? accent : fg;
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -340,8 +224,7 @@ class _LiquidTaskbarContextMenuState extends State<LiquidTaskbarContextMenu> {
               style: TextStyle(
                 color: textColor,
                 fontSize: 13,
-                fontWeight:
-                    proximity > 0.5 ? FontWeight.w600 : FontWeight.w500,
+                fontWeight: hovered ? FontWeight.w600 : FontWeight.w500,
                 letterSpacing: 0,
                 height: 1.1,
               ),

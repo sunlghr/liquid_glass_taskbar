@@ -2431,6 +2431,34 @@ void TaskbarShell::HandleMethodCall(
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     int64_t icon_id = 0;
     std::string action = "leftClick";
+    bool has_anchor_logical = false;
+    double anchor_x_logical = 0.0;
+    double anchor_y_logical = 0.0;
+    bool has_tile_logical = false;
+    double tile_left_logical = 0.0;
+    double tile_top_logical = 0.0;
+    double tile_width_logical = 0.0;
+    double tile_height_logical = 0.0;
+
+    auto read_double = [&](const char* key, double* out) -> bool {
+      if (!args) return false;
+      auto it = args->find(flutter::EncodableValue(key));
+      if (it == args->end()) return false;
+      if (const auto* d = std::get_if<double>(&it->second)) {
+        *out = *d;
+        return true;
+      }
+      if (const auto* i32 = std::get_if<int32_t>(&it->second)) {
+        *out = static_cast<double>(*i32);
+        return true;
+      }
+      if (const auto* i64 = std::get_if<int64_t>(&it->second)) {
+        *out = static_cast<double>(*i64);
+        return true;
+      }
+      return false;
+    };
+
     if (args) {
       auto it_id = args->find(flutter::EncodableValue("id"));
       if (it_id != args->end()) {
@@ -2446,13 +2474,72 @@ void TaskbarShell::HandleMethodCall(
           action = *s;
         }
       }
+      has_anchor_logical = read_double("anchorX", &anchor_x_logical) &&
+                           read_double("anchorY", &anchor_y_logical);
+      has_tile_logical = read_double("tileLeft", &tile_left_logical) &&
+                         read_double("tileTop", &tile_top_logical) &&
+                         read_double("tileWidth", &tile_width_logical) &&
+                         read_double("tileHeight", &tile_height_logical) &&
+                         tile_width_logical > 1.0 && tile_height_logical > 1.0;
     }
+
+    bool has_anchor_screen = false;
+    POINT anchor_screen_pt{};
+    bool has_tile_screen = false;
+    RECT tile_screen_rect{};
+    if (self_hwnd_ && (has_anchor_logical || has_tile_logical)) {
+      HMONITOR monitor =
+          MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
+      UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+      const double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
+      POINT tl{0, 0};
+      if (ClientToScreen(self_hwnd_, &tl)) {
+        if (has_anchor_logical) {
+          anchor_screen_pt.x =
+              tl.x + static_cast<int>(std::lround(anchor_x_logical * dpr));
+          anchor_screen_pt.y =
+              tl.y + static_cast<int>(std::lround(anchor_y_logical * dpr));
+          has_anchor_screen = true;
+        }
+        if (has_tile_logical) {
+          tile_screen_rect.left =
+              tl.x + static_cast<int>(std::floor(tile_left_logical * dpr));
+          tile_screen_rect.top =
+              tl.y + static_cast<int>(std::floor(tile_top_logical * dpr));
+          tile_screen_rect.right =
+              tl.x +
+              static_cast<int>(
+                  std::ceil((tile_left_logical + tile_width_logical) * dpr));
+          tile_screen_rect.bottom =
+              tl.y +
+              static_cast<int>(
+                  std::ceil((tile_top_logical + tile_height_logical) * dpr));
+          has_tile_screen = true;
+        }
+      }
+    }
+
+    if (!has_anchor_screen) {
+      GetCursorPos(&anchor_screen_pt);
+      has_anchor_screen = true;
+    }
+    if (!has_tile_screen) {
+      tile_screen_rect =
+          RECT{anchor_screen_pt.x - 18, anchor_screen_pt.y - 18,
+               anchor_screen_pt.x + 18, anchor_screen_pt.y + 18};
+    }
+
     bool uipi_blocked = false;
     if (action == "rightClick") {
-      // Remember the target process so our mouse-dismiss hook lets the user
-      // interact with its spawned popup menu without collapsing the tray first.
+      // Remember the target process & clicked tile geometry so our mouse hook
+      // lets the user interact with its spawned menu AND our drift guard can
+      // rescue stray menus that mistakenly anchor to (0, 0) / top-of-screen.
       tray_rightclick_menu_active_ = true;
       tray_rightclick_pid_ = 0;
+      tray_rightclick_started_ms_ = GetTickCount64();
+      tray_rightclick_anchor_pt_ = anchor_screen_pt;
+      tray_rightclick_tile_rect_ = tile_screen_rect;
+      tray_rightclick_repositioned_hwnd_ = nullptr;
       const auto snap = tray_proxy_.GetSnapshot();
       for (const auto& entry : snap) {
         if (entry.id == icon_id && entry.owner_hwnd &&
@@ -2464,11 +2551,17 @@ void TaskbarShell::HandleMethodCall(
     } else {
       tray_rightclick_menu_active_ = false;
       tray_rightclick_pid_ = 0;
+      tray_rightclick_started_ms_ = 0;
+      tray_rightclick_repositioned_hwnd_ = nullptr;
     }
-    const bool ok = tray_proxy_.Interact(icon_id, action, &uipi_blocked);
+    const bool ok = tray_proxy_.Interact(
+        icon_id, action, has_anchor_screen, anchor_screen_pt, has_tile_screen,
+        tile_screen_rect, &uipi_blocked);
     if (!ok && action == "rightClick") {
       tray_rightclick_menu_active_ = false;
       tray_rightclick_pid_ = 0;
+      tray_rightclick_started_ms_ = 0;
+      tray_rightclick_repositioned_hwnd_ = nullptr;
     }
     flutter::EncodableMap out;
     out[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
@@ -2998,6 +3091,9 @@ void TaskbarShell::ApplyWindowRegion(int width_px,
   if (ClientToScreen(self_hwnd_, &bar_tl)) {
     bar_screen_rect_ = RECT{bar_tl.x, bar_tl.y + bar_top_px,
                             bar_tl.x + width_px, bar_tl.y + total_height_px};
+    if (tray_proxy_.IsRunning()) {
+      tray_proxy_.SyncBounds(bar_screen_rect_);
+    }
   }
 
   if (!bar_only && context_menu_open_ && context_menu_width_logical_ > 1.0 &&
@@ -3458,6 +3554,8 @@ void TaskbarShell::ClearContextMenuRegion() {
   overlay_allows_focus_ = false;
   tray_rightclick_menu_active_ = false;
   tray_rightclick_pid_ = 0;
+  tray_rightclick_started_ms_ = 0;
+  tray_rightclick_repositioned_hwnd_ = nullptr;
   SetRectEmpty(&context_menu_screen_rect_);
 
   if (self_hwnd_ && had_focus) {
@@ -4021,6 +4119,118 @@ bool TaskbarShell::ClientLogicalToScreen(double logical_x,
     *out_dpr = dpr;
   }
   return true;
+}
+
+void TaskbarShell::GuardTrayContextMenuPosition(HWND hwnd) {
+  if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) ||
+      hwnd == self_hwnd_ || hwnd == tray_rightclick_repositioned_hwnd_) {
+    return;
+  }
+  const HWND root = GetAncestor(hwnd, GA_ROOT);
+  if (!root || root == self_hwnd_ || root == tray_rightclick_repositioned_hwnd_) {
+    return;
+  }
+
+  DWORD pid = 0;
+  GetWindowThreadProcessId(root, &pid);
+  if (pid == GetCurrentProcessId()) {
+    return;
+  }
+
+  const std::wstring cls = GetWindowClassNameStr(root);
+  const bool is_standard_menu =
+      (cls == L"#32768") || (cls == L"Xaml_WindowedPopupClass");
+  const bool is_target_pid =
+      (tray_rightclick_pid_ != 0 && pid == tray_rightclick_pid_);
+  if (!is_standard_menu && !is_target_pid) {
+    return;
+  }
+  // Ignore unrelated system chrome / shadow / tooltip windows.
+  if (cls == L"SysShadow" || cls == L"Shell_TrayWnd" ||
+      cls == L"Shell_SecondaryTrayWnd" || cls == L"tooltips_class32" ||
+      cls == L"LIQUID_GLASS_TASKBAR_TOOLTIP") {
+    return;
+  }
+
+  RECT mr{};
+  if (!GetWindowRect(root, &mr)) {
+    return;
+  }
+  const int mw = mr.right - mr.left;
+  const int mh = mr.bottom - mr.top;
+  if (mw < 40 || mh < 24 || mw > 620 || mh > 860) {
+    return;
+  }
+
+  if (!is_standard_menu) {
+    // Only rescue frameless popup / menu windows, never normal top-level app
+    // windows that happened to appear after clicking a tray icon.
+    const LONG_PTR style = GetWindowLongPtrW(root, GWL_STYLE);
+    const bool is_popup_menu =
+        ((style & WS_POPUP) != 0) && ((style & WS_CAPTION) == 0);
+    if (!is_popup_menu) {
+      return;
+    }
+  }
+
+  HMONITOR monitor =
+      MonitorFromPoint(tray_rightclick_anchor_pt_, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!monitor || !GetMonitorInfoW(monitor, &mi)) {
+    return;
+  }
+
+  // Shortest distance from the menu rectangle to the clicked anchor point.
+  const LONG nearest_x =
+      std::clamp(tray_rightclick_anchor_pt_.x, mr.left, mr.right);
+  const LONG nearest_y =
+      std::clamp(tray_rightclick_anchor_pt_.y, mr.top, mr.bottom);
+  const int dx = static_cast<int>(tray_rightclick_anchor_pt_.x - nearest_x);
+  const int dy = static_cast<int>(tray_rightclick_anchor_pt_.y - nearest_y);
+  const int dist_sq = dx * dx + dy * dy;
+
+  const int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+  const bool anchor_in_lower_half =
+      tray_rightclick_anchor_pt_.y > mi.rcMonitor.top + mon_h / 2;
+  const bool drifted_to_screen_top =
+      anchor_in_lower_half && (mr.top <= mi.rcMonitor.top + 80) && (dy > 160);
+  const bool wildly_displaced = dist_sq > (320 * 320);
+
+  if (!drifted_to_screen_top && !wildly_displaced) {
+    return;
+  }
+
+  // Anchor the rescued menu cleanly right above the clicked tray tile (falling
+  // back to just below if screen top is tight) within the monitor work area.
+  const RECT& work = mi.rcWork;
+  const int anchor_x = tray_rightclick_anchor_pt_.x;
+  const int anchor_top =
+      (tray_rightclick_tile_rect_.bottom > tray_rightclick_tile_rect_.top)
+          ? tray_rightclick_tile_rect_.top
+          : tray_rightclick_anchor_pt_.y;
+  const int anchor_bottom =
+      (tray_rightclick_tile_rect_.bottom > tray_rightclick_tile_rect_.top)
+          ? tray_rightclick_tile_rect_.bottom
+          : tray_rightclick_anchor_pt_.y;
+
+  int tx = anchor_x;
+  if (tx + mw > work.right - 4) {
+    tx = anchor_x - mw;
+  }
+  tx = std::clamp<int>(tx, work.left + 4,
+                       std::max<int>(work.left + 4, work.right - mw - 4));
+
+  int ty = anchor_top - mh - 4;
+  if (ty < work.top + 4) {
+    ty = anchor_bottom + 4;
+  }
+  ty = std::clamp<int>(ty, work.top + 4,
+                       std::max<int>(work.top + 4, work.bottom - mh - 4));
+
+  SetWindowPos(root, HWND_TOPMOST, tx, ty, 0, 0,
+               SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+  tray_rightclick_repositioned_hwnd_ = root;
 }
 
 void TaskbarShell::ShowHoverTooltip(const std::string& utf8_text,
@@ -7276,6 +7486,10 @@ void TaskbarShell::SetUseLiquidTray(bool enabled) {
   if (enabled) {
     if (!tray_proxy_.IsRunning()) {
       tray_proxy_.Start(self_hwnd_, kWmTrayIconsUpdated);
+      if ((bar_screen_rect_.right - bar_screen_rect_.left) > 0 &&
+          (bar_screen_rect_.bottom - bar_screen_rect_.top) > 0) {
+        tray_proxy_.SyncBounds(bar_screen_rect_);
+      }
     }
   } else {
     if (tray_proxy_.IsRunning()) {
@@ -8447,6 +8661,12 @@ void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
 
   if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_LOCATIONCHANGE ||
       event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MENUPOPUPSTART) {
+    if ((event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_MENUPOPUPSTART) &&
+        self->tray_rightclick_menu_active_ &&
+        self->tray_rightclick_started_ms_ != 0 &&
+        (GetTickCount64() - self->tray_rightclick_started_ms_) <= 450) {
+      self->GuardTrayContextMenuPosition(hwnd);
+    }
     if (!self->pending_flyout_action_.empty()) {
       const std::wstring cls = GetWindowClassNameStr(hwnd);
       if (self->pending_flyout_action_ == "trayOverflow" &&

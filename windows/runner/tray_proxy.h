@@ -20,6 +20,8 @@ struct TrayIconEntry {
   uint64_t icon_generation = 0;
   std::wstring tooltip;
   std::wstring exe_path;
+  RECT last_screen_rect{};
+  ULONGLONG last_rect_ms = 0;
 };
 
 /// Lightweight Shell_TrayWnd message proxy (ManagedShell / YASB / Zebar pattern)
@@ -48,6 +50,11 @@ class TrayProxy {
   /// Z-order so shell32!Shell_NotifyIcon always reaches us first.
   bool EnsureFront();
 
+  /// Synchronizes the hidden proxy Shell_TrayWnd bounds with our real bottom
+  /// taskbar screen rect so tray apps calling GetWindowRect(FindWindow("Shell_TrayWnd"))
+  /// never mistake the taskbar for being docked at (0, 0, 0, 0) top-of-screen.
+  void SyncBounds(const RECT& taskbar_rect);
+
   /// Re-asserts Z-order and asks running top-level + HWND_MESSAGE tray apps
   /// to re-register their notification icons without disturbing Explorer.
   void RequestResync();
@@ -56,10 +63,17 @@ class TrayProxy {
   std::vector<TrayIconEntry> GetSnapshot();
 
   /// Sends leftClick / doubleClick / rightClick callback to a tray icon owner.
+  /// Records |tile_screen_rect| so subsequent Shell_NotifyIconGetRect queries
+  /// resolve to the exact clicked tile on our Liquid Glass tray panel, and
+  /// converts |anchor_screen_pt| to the target window's DPI coordinate space.
   /// Sets |out_uipi_blocked| to true when Windows UIPI blocks posting to an
   /// elevated target process.
   bool Interact(int64_t icon_id,
                 const std::string& action,
+                bool has_anchor,
+                POINT anchor_screen_pt,
+                bool has_tile_rect,
+                RECT tile_screen_rect,
                 bool* out_uipi_blocked);
 
  private:
@@ -68,6 +82,9 @@ class TrayProxy {
                                         WPARAM wparam,
                                         LPARAM lparam);
   LRESULT HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
+  bool TryHandleIconRectQuery(WPARAM wparam,
+                              const COPYDATASTRUCT* cds,
+                              LRESULT* out_result);
   bool EnsureFrontOfExplorer(bool* out_explorer_restarted = nullptr);
   void BroadcastTaskbarCreated();
   void HandleTrayCopyData(const COPYDATASTRUCT* cds, bool explorer_confirmed);
@@ -82,6 +99,7 @@ class TrayProxy {
   int64_t next_id_ = 1;
   uint64_t next_icon_gen_ = 1;
   ULONGLONG synthetic_resync_until_ms_ = 0;
+  RECT proxy_bounds_{};
   std::vector<TrayIconEntry> items_;
 };
 

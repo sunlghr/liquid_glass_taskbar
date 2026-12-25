@@ -543,11 +543,26 @@ class NativeBridge {
   Future<({bool ok, bool uipiBlocked})> interactTrayIcon({
     required int id,
     required String action,
+    double? anchorX,
+    double? anchorY,
+    double? tileLeft,
+    double? tileTop,
+    double? tileWidth,
+    double? tileHeight,
   }) async {
     try {
       final res = await _channel.invokeMethod<Map<Object?, Object?>>(
         'interactTrayIcon',
-        {'id': id, 'action': action},
+        {
+          'id': id,
+          'action': action,
+          'anchorX': ?anchorX,
+          'anchorY': ?anchorY,
+          'tileLeft': ?tileLeft,
+          'tileTop': ?tileTop,
+          'tileWidth': ?tileWidth,
+          'tileHeight': ?tileHeight,
+        },
       );
       if (res != null) {
         return (

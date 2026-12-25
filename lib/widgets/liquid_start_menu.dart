@@ -3,6 +3,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import 'liquid_bubble_lens.dart';
 import 'liquid_popup_surface.dart';
 
 const List<String> _kAlphabetBuckets = [
@@ -167,8 +168,15 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
   final TextEditingController _searchCtrl = TextEditingController();
   late final FocusNode _searchFocus = FocusNode(onKeyEvent: _handleSearchKeyEvent);
   final FocusNode _keyboardFocus = FocusNode(skipTraversal: true);
+  final ScrollController _pinnedScrollCtrl = ScrollController();
   final ScrollController _allAppsScrollCtrl = ScrollController();
   final ScrollController _searchScrollCtrl = ScrollController();
+  final LiquidBubbleController _pinnedBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _recentBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _allAppsBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _letterBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _searchBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _powerBubbleCtrl = LiquidBubbleController();
 
   bool _showAllApps = false;
   bool _showLetterJumpGrid = false;
@@ -181,6 +189,9 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
   void initState() {
     super.initState();
     _searchCtrl.addListener(_handleSearchControllerChanged);
+    _searchScrollCtrl.addListener(_syncSearchRestingBubble);
+    _pinnedScrollCtrl.addListener(_handlePinnedScrolled);
+    _allAppsScrollCtrl.addListener(_handleAllAppsScrolled);
     if (widget.autoFocusSearch) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
@@ -193,12 +204,68 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
   @override
   void dispose() {
     _searchCtrl.removeListener(_handleSearchControllerChanged);
+    _searchScrollCtrl.removeListener(_syncSearchRestingBubble);
+    _pinnedScrollCtrl.removeListener(_handlePinnedScrolled);
+    _allAppsScrollCtrl.removeListener(_handleAllAppsScrolled);
     _searchCtrl.dispose();
     _searchFocus.dispose();
     _keyboardFocus.dispose();
+    _pinnedScrollCtrl.dispose();
     _allAppsScrollCtrl.dispose();
     _searchScrollCtrl.dispose();
+    _pinnedBubbleCtrl.dispose();
+    _recentBubbleCtrl.dispose();
+    _allAppsBubbleCtrl.dispose();
+    _letterBubbleCtrl.dispose();
+    _searchBubbleCtrl.dispose();
+    _powerBubbleCtrl.dispose();
     super.dispose();
+  }
+
+  void _handlePinnedScrolled() {
+    _pinnedBubbleCtrl.clearHover();
+  }
+
+  void _handleAllAppsScrolled() {
+    _allAppsBubbleCtrl.clearHover();
+  }
+
+  void _syncSearchRestingBubble() {
+    if (!mounted) return;
+    if (_query.trim().isEmpty) {
+      _searchBubbleCtrl.setRestingTarget(null);
+      return;
+    }
+    final items = _filteredApps;
+    if (items.isEmpty) {
+      _searchBubbleCtrl.setRestingTarget(null);
+      return;
+    }
+    final surfaceObj =
+        _searchBubbleCtrl.surfaceKey.currentContext?.findRenderObject();
+    if (surfaceObj is! RenderBox || !surfaceObj.hasSize) return;
+    final safeIdx = _selectedSearchIndex.clamp(0, items.length - 1);
+    final scrollOffset =
+        _searchScrollCtrl.hasClients ? _searchScrollCtrl.offset : 0.0;
+    const padH = 18.0;
+    const padTop = 8.0;
+    final top = padTop + safeIdx * _searchRowExtent - scrollOffset;
+    const rowH = 38.0;
+    final viewportH = surfaceObj.size.height;
+    if (top + rowH <= 0 || top >= viewportH) {
+      _searchBubbleCtrl.setRestingTarget(null);
+      return;
+    }
+    final rowW =
+        (surfaceObj.size.width - padH * 2.0).clamp(0.0, double.infinity);
+    _searchBubbleCtrl.setRestingTarget(
+      LiquidBubbleTarget(
+        rect: Rect.fromLTWH(padH, top, rowW, rowH),
+        borderRadius: 11.0,
+        tintColor: const Color(0xFF0A84FF).withValues(alpha: 0.16),
+        restingOnly: true,
+      ),
+    );
   }
 
   bool get _isComposing {
@@ -219,6 +286,7 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
         _showLetterJumpGrid = false;
       }
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncSearchRestingBubble());
   }
 
   void _clearSearch() {
@@ -231,6 +299,7 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
       _query = '';
       _selectedSearchIndex = 0;
     });
+    _searchBubbleCtrl.setRestingTarget(null);
     _searchFocus.requestFocus();
   }
 
@@ -333,12 +402,14 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
       final next = (_selectedSearchIndex + 1) % filtered.length;
       setState(() => _selectedSearchIndex = next);
       _ensureSearchItemVisible(next);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncSearchRestingBubble());
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowUp) {
       final next = (_selectedSearchIndex - 1 + filtered.length) % filtered.length;
       setState(() => _selectedSearchIndex = next);
       _ensureSearchItemVisible(next);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncSearchRestingBubble());
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.enter ||
@@ -894,164 +965,162 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
       width: LiquidStartMenu.panelWidth,
       height: LiquidStartMenu.panelHeight,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 16, 18, 12),
+        padding: const EdgeInsets.fromLTRB(0, 16, 0, 12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             // Top Liquid Glass Search Input (invariant child structure for IME safety)
-            Container(
-              height: 40,
-              padding: const EdgeInsets.symmetric(horizontal: 13),
-              decoration: BoxDecoration(
-                color: surfaceBg,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: surfaceBorder, width: 0.9),
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.search_rounded, size: 18, color: subFg),
-                  const SizedBox(width: 9),
-                  Expanded(
-                    key: const ValueKey('start_menu_search_input_slot'),
-                    child: TextField(
-                      key: const ValueKey('start_menu_search_text_field'),
-                      controller: _searchCtrl,
-                      focusNode: _searchFocus,
-                      style: TextStyle(
-                        color: fg,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: Container(
+                height: 40,
+                padding: const EdgeInsets.symmetric(horizontal: 13),
+                decoration: BoxDecoration(
+                  color: surfaceBg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: surfaceBorder, width: 0.9),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.search_rounded, size: 18, color: subFg),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      key: const ValueKey('start_menu_search_input_slot'),
+                      child: TextField(
+                        key: const ValueKey('start_menu_search_text_field'),
+                        controller: _searchCtrl,
+                        focusNode: _searchFocus,
+                        style: TextStyle(
+                          color: fg,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                        ),
+                        cursorColor: accent,
+                        decoration: InputDecoration(
+                          hintText: '搜索应用',
+                          hintStyle: TextStyle(color: subFg, fontSize: 13),
+                          border: InputBorder.none,
+                          isDense: true,
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                        onSubmitted: (_) {
+                          if (_isComposing) return;
+                          if (filtered.isNotEmpty) {
+                            final idx = _selectedSearchIndex.clamp(
+                              0,
+                              filtered.length - 1,
+                            );
+                            _launchStartApp(filtered[idx]);
+                          }
+                        },
                       ),
-                      cursorColor: accent,
-                      decoration: InputDecoration(
-                        hintText: '搜索应用与工具...',
-                        hintStyle: TextStyle(color: subFg, fontSize: 13),
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: EdgeInsets.zero,
-                      ),
-                      onSubmitted: (_) {
-                        if (_isComposing) return;
-                        if (filtered.isNotEmpty) {
-                          final idx = _selectedSearchIndex.clamp(
-                            0,
-                            filtered.length - 1,
-                          );
-                          _launchStartApp(filtered[idx]);
+                    ),
+                    ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _searchCtrl,
+                      builder: (context, value, _) {
+                        if (value.text.isEmpty) {
+                          return const SizedBox.shrink();
                         }
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _clearSearch,
+                          child: MouseRegion(
+                            cursor: SystemMouseCursors.click,
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 16,
+                              color: subFg,
+                            ),
+                          ),
+                        );
                       },
                     ),
-                  ),
-                  ValueListenableBuilder<TextEditingValue>(
-                    valueListenable: _searchCtrl,
-                    builder: (context, value, _) {
-                      if (value.text.isEmpty) {
-                        return const SizedBox.shrink();
-                      }
-                      return GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: _clearSearch,
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: Icon(
-                            Icons.close_rounded,
-                            size: 16,
-                            color: subFg,
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
             const SizedBox(height: 14),
 
-            // Section header & view toggle + manual refresh button
-            Row(
-              children: [
-                Text(
-                  searching
-                      ? '搜索结果 (${filtered.length})'
-                      : (_showAllApps
-                          ? '全部应用 ($_visibleAllAppsCount)'
-                          : (pinnedItems.isNotEmpty ? '已固定' : '常用应用')),
-                  style: TextStyle(
-                    color: fg,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
+            // Section header & view toggle
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: Row(
+                children: [
+                  Text(
+                    searching
+                        ? '搜索结果 (${filtered.length})'
+                        : (_showAllApps
+                            ? '全部应用 ($_visibleAllAppsCount)'
+                            : (pinnedItems.isNotEmpty ? '已固定' : '常用应用')),
+                    style: TextStyle(
+                      color: fg,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
-                ),
-                const Spacer(),
-                if (!searching && widget.onRefreshApps != null) ...[
-                  _StartHeaderIconButton(
-                    icon: Icons.refresh_rounded,
-                    isScanning: widget.isLoading || widget.data.isScanning,
-                    fg: fg,
-                    surfaceBg: surfaceBg,
-                    surfaceBorder: surfaceBorder,
-                    onTap: widget.onRefreshApps!,
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                if (!searching)
-                  MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: GestureDetector(
-                      onTap: () => setState(() {
-                        _showAllApps = !_showAllApps;
-                        _showLetterJumpGrid = false;
-                      }),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: surfaceBg,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: surfaceBorder,
-                            width: 0.75,
+                  const Spacer(),
+                  if (!searching)
+                    MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        onTap: () => setState(() {
+                          _showAllApps = !_showAllApps;
+                          _showLetterJumpGrid = false;
+                        }),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
                           ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (_showAllApps) ...[
-                              Icon(
-                                Icons.chevron_left_rounded,
-                                size: 14,
-                                color: fg,
-                              ),
-                              const SizedBox(width: 2),
-                            ],
-                            Text(
-                              _showAllApps ? '返回' : '所有应用',
-                              style: TextStyle(
-                                color: fg,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w500,
-                              ),
+                          decoration: BoxDecoration(
+                            color: surfaceBg,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: surfaceBorder,
+                              width: 0.75,
                             ),
-                            if (!_showAllApps) ...[
-                              const SizedBox(width: 2),
-                              Icon(
-                                Icons.chevron_right_rounded,
-                                size: 14,
-                                color: fg,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_showAllApps) ...[
+                                Icon(
+                                  Icons.chevron_left_rounded,
+                                  size: 14,
+                                  color: fg,
+                                ),
+                                const SizedBox(width: 2),
+                              ],
+                              Text(
+                                _showAllApps ? '返回' : '所有应用',
+                                style: TextStyle(
+                                  color: fg,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
                               ),
+                              if (!_showAllApps) ...[
+                                const SizedBox(width: 2),
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 14,
+                                  color: fg,
+                                ),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 4),
 
-            // Main grid / All Apps (with A–Z grouping & jump grid) / Search list
+            // Main grid / All Apps (with A–Z grouping & jump grid) / Search list.
+            // Scrollable areas span the full panel width with internal 18px
+            // horizontal and generous vertical padding so outer bubble lift
+            // shadows and 2D jelly bulge never hit a tight ClipRect edge.
             Expanded(
               child: searching
                   ? _buildSearchResultsList(
@@ -1089,19 +1158,27 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
                             if (recentApps.isNotEmpty) ...[
                               Container(
                                 height: 0.8,
-                                margin: const EdgeInsets.symmetric(
-                                  vertical: 8,
+                                margin: const EdgeInsets.fromLTRB(
+                                  18,
+                                  0,
+                                  18,
+                                  8,
                                 ),
                                 color: isDark
                                     ? Colors.white.withValues(alpha: 0.08)
                                     : const Color(0xFF0F172A)
                                         .withValues(alpha: 0.07),
                               ),
-                              _buildRecentInstalledSection(
-                                items: recentApps,
-                                isDark: isDark,
-                                fg: fg,
-                                subFg: subFg,
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 18,
+                                ),
+                                child: _buildRecentInstalledSection(
+                                  items: recentApps,
+                                  isDark: isDark,
+                                  fg: fg,
+                                  subFg: subFg,
+                                ),
                               ),
                             ],
                           ],
@@ -1111,117 +1188,139 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
             // Bottom divider + User & Power bar
             Container(
               height: 0.8,
-              margin: const EdgeInsets.symmetric(vertical: 10),
+              margin: const EdgeInsets.fromLTRB(18, 6, 18, 10),
               color: isDark
                   ? Colors.white.withValues(alpha: 0.10)
                   : const Color(0xFF0F172A).withValues(alpha: 0.08),
             ),
-            Row(
-              children: [
-                Container(
-                  width: 28,
-                  height: 28,
-                  alignment: Alignment.center,
-                  decoration: const BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: LinearGradient(
-                      colors: [
-                        Color(0xFF38BDF8),
-                        Color(0xFF6366F1),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: Row(
+                children: [
+                  Container(
+                    width: 28,
+                    height: 28,
+                    alignment: Alignment.center,
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: LinearGradient(
+                        colors: [
+                          Color(0xFF38BDF8),
+                          Color(0xFF6366F1),
+                        ],
+                      ),
+                    ),
+                    child: Text(
+                      widget.data.userName.isNotEmpty
+                          ? widget.data.userName.characters.first.toUpperCase()
+                          : 'U',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      widget.data.userName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: fg,
+                        fontSize: 12.8,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  LiquidBubbleSurface(
+                    controller: _powerBubbleCtrl,
+                    isDarkGlass: isDark,
+                    preset: LiquidBubblePreset.segmentedPill,
+                    clampToSurface: false,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _StartFooterIcon(
+                          id: 'lock',
+                          icon: Icons.lock_outline_rounded,
+                          label: '锁定',
+                          fg: subFg,
+                          onTap: () => _handlePowerTap('lock'),
+                        ),
+                        const SizedBox(width: 4),
+                        _StartFooterIcon(
+                          id: 'sleep',
+                          icon: Icons.bedtime_outlined,
+                          label: '睡眠',
+                          fg: subFg,
+                          onTap: () => _handlePowerTap('sleep'),
+                        ),
+                        const SizedBox(width: 4),
+                        _StartFooterIcon(
+                          id: 'restart',
+                          icon: Icons.restart_alt_rounded,
+                          label: _confirmingPower ==
+                                  (widget.updatePending
+                                      ? 'updateAndRestart'
+                                      : 'restart')
+                              ? '确认?'
+                              : (widget.updatePending ? '更新并重启' : '重启'),
+                          fg: _confirmingPower ==
+                                  (widget.updatePending
+                                      ? 'updateAndRestart'
+                                      : 'restart')
+                              ? const Color(0xFFFF9F0A)
+                              : (widget.updatePending
+                                  ? const Color(0xFFFF9F0A)
+                                  : subFg),
+                          activeHighlight: _confirmingPower ==
+                              (widget.updatePending
+                                  ? 'updateAndRestart'
+                                  : 'restart'),
+                          onTap: () => _handlePowerTap(
+                            widget.updatePending
+                                ? 'updateAndRestart'
+                                : 'restart',
+                            requiresConfirm: true,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        _StartFooterIcon(
+                          id: 'shutdown',
+                          icon: Icons.power_settings_new_rounded,
+                          label: _confirmingPower ==
+                                  (widget.updatePending
+                                      ? 'updateAndShutdown'
+                                      : 'shutdown')
+                              ? '确认?'
+                              : (widget.updatePending ? '更新并关机' : '关机'),
+                          fg: _confirmingPower ==
+                                  (widget.updatePending
+                                      ? 'updateAndShutdown'
+                                      : 'shutdown')
+                              ? const Color(0xFFFF453A)
+                              : (widget.updatePending
+                                  ? const Color(0xFFFF9F0A)
+                                  : subFg),
+                          activeHighlight: _confirmingPower ==
+                              (widget.updatePending
+                                  ? 'updateAndShutdown'
+                                  : 'shutdown'),
+                          destructive: true,
+                          onTap: () => _handlePowerTap(
+                            widget.updatePending
+                                ? 'updateAndShutdown'
+                                : 'shutdown',
+                            requiresConfirm: true,
+                          ),
+                        ),
                       ],
                     ),
                   ),
-                  child: Text(
-                    widget.data.userName.isNotEmpty
-                        ? widget.data.userName.characters.first.toUpperCase()
-                        : 'U',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 9),
-                Expanded(
-                  child: Text(
-                    widget.data.userName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: fg,
-                      fontSize: 12.8,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                _StartFooterIcon(
-                  icon: Icons.lock_outline_rounded,
-                  label: '锁定',
-                  isDark: isDark,
-                  fg: subFg,
-                  onTap: () => _handlePowerTap('lock'),
-                ),
-                const SizedBox(width: 4),
-                _StartFooterIcon(
-                  icon: Icons.bedtime_outlined,
-                  label: '睡眠',
-                  isDark: isDark,
-                  fg: subFg,
-                  onTap: () => _handlePowerTap('sleep'),
-                ),
-                const SizedBox(width: 4),
-                _StartFooterIcon(
-                  icon: Icons.restart_alt_rounded,
-                  label: _confirmingPower ==
-                          (widget.updatePending
-                              ? 'updateAndRestart'
-                              : 'restart')
-                      ? '确认?'
-                      : (widget.updatePending ? '更新并重启' : '重启'),
-                  isDark: isDark,
-                  fg: _confirmingPower ==
-                          (widget.updatePending
-                              ? 'updateAndRestart'
-                              : 'restart')
-                      ? const Color(0xFFFF9F0A)
-                      : (widget.updatePending
-                          ? const Color(0xFFFF9F0A)
-                          : subFg),
-                  activeHighlight: _confirmingPower ==
-                      (widget.updatePending ? 'updateAndRestart' : 'restart'),
-                  onTap: () => _handlePowerTap(
-                    widget.updatePending ? 'updateAndRestart' : 'restart',
-                    requiresConfirm: true,
-                  ),
-                ),
-                const SizedBox(width: 4),
-                _StartFooterIcon(
-                  icon: Icons.power_settings_new_rounded,
-                  label: _confirmingPower ==
-                          (widget.updatePending
-                              ? 'updateAndShutdown'
-                              : 'shutdown')
-                      ? '确认?'
-                      : (widget.updatePending ? '更新并关机' : '关机'),
-                  isDark: isDark,
-                  fg: _confirmingPower ==
-                          (widget.updatePending
-                              ? 'updateAndShutdown'
-                              : 'shutdown')
-                      ? const Color(0xFFFF453A)
-                      : (widget.updatePending
-                          ? const Color(0xFFFF9F0A)
-                          : subFg),
-                  activeHighlight: _confirmingPower ==
-                      (widget.updatePending ? 'updateAndShutdown' : 'shutdown'),
-                  destructive: true,
-                  onTap: () => _handlePowerTap(
-                    widget.updatePending ? 'updateAndShutdown' : 'shutdown',
-                    requiresConfirm: true,
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ],
         ),
@@ -1287,7 +1386,7 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
       }
       return Center(
         child: Text(
-          '右键任务栏图标可固定常用应用',
+          '暂无固定应用',
           style: TextStyle(
             color: fg.withValues(alpha: 0.55),
             fontSize: 12.5,
@@ -1296,35 +1395,45 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
       );
     }
 
-    return GridView.builder(
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 5,
-        mainAxisSpacing: 8,
-        crossAxisSpacing: 8,
-        childAspectRatio: 0.96,
+    return ClipRect(
+      child: LiquidBubbleSurface(
+        controller: _pinnedBubbleCtrl,
+        isDarkGlass: isDark,
+        preset: LiquidBubblePreset.appTile,
+        clampToSurface: false,
+        child: GridView.builder(
+          controller: _pinnedScrollCtrl,
+          padding: const EdgeInsets.fromLTRB(18, 6, 18, 14),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 5,
+            mainAxisSpacing: 6,
+            crossAxisSpacing: 8,
+            childAspectRatio: 1.04,
+          ),
+          itemCount: count,
+          itemBuilder: (context, idx) {
+            if (usePinned) {
+              final w = pinnedItems[idx];
+              final name = _resolvePinnedDisplayName(w);
+              return _StartGridTile(
+                id: 'pin_${w.effectiveGroupKey}_$idx',
+                name: name,
+                fg: fg,
+                icon: _buildTaskbarPinnedIcon(w.iconSlot, 30, name, fg),
+                onTap: () => _launchPinnedWindow(w, name),
+              );
+            }
+            final app = visibleFallback[idx];
+            return _StartGridTile(
+              id: 'fb_${app.effectiveId}_$idx',
+              name: app.name,
+              fg: fg,
+              icon: _buildStartAppIcon(app, 30, fg),
+              onTap: () => _launchStartApp(app),
+            );
+          },
+        ),
       ),
-      itemCount: count,
-      itemBuilder: (context, idx) {
-        if (usePinned) {
-          final w = pinnedItems[idx];
-          final name = _resolvePinnedDisplayName(w);
-          return _StartGridTile(
-            name: name,
-            isDark: isDark,
-            fg: fg,
-            icon: _buildTaskbarPinnedIcon(w.iconSlot, 30, name, fg),
-            onTap: () => _launchPinnedWindow(w, name),
-          );
-        }
-        final app = visibleFallback[idx];
-        return _StartGridTile(
-          name: app.name,
-          isDark: isDark,
-          fg: fg,
-          icon: _buildStartAppIcon(app, 30, fg),
-          onTap: () => _launchStartApp(app),
-        );
-      },
     );
   }
 
@@ -1337,11 +1446,12 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
     final row1 = items.take(2).toList(growable: false);
     final row2 = items.skip(2).take(2).toList(growable: false);
 
-    Widget buildRow(List<StartMenuAppItem> pair) {
+    Widget buildRow(List<StartMenuAppItem> pair, int rowOffset) {
       return Row(
         children: [
           Expanded(
             child: _RecentAppTile(
+              id: 'recent_${pair[0].effectiveId}_$rowOffset',
               name: pair[0].name,
               subtitle: _formatInstallSubtitle(pair[0].installedTime),
               isDark: isDark,
@@ -1355,6 +1465,7 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
           Expanded(
             child: pair.length > 1
                 ? _RecentAppTile(
+                    id: 'recent_${pair[1].effectiveId}_${rowOffset + 1}',
                     name: pair[1].name,
                     subtitle: _formatInstallSubtitle(pair[1].installedTime),
                     isDark: isDark,
@@ -1376,7 +1487,7 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
         Padding(
           padding: const EdgeInsets.only(bottom: 7),
           child: Text(
-            '最近安装的应用',
+            '最近安装',
             style: TextStyle(
               color: fg,
               fontSize: 13,
@@ -1384,11 +1495,21 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
             ),
           ),
         ),
-        if (row1.isNotEmpty) buildRow(row1),
-        if (row2.isNotEmpty) ...[
-          const SizedBox(height: 6),
-          buildRow(row2),
-        ],
+        LiquidBubbleSurface(
+          controller: _recentBubbleCtrl,
+          isDarkGlass: isDark,
+          preset: LiquidBubblePreset.cardTile,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (row1.isNotEmpty) buildRow(row1, 0),
+              if (row2.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                buildRow(row2, 2),
+              ],
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -1428,76 +1549,84 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
       );
     }
 
-    return Scrollbar(
-      controller: _allAppsScrollCtrl,
-      thickness: 4.0,
-      radius: const Radius.circular(999),
-      child: ListView.builder(
-        controller: _allAppsScrollCtrl,
-        itemCount: plan.entries.length,
-        itemBuilder: (context, idx) {
-          final entry = plan.entries[idx];
-          Widget row;
-          switch (entry) {
-            case _AllAppsHeaderEntry():
-              row = _StartSectionHeader(
-                label: entry.label,
-                clickable: entry.clickable,
-                isDark: isDark,
-                fg: fg,
-                subFg: subFg,
-                accent: accent,
-                onTap: entry.clickable
-                    ? () => setState(() => _showLetterJumpGrid = true)
-                    : null,
-              );
-            case _AllAppsFolderEntry():
-              row = _StartFolderRow(
-                folderName: entry.folderName,
-                itemCount: entry.children.length,
-                expanded: entry.expanded,
-                isDark: isDark,
-                fg: fg,
-                subFg: subFg,
-                accent: accent,
-                onToggle: () => setState(() {
-                  if (_expandedFolders.contains(entry.folderKey)) {
-                    _expandedFolders.remove(entry.folderKey);
-                  } else {
-                    _expandedFolders.add(entry.folderKey);
-                  }
-                }),
-              );
-            case _AllAppsAppEntry():
-              final app = entry.app;
-              final canPin = _canPinStartApp(app);
-              row = Padding(
-                padding: EdgeInsets.only(left: entry.indented ? 18.0 : 0.0),
-                child: _StartListRow(
-                  name: app.name,
-                  height: entry.height,
-                  isDark: isDark,
-                  fg: fg,
-                  subFg: subFg,
-                  accent: accent,
-                  highlighted: false,
-                  icon: _buildStartAppIcon(
-                    app,
-                    entry.indented ? 20 : 22,
-                    fg,
-                  ),
-                  canPin: canPin,
-                  onTap: () => _launchStartApp(app),
-                  onPin: canPin ? () => _pinStartApp(app) : null,
-                ),
-              );
-          }
+    return ClipRect(
+      child: LiquidBubbleSurface(
+        controller: _allAppsBubbleCtrl,
+        isDarkGlass: isDark,
+        preset: LiquidBubblePreset.textRow,
+        clampToSurface: false,
+        child: Scrollbar(
+          controller: _allAppsScrollCtrl,
+          thickness: 4.0,
+          radius: const Radius.circular(999),
+          child: ListView.builder(
+            controller: _allAppsScrollCtrl,
+            padding: const EdgeInsets.fromLTRB(18, 8, 18, 16),
+            itemCount: plan.entries.length,
+            itemBuilder: (context, idx) {
+              final entry = plan.entries[idx];
+              Widget row;
+              switch (entry) {
+                case _AllAppsHeaderEntry():
+                  row = _StartSectionHeader(
+                    id: 'hdr_${entry.label}_$idx',
+                    label: entry.label,
+                    clickable: entry.clickable,
+                    fg: fg,
+                    subFg: subFg,
+                    accent: accent,
+                    onTap: entry.clickable
+                        ? () => setState(() => _showLetterJumpGrid = true)
+                        : null,
+                  );
+                case _AllAppsFolderEntry():
+                  row = _StartFolderRow(
+                    id: 'fld_${entry.folderKey}',
+                    folderName: entry.folderName,
+                    itemCount: entry.children.length,
+                    expanded: entry.expanded,
+                    isDark: isDark,
+                    fg: fg,
+                    subFg: subFg,
+                    onToggle: () => setState(() {
+                      if (_expandedFolders.contains(entry.folderKey)) {
+                        _expandedFolders.remove(entry.folderKey);
+                      } else {
+                        _expandedFolders.add(entry.folderKey);
+                      }
+                    }),
+                  );
+                case _AllAppsAppEntry():
+                  final app = entry.app;
+                  final canPin = _canPinStartApp(app);
+                  row = Padding(
+                    padding: EdgeInsets.only(left: entry.indented ? 18.0 : 0.0),
+                    child: _StartListRow(
+                      id: 'app_${app.effectiveId}_$idx',
+                      name: app.name,
+                      height: entry.height,
+                      fg: fg,
+                      accent: accent,
+                      highlighted: false,
+                      icon: _buildStartAppIcon(
+                        app,
+                        entry.indented ? 20 : 22,
+                        fg,
+                      ),
+                      canPin: canPin,
+                      onTap: () => _launchStartApp(app),
+                      onPin: canPin ? () => _pinStartApp(app) : null,
+                    ),
+                  );
+              }
 
-          return Padding(
-            padding: EdgeInsets.only(bottom: entry.gap),
-            child: SizedBox(height: entry.height, child: row),
-          );
-        },
+              return Padding(
+                padding: EdgeInsets.only(bottom: entry.gap),
+                child: SizedBox(height: entry.height, child: row),
+              );
+            },
+          ),
+        ),
       ),
     );
   }
@@ -1512,77 +1641,77 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
     required Color accent,
   }) {
     final pillBase = isDark ? Colors.white : const Color(0xFF0F172A);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: Row(
-            children: [
-              Text(
-                '选择首字母快速跳转',
-                style: TextStyle(
-                  color: subFg,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const Spacer(),
-              MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => setState(() => _showLetterJumpGrid = false),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: surfaceBg,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: surfaceBorder, width: 0.75),
-                    ),
-                    child: Text(
-                      '返回列表',
-                      style: TextStyle(
-                        color: fg,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w500,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => setState(() => _showLetterJumpGrid = false),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: surfaceBg,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: surfaceBorder, width: 0.75),
+                      ),
+                      child: Text(
+                        '返回',
+                        style: TextStyle(
+                          color: fg,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: GridView.builder(
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 7,
-              mainAxisSpacing: 8,
-              crossAxisSpacing: 8,
-              childAspectRatio: 1.18,
+              ],
             ),
-            itemCount: _kAlphabetBuckets.length,
-            itemBuilder: (context, idx) {
-              final bucket = _kAlphabetBuckets[idx];
-              final available = plan.availableBuckets.contains(bucket);
-              return _LetterJumpTile(
-                label: bucket,
-                available: available,
-                isDark: isDark,
-                fg: fg,
-                accent: accent,
-                pillBase: pillBase,
-                onTap: available ? () => _jumpToBucket(bucket, plan) : null,
-              );
-            },
           ),
-        ),
-      ],
+          Expanded(
+            child: LiquidBubbleSurface(
+              controller: _letterBubbleCtrl,
+              isDarkGlass: isDark,
+              preset: LiquidBubblePreset.iconGrid,
+              child: GridView.builder(
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 7,
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 1.18,
+                ),
+                itemCount: _kAlphabetBuckets.length,
+                itemBuilder: (context, idx) {
+                  final bucket = _kAlphabetBuckets[idx];
+                  final available = plan.availableBuckets.contains(bucket);
+                  return _LetterJumpTile(
+                    label: bucket,
+                    available: available,
+                    isDark: isDark,
+                    fg: fg,
+                    accent: accent,
+                    pillBase: pillBase,
+                    onTap: available ? () => _jumpToBucket(bucket, plan) : null,
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1607,100 +1736,42 @@ class _LiquidStartMenuState extends State<LiquidStartMenu> {
     }
 
     final safeSelected = _selectedSearchIndex.clamp(0, items.length - 1);
-    return Scrollbar(
-      controller: _searchScrollCtrl,
-      thickness: 4.0,
-      radius: const Radius.circular(999),
-      child: ListView.builder(
-        controller: _searchScrollCtrl,
-        itemExtent: _searchRowExtent,
-        itemCount: items.length,
-        itemBuilder: (context, idx) {
-          final app = items[idx];
-          final canPin = _canPinStartApp(app);
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 3),
-            child: _StartListRow(
-              name: app.name,
-              height: 38.0,
-              isDark: isDark,
-              fg: fg,
-              subFg: subFg,
-              accent: accent,
-              highlighted: idx == safeSelected,
-              icon: _buildStartAppIcon(app, 22, fg),
-              canPin: canPin,
-              onTap: () => _launchStartApp(app),
-              onPin: canPin ? () => _pinStartApp(app) : null,
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _StartHeaderIconButton extends StatefulWidget {
-  const _StartHeaderIconButton({
-    required this.icon,
-    required this.isScanning,
-    required this.fg,
-    required this.surfaceBg,
-    required this.surfaceBorder,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final bool isScanning;
-  final Color fg;
-  final Color surfaceBg;
-  final Color surfaceBorder;
-  final VoidCallback onTap;
-
-  @override
-  State<_StartHeaderIconButton> createState() => _StartHeaderIconButtonState();
-}
-
-class _StartHeaderIconButtonState extends State<_StartHeaderIconButton> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 110),
-          width: 26,
-          height: 26,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: _hovered
-                ? widget.surfaceBg.withValues(
-                    alpha: (widget.surfaceBg.a + 0.10).clamp(0.0, 1.0),
-                  )
-                : widget.surfaceBg,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: widget.surfaceBorder, width: 0.75),
-          ),
-          child: widget.isScanning
-              ? SizedBox(
-                  width: 12,
-                  height: 12,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.6,
-                    color: widget.fg.withValues(alpha: 0.8),
-                  ),
-                )
-              : Icon(
-                  widget.icon,
-                  size: 14,
-                  color: widget.fg.withValues(alpha: 0.88),
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncSearchRestingBubble());
+    return ClipRect(
+      child: LiquidBubbleSurface(
+        controller: _searchBubbleCtrl,
+        isDarkGlass: isDark,
+        preset: LiquidBubblePreset.textRow,
+        clampToSurface: false,
+        child: Scrollbar(
+          controller: _searchScrollCtrl,
+          thickness: 4.0,
+          radius: const Radius.circular(999),
+          child: ListView.builder(
+            controller: _searchScrollCtrl,
+            padding: const EdgeInsets.fromLTRB(18, 8, 18, 16),
+            itemExtent: _searchRowExtent,
+            itemCount: items.length,
+            itemBuilder: (context, idx) {
+              final app = items[idx];
+              final canPin = _canPinStartApp(app);
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: _StartListRow(
+                  id: 'search_${app.effectiveId}_$idx',
+                  name: app.name,
+                  height: 38.0,
+                  fg: fg,
+                  accent: accent,
+                  highlighted: idx == safeSelected,
+                  icon: _buildStartAppIcon(app, 22, fg),
+                  canPin: canPin,
+                  onTap: () => _launchStartApp(app),
+                  onPin: canPin ? () => _pinStartApp(app) : null,
                 ),
+              );
+            },
+          ),
         ),
       ),
     );
@@ -1709,18 +1780,18 @@ class _StartHeaderIconButtonState extends State<_StartHeaderIconButton> {
 
 class _StartSectionHeader extends StatefulWidget {
   const _StartSectionHeader({
+    required this.id,
     required this.label,
     required this.clickable,
-    required this.isDark,
     required this.fg,
     required this.subFg,
     required this.accent,
     this.onTap,
   });
 
+  final String id;
   final String label;
   final bool clickable;
-  final bool isDark;
   final Color fg;
   final Color subFg;
   final Color accent;
@@ -1735,145 +1806,118 @@ class _StartSectionHeaderState extends State<_StartSectionHeader> {
 
   @override
   Widget build(BuildContext context) {
-    final pillBase = widget.isDark ? Colors.white : const Color(0xFF0F172A);
-    final content = Align(
-      alignment: Alignment.centerLeft,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 110),
-        padding: EdgeInsets.symmetric(
-          horizontal: widget.clickable ? 8 : 6,
-          vertical: 3,
-        ),
-        decoration: BoxDecoration(
-          color: widget.clickable && _hovered
-              ? pillBase.withValues(alpha: widget.isDark ? 0.14 : 0.08)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Text(
-          widget.label,
-          style: TextStyle(
-            color: widget.clickable
-                ? (_hovered ? widget.accent : widget.fg)
-                : widget.subFg,
-            fontSize: widget.clickable ? 12.5 : 11.5,
-            fontWeight: FontWeight.w700,
-            height: 1.1,
-          ),
+    final pill = Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: widget.clickable ? 8 : 6,
+        vertical: 3,
+      ),
+      child: Text(
+        widget.label,
+        style: TextStyle(
+          color: widget.clickable
+              ? (_hovered ? widget.accent : widget.fg)
+              : widget.subFg,
+          fontSize: widget.clickable ? 12.5 : 11.5,
+          fontWeight: FontWeight.w700,
+          height: 1.1,
         ),
       ),
     );
 
     if (!widget.clickable || widget.onTap == null) {
-      return content;
+      return Align(alignment: Alignment.centerLeft, child: pill);
     }
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: LiquidBubbleItem(
+        id: widget.id,
+        borderRadius: 8.0,
+        onHoverChanged: (v) => setState(() => _hovered = v),
         onTap: widget.onTap,
-        child: content,
+        child: pill,
       ),
     );
   }
 }
 
-class _StartFolderRow extends StatefulWidget {
+class _StartFolderRow extends StatelessWidget {
   const _StartFolderRow({
+    required this.id,
     required this.folderName,
     required this.itemCount,
     required this.expanded,
     required this.isDark,
     required this.fg,
     required this.subFg,
-    required this.accent,
     required this.onToggle,
   });
 
+  final String id;
   final String folderName;
   final int itemCount;
   final bool expanded;
   final bool isDark;
   final Color fg;
   final Color subFg;
-  final Color accent;
   final VoidCallback onToggle;
 
   @override
-  State<_StartFolderRow> createState() => _StartFolderRowState();
-}
-
-class _StartFolderRowState extends State<_StartFolderRow> {
-  bool _hovered = false;
-
-  @override
   Widget build(BuildContext context) {
-    final pillBase = widget.isDark ? Colors.white : const Color(0xFF0F172A);
-    final bg = _hovered
-        ? pillBase.withValues(alpha: widget.isDark ? 0.12 : 0.07)
-        : (widget.expanded
-            ? pillBase.withValues(alpha: widget.isDark ? 0.06 : 0.04)
-            : Colors.transparent);
+    final pillBase = isDark ? Colors.white : const Color(0xFF0F172A);
+    final bg = expanded
+        ? pillBase.withValues(alpha: isDark ? 0.06 : 0.04)
+        : Colors.transparent;
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onToggle,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 110),
-          height: 38,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(11),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                widget.expanded
-                    ? Icons.folder_open_rounded
-                    : Icons.folder_rounded,
-                size: 21,
-                color: const Color(0xFFF59E0B),
-              ),
-              const SizedBox(width: 11),
-              Expanded(
-                child: Text(
-                  widget.folderName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: widget.fg,
-                    fontSize: 12.8,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              Text(
-                '${widget.itemCount}',
+    return LiquidBubbleItem(
+      id: id,
+      borderRadius: 11.0,
+      onTap: onToggle,
+      child: Container(
+        height: 38,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(11),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              expanded ? Icons.folder_open_rounded : Icons.folder_rounded,
+              size: 21,
+              color: const Color(0xFFF59E0B),
+            ),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Text(
+                folderName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: widget.subFg.withValues(alpha: 0.78),
-                  fontSize: 11,
-                  fontWeight: FontWeight.w500,
+                  color: fg,
+                  fontSize: 12.8,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(width: 4),
-              AnimatedRotation(
-                turns: widget.expanded ? 0.5 : 0.0,
-                duration: const Duration(milliseconds: 140),
-                child: Icon(
-                  Icons.keyboard_arrow_down_rounded,
-                  size: 16,
-                  color: widget.subFg,
-                ),
+            ),
+            Text(
+              '$itemCount',
+              style: TextStyle(
+                color: subFg.withValues(alpha: 0.78),
+                fontSize: 11,
+                fontWeight: FontWeight.w500,
               ),
-            ],
-          ),
+            ),
+            const SizedBox(width: 4),
+            AnimatedRotation(
+              turns: expanded ? 0.5 : 0.0,
+              duration: const Duration(milliseconds: 140),
+              child: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 16,
+                color: subFg,
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -1910,15 +1954,12 @@ class _LetterJumpTileState extends State<_LetterJumpTile> {
   Widget build(BuildContext context) {
     final bg = !widget.available
         ? Colors.transparent
-        : (_hovered
-            ? widget.accent.withValues(alpha: widget.isDark ? 0.28 : 0.16)
-            : widget.pillBase.withValues(alpha: widget.isDark ? 0.08 : 0.05));
+        : widget.pillBase.withValues(alpha: widget.isDark ? 0.08 : 0.05);
     final textColor = !widget.available
         ? widget.fg.withValues(alpha: 0.26)
         : (_hovered ? widget.accent : widget.fg);
 
-    final tile = AnimatedContainer(
-      duration: const Duration(milliseconds: 110),
+    final tile = Container(
       alignment: Alignment.center,
       decoration: BoxDecoration(
         color: bg,
@@ -1937,30 +1978,29 @@ class _LetterJumpTileState extends State<_LetterJumpTile> {
     if (!widget.available || widget.onTap == null) {
       return tile;
     }
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: tile,
-      ),
+    return LiquidBubbleItem(
+      id: 'letter_${widget.label}',
+      borderRadius: 12.0,
+      tintColor: widget.accent.withValues(alpha: widget.isDark ? 0.24 : 0.14),
+      hoverScale: 1.08,
+      onHoverChanged: (v) => setState(() => _hovered = v),
+      onTap: widget.onTap,
+      child: tile,
     );
   }
 }
 
 class _StartGridTile extends StatefulWidget {
   const _StartGridTile({
+    required this.id,
     required this.name,
-    required this.isDark,
     required this.fg,
     required this.icon,
     required this.onTap,
   });
 
+  final String id;
   final String name;
-  final bool isDark;
   final Color fg;
   final Widget icon;
   final VoidCallback onTap;
@@ -1974,50 +2014,50 @@ class _StartGridTileState extends State<_StartGridTile> {
 
   @override
   Widget build(BuildContext context) {
-    final pillBase = widget.isDark ? Colors.white : const Color(0xFF0F172A);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 130),
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-          decoration: BoxDecoration(
-            color: _hovered
-                ? pillBase.withValues(alpha: widget.isDark ? 0.13 : 0.08)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              widget.icon,
-              const SizedBox(height: 7),
-              Text(
-                widget.name,
-                maxLines: 2,
-                textAlign: TextAlign.center,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: widget.fg,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w500,
-                  height: 1.18,
-                ),
+    return LiquidBubbleItem(
+      id: widget.id,
+      borderRadius: 14.0,
+      // Expand bubble slightly outward while keeping generous 10px horizontal
+      // label inset so long app names sit >=12px clear of the curved meniscus
+      // lip (eliminating dark-glyph edge-refraction smears) and only the icon
+      // lifts smoothly on hover.
+      expansion: const EdgeInsets.symmetric(horizontal: 2.0, vertical: 1.0),
+      onHoverChanged: (v) => setState(() => _hovered = v),
+      onTap: widget.onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            AnimatedScale(
+              scale: _hovered ? 1.08 : 1.0,
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOutCubic,
+              child: widget.icon,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              widget.name,
+              maxLines: 2,
+              textAlign: TextAlign.center,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: widget.fg,
+                fontSize: 10.8,
+                fontWeight: FontWeight.w500,
+                height: 1.16,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
   }
 }
 
-class _RecentAppTile extends StatefulWidget {
+class _RecentAppTile extends StatelessWidget {
   const _RecentAppTile({
+    required this.id,
     required this.name,
     required this.subtitle,
     required this.isDark,
@@ -2027,6 +2067,7 @@ class _RecentAppTile extends StatefulWidget {
     required this.onTap,
   });
 
+  final String id;
   final String name;
   final String subtitle;
   final bool isDark;
@@ -2036,71 +2077,57 @@ class _RecentAppTile extends StatefulWidget {
   final VoidCallback onTap;
 
   @override
-  State<_RecentAppTile> createState() => _RecentAppTileState();
-}
-
-class _RecentAppTileState extends State<_RecentAppTile> {
-  bool _hovered = false;
-
-  @override
   Widget build(BuildContext context) {
-    final pillBase = widget.isDark ? Colors.white : const Color(0xFF0F172A);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          height: 44,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            color: _hovered
-                ? pillBase.withValues(alpha: widget.isDark ? 0.13 : 0.08)
-                : pillBase.withValues(alpha: widget.isDark ? 0.04 : 0.03),
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Row(
-            children: [
-              widget.icon,
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
+    final pillBase = isDark ? Colors.white : const Color(0xFF0F172A);
+    return LiquidBubbleItem(
+      id: id,
+      borderRadius: 12.0,
+      onTap: onTap,
+      child: Container(
+        height: 44,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: pillBase.withValues(alpha: isDark ? 0.04 : 0.03),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          children: [
+            icon,
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: fg,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      height: 1.15,
+                    ),
+                  ),
+                  if (subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 2),
                     Text(
-                      widget.name,
+                      subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: widget.fg,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        height: 1.15,
+                        color: subFg,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        height: 1.1,
                       ),
                     ),
-                    if (widget.subtitle.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        widget.subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: widget.subFg,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
-                          height: 1.1,
-                        ),
-                      ),
-                    ],
                   ],
-                ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -2109,10 +2136,9 @@ class _RecentAppTileState extends State<_RecentAppTile> {
 
 class _StartListRow extends StatefulWidget {
   const _StartListRow({
+    required this.id,
     required this.name,
-    required this.isDark,
     required this.fg,
-    required this.subFg,
     required this.accent,
     required this.highlighted,
     required this.icon,
@@ -2122,11 +2148,10 @@ class _StartListRow extends StatefulWidget {
     this.onPin,
   });
 
+  final String id;
   final String name;
   final double height;
-  final bool isDark;
   final Color fg;
-  final Color subFg;
   final Color accent;
   final bool highlighted;
   final Widget icon;
@@ -2143,28 +2168,17 @@ class _StartListRowState extends State<_StartListRow> {
 
   @override
   Widget build(BuildContext context) {
-    final pillBase = widget.isDark ? Colors.white : const Color(0xFF0F172A);
-    final bg = widget.highlighted
-        ? widget.accent.withValues(alpha: 0.16)
-        : (_hovered
-            ? pillBase.withValues(alpha: widget.isDark ? 0.12 : 0.07)
-            : Colors.transparent);
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 110),
-          height: widget.height,
+    return LiquidBubbleItem(
+      id: widget.id,
+      borderRadius: 11.0,
+      tintColor:
+          widget.highlighted ? widget.accent.withValues(alpha: 0.18) : null,
+      onHoverChanged: (v) => setState(() => _hovered = v),
+      onTap: widget.onTap,
+      child: SizedBox(
+        height: widget.height,
+        child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(11),
-          ),
           child: Row(
             children: [
               widget.icon,
@@ -2177,8 +2191,9 @@ class _StartListRowState extends State<_StartListRow> {
                   style: TextStyle(
                     color: widget.fg,
                     fontSize: 12.8,
-                    fontWeight:
-                        widget.highlighted ? FontWeight.w600 : FontWeight.w500,
+                    fontWeight: (widget.highlighted || _hovered)
+                        ? FontWeight.w600
+                        : FontWeight.w500,
                   ),
                 ),
               ),
@@ -2204,15 +2219,6 @@ class _StartListRowState extends State<_StartListRow> {
                       ),
                     ),
                   ),
-                )
-              else if (widget.highlighted)
-                Text(
-                  'Enter',
-                  style: TextStyle(
-                    color: widget.accent,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
-                  ),
                 ),
             ],
           ),
@@ -2224,18 +2230,18 @@ class _StartListRowState extends State<_StartListRow> {
 
 class _StartFooterIcon extends StatefulWidget {
   const _StartFooterIcon({
+    required this.id,
     required this.icon,
     required this.label,
-    required this.isDark,
     required this.fg,
     required this.onTap,
     this.activeHighlight = false,
     this.destructive = false,
   });
 
+  final String id;
   final IconData icon;
   final String label;
-  final bool isDark;
   final Color fg;
   final VoidCallback onTap;
   final bool activeHighlight;
@@ -2255,43 +2261,38 @@ class _StartFooterIconState extends State<_StartFooterIcon> {
         : (widget.destructive && _hovered
             ? const Color(0xFFFF453A)
             : widget.fg);
-    final bg = widget.activeHighlight
-        ? widget.fg.withValues(alpha: 0.18)
-        : (_hovered
-            ? (widget.isDark ? Colors.white : const Color(0xFF0F172A))
-                .withValues(alpha: widget.isDark ? 0.12 : 0.08)
-            : Colors.transparent);
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(widget.icon, size: 14, color: color),
-              const SizedBox(width: 4),
-              Text(
-                widget.label,
-                style: TextStyle(
-                  color: color,
-                  fontSize: 11.2,
-                  fontWeight:
-                      widget.activeHighlight ? FontWeight.w700 : FontWeight.w500,
-                ),
+    return LiquidBubbleItem(
+      id: widget.id,
+      borderRadius: 10.0,
+      destructive: widget.destructive,
+      tintColor:
+          widget.activeHighlight ? widget.fg.withValues(alpha: 0.18) : null,
+      onHoverChanged: (v) => setState(() => _hovered = v),
+      onTap: widget.onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        decoration: BoxDecoration(
+          color: widget.activeHighlight
+              ? widget.fg.withValues(alpha: 0.18)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(widget.icon, size: 14, color: color),
+            const SizedBox(width: 4),
+            Text(
+              widget.label,
+              style: TextStyle(
+                color: color,
+                fontSize: 11.2,
+                fontWeight:
+                    widget.activeHighlight ? FontWeight.w700 : FontWeight.w500,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

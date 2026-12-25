@@ -210,7 +210,8 @@ void main() {
     vec2 capDispPx = vec2(outwardN.x, outwardN.y * 0.45)
                    * (3.6 * dpr) * capFactor * capPinchBand * pinchLift * vis;
     vec2 vertDispPx = vec2(0.0, normP.y)
-                    * (shortHalf * 0.20) * vertZone * vertPinchBand * pinchLift * vis;
+                    * min(shortHalf * 0.20, 6.2 * dpr)
+                    * vertZone * vertPinchBand * pinchLift * vis;
 
     // Preserve convex bevel refraction across the mid-rim when pinch is low/off,
     // without pulling tall dark icons up into the top horizontal rim.

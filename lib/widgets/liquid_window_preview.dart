@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
 import '../services/native_bridge.dart';
+import 'liquid_bubble_lens.dart';
 import 'liquid_popup_surface.dart';
 
 class WindowPreviewLayout {
@@ -171,6 +172,8 @@ class LiquidWindowPreviewPanel extends StatefulWidget {
 }
 
 class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
+  final LiquidBubbleController _cardBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _listBubbleCtrl = LiquidBubbleController();
   double _lastDy = 14.0;
   double _lastSx = 0.92;
   double _lastSy = 0.84;
@@ -199,6 +202,8 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
 
   @override
   void dispose() {
+    _cardBubbleCtrl.dispose();
+    _listBubbleCtrl.dispose();
     widget.onClearThumbnails();
     super.dispose();
   }
@@ -387,7 +392,7 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
     Color fg,
   ) {
     final isMultiWindow = windows.length > 1;
-    return Row(
+    final row = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         for (var i = 0; i < windows.length; i++) ...[
@@ -411,6 +416,20 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
         ],
       ],
     );
+
+    if (!isMultiWindow) {
+      return row;
+    }
+
+    // Use underlayOnly so live Windows DWM thumbnails composited directly
+    // above the Flutter surface never collide with a foreground lens pass.
+    return LiquidBubbleSurface(
+      controller: _cardBubbleCtrl,
+      isDarkGlass: isDark,
+      preset: LiquidBubblePreset.cardTile,
+      underlayOnly: true,
+      child: row,
+    );
   }
 
   Widget _buildCompactList(
@@ -418,27 +437,35 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
     bool isDark,
     Color fg,
   ) {
-    return SingleChildScrollView(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (var i = 0; i < windows.length; i++) ...[
-            if (i > 0) const SizedBox(height: WindowPreviewLayout.listRowGap),
-            _WindowPreviewListRow(
-              key: ValueKey<int>(windows[i].hwnd),
-              window: windows[i],
-              fallbackAppName: widget.appItem.displayAppName,
-              height: WindowPreviewLayout.listRowHeight,
-              isDark: isDark,
-              fg: fg,
-              smallIcon: _buildWindowIcon(windows[i].iconSlot, 16.0, fg),
-              onActivate: () => widget.onActivateWindow(windows[i].hwnd),
-              onClose: () => widget.onCloseWindow(windows[i].hwnd),
-              onSecondaryTap: (globalX) =>
-                  widget.onSecondaryTapWindow(windows[i], globalX),
-            ),
-          ],
-        ],
+    return ClipRect(
+      child: LiquidBubbleSurface(
+        controller: _listBubbleCtrl,
+        isDarkGlass: isDark,
+        preset: LiquidBubblePreset.textRow,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < windows.length; i++) ...[
+                if (i > 0)
+                  const SizedBox(height: WindowPreviewLayout.listRowGap),
+                _WindowPreviewListRow(
+                  key: ValueKey<int>(windows[i].hwnd),
+                  window: windows[i],
+                  fallbackAppName: widget.appItem.displayAppName,
+                  height: WindowPreviewLayout.listRowHeight,
+                  isDark: isDark,
+                  fg: fg,
+                  smallIcon: _buildWindowIcon(windows[i].iconSlot, 16.0, fg),
+                  onActivate: () => widget.onActivateWindow(windows[i].hwnd),
+                  onClose: () => widget.onCloseWindow(windows[i].hwnd),
+                  onSecondaryTap: (globalX) =>
+                      widget.onSecondaryTapWindow(windows[i], globalX),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -490,107 +517,91 @@ class _WindowPreviewCardState extends State<_WindowPreviewCard> {
         ? widget.window.title.trim()
         : widget.fallbackAppName;
 
-    // Single-window preview keeps zero inner box silhouette in all states;
-    // multi-window preview uses a borderless soft highlight wash only on hover.
-    final cardFill = (widget.isMultiWindow && _hovered)
-        ? (isDark
-            ? Colors.white.withValues(alpha: 0.10)
-            : const Color(0xFF0F172A).withValues(alpha: 0.08))
-        : Colors.transparent;
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() {
-        _hovered = false;
-        _closeHovered = false;
-      }),
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        onPointerDown: (event) {
-          if (event.buttons == kMiddleMouseButton) {
-            widget.onClose();
-          }
-        },
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onActivate,
-          onSecondaryTapUp: (details) =>
-              widget.onSecondaryTap(details.globalPosition.dx),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 130),
-            curve: Curves.easeOutCubic,
-            width: widget.width,
-            height: widget.height,
-            padding: const EdgeInsets.all(WindowPreviewLayout.cardInnerPad),
-            decoration: BoxDecoration(
-              color: cardFill,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+    final cardContent = Container(
+      width: widget.width,
+      height: widget.height,
+      padding: const EdgeInsets.all(WindowPreviewLayout.cardInnerPad),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Top header bar (strictly above DWM thumbnail rect so live
+          // composition never covers title or close button).
+          SizedBox(
+            height: WindowPreviewLayout.headerHeight,
+            child: Row(
               children: [
-                // Top header bar (strictly above DWM thumbnail rect so live
-                // composition never covers title or close button).
-                SizedBox(
-                  height: WindowPreviewLayout.headerHeight,
-                  child: Row(
-                    children: [
-                      const SizedBox(width: 2),
-                      if (widget.isMultiWindow && isActive)
-                        Container(
-                          width: 3,
-                          height: 12,
-                          margin: const EdgeInsets.only(right: 5),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF0A84FF),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                        ),
-                      widget.smallIcon,
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: widget.fg,
-                            fontSize: 11.5,
-                            fontWeight: isActive
-                                ? FontWeight.w600
-                                : FontWeight.w500,
-                            height: 1.15,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      _ClosePreviewButton(
-                        visible: _hovered || isActive,
-                        hovered: _closeHovered,
-                        isDark: isDark,
-                        fg: widget.fg,
-                        onHoverChanged: (v) =>
-                            setState(() => _closeHovered = v),
-                        onTap: widget.onClose,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: WindowPreviewLayout.headerThumbGap),
-                // Clean undecorated area where live 60 FPS DWM thumbnail renders.
-                Expanded(
-                  child: Center(
-                    child: Opacity(
-                      opacity: 0.18,
-                      child: widget.placeholderIcon,
+                const SizedBox(width: 2),
+                if (widget.isMultiWindow && isActive)
+                  Container(
+                    width: 3,
+                    height: 12,
+                    margin: const EdgeInsets.only(right: 5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0A84FF),
+                      borderRadius: BorderRadius.circular(999),
                     ),
                   ),
+                widget.smallIcon,
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: widget.fg,
+                      fontSize: 11.5,
+                      fontWeight:
+                          isActive ? FontWeight.w600 : FontWeight.w500,
+                      height: 1.15,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                _ClosePreviewButton(
+                  visible: _hovered || isActive,
+                  hovered: _closeHovered,
+                  isDark: isDark,
+                  fg: widget.fg,
+                  onHoverChanged: (v) => setState(() => _closeHovered = v),
+                  onTap: widget.onClose,
                 ),
               ],
             ),
           ),
-        ),
+          const SizedBox(height: WindowPreviewLayout.headerThumbGap),
+          // Clean undecorated area where live 60 FPS DWM thumbnail renders.
+          Expanded(
+            child: Center(
+              child: Opacity(
+                opacity: 0.18,
+                child: widget.placeholderIcon,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (event) {
+        if (event.buttons == kMiddleMouseButton) {
+          widget.onClose();
+        }
+      },
+      child: LiquidBubbleItem(
+        id: widget.window.hwnd,
+        borderRadius: 10.0,
+        enabled: true,
+        onHoverChanged: (v) => setState(() {
+          _hovered = v;
+          if (!v) _closeHovered = false;
+        }),
+        onTap: widget.onActivate,
+        onSecondaryTapUp: (details) =>
+            widget.onSecondaryTap(details.globalPosition.dx),
+        child: cardContent,
       ),
     );
   }
@@ -636,79 +647,73 @@ class _WindowPreviewListRowState extends State<_WindowPreviewListRow> {
         ? widget.window.title.trim()
         : widget.fallbackAppName;
 
-    final rowBg = _hovered
-        ? (isDark
-            ? Colors.white.withValues(alpha: 0.14)
-            : Colors.white.withValues(alpha: 0.42))
-        : isActive
-            ? const Color(0xFF0A84FF).withValues(alpha: isDark ? 0.16 : 0.12)
-            : Colors.transparent;
+    final rowBg = isActive
+        ? const Color(0xFF0A84FF).withValues(alpha: isDark ? 0.16 : 0.12)
+        : Colors.transparent;
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() {
-        _hovered = false;
-        _closeHovered = false;
-      }),
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        onPointerDown: (event) {
-          if (event.buttons == kMiddleMouseButton) {
-            widget.onClose();
-          }
-        },
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onActivate,
-          onSecondaryTapUp: (details) =>
-              widget.onSecondaryTap(details.globalPosition.dx),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 110),
-            height: widget.height,
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            decoration: BoxDecoration(
-              color: rowBg,
-              borderRadius: BorderRadius.circular(9),
-            ),
-            child: Row(
-              children: [
-                if (isActive)
-                  Container(
-                    width: 3,
-                    height: 14,
-                    margin: const EdgeInsets.only(right: 6),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0A84FF),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                  ),
-                widget.smallIcon,
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: widget.fg,
-                      fontSize: 12,
-                      fontWeight:
-                          isActive ? FontWeight.w600 : FontWeight.w500,
-                    ),
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (event) {
+        if (event.buttons == kMiddleMouseButton) {
+          widget.onClose();
+        }
+      },
+      child: LiquidBubbleItem(
+        id: widget.window.hwnd,
+        borderRadius: 9.0,
+        tintColor: isActive
+            ? const Color(0xFF0A84FF).withValues(alpha: isDark ? 0.20 : 0.14)
+            : null,
+        onHoverChanged: (v) => setState(() {
+          _hovered = v;
+          if (!v) _closeHovered = false;
+        }),
+        onTap: widget.onActivate,
+        onSecondaryTapUp: (details) =>
+            widget.onSecondaryTap(details.globalPosition.dx),
+        child: Container(
+          height: widget.height,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            color: rowBg,
+            borderRadius: BorderRadius.circular(9),
+          ),
+          child: Row(
+            children: [
+              if (isActive)
+                Container(
+                  width: 3,
+                  height: 14,
+                  margin: const EdgeInsets.only(right: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0A84FF),
+                    borderRadius: BorderRadius.circular(999),
                   ),
                 ),
-                const SizedBox(width: 6),
-                _ClosePreviewButton(
-                  visible: _hovered || isActive,
-                  hovered: _closeHovered,
-                  isDark: isDark,
-                  fg: widget.fg,
-                  onHoverChanged: (v) => setState(() => _closeHovered = v),
-                  onTap: widget.onClose,
+              widget.smallIcon,
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: widget.fg,
+                    fontSize: 12,
+                    fontWeight: isActive ? FontWeight.w600 : FontWeight.w500,
+                  ),
                 ),
-              ],
-            ),
+              ),
+              const SizedBox(width: 6),
+              _ClosePreviewButton(
+                visible: _hovered || isActive,
+                hovered: _closeHovered,
+                isDark: isDark,
+                fg: widget.fg,
+                onHoverChanged: (v) => setState(() => _closeHovered = v),
+                onTap: widget.onClose,
+              ),
+            ],
           ),
         ),
       ),

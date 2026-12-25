@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'liquid_bubble_lens.dart';
 import 'liquid_popup_surface.dart';
 
 class _WinXEntry {
@@ -41,8 +42,9 @@ class _PowerAction {
 }
 
 /// Floating Liquid Glass replacement for Windows 11's native Win+X Power User
-/// menu with full native single-key mnemonic shortcuts (F/O/V/Y/M/W/K/G/I/A/T/
-/// N/E/S/R/D + U power sub-shortcuts) and live Windows Update power actions.
+/// menu with 2D cross-column refractive bubble glide, full native single-key
+/// mnemonic shortcuts (F/O/V/Y/M/W/K/G/I/A/T/N/E/S/R/D + U power sub-shortcuts),
+/// and live Windows Update power actions.
 class LiquidWinXMenu extends StatefulWidget {
   const LiquidWinXMenu({
     required this.isDarkGlass,
@@ -57,7 +59,7 @@ class LiquidWinXMenu extends StatefulWidget {
   });
 
   static const double panelWidth = 368.0;
-  static const double panelHeight = 352.0;
+  static const double panelHeight = 334.0;
   static const double panelRadius = 20.0;
 
   final bool isDarkGlass;
@@ -178,6 +180,8 @@ class _LiquidWinXMenuState extends State<LiquidWinXMenu> {
   ];
 
   final FocusNode _focusNode = FocusNode();
+  final LiquidBubbleController _gridBubbleCtrl = LiquidBubbleController();
+  final LiquidBubbleController _powerBubbleCtrl = LiquidBubbleController();
   bool _powerSubMode = false;
   String? _confirmingPowerId;
 
@@ -232,6 +236,8 @@ class _LiquidWinXMenuState extends State<LiquidWinXMenu> {
   @override
   void dispose() {
     _focusNode.dispose();
+    _gridBubbleCtrl.dispose();
+    _powerBubbleCtrl.dispose();
     super.dispose();
   }
 
@@ -307,117 +313,118 @@ class _LiquidWinXMenuState extends State<LiquidWinXMenu> {
     final needsScale =
         (resolvedWidth - LiquidWinXMenu.panelWidth).abs() > 0.5 ||
             (resolvedHeight - LiquidWinXMenu.panelHeight).abs() > 0.5;
+    final showStatusHint = _powerSubMode || widget.updatePending;
+    final tileHeight = showStatusHint ? 30.5 : 32.0;
 
     final panelBody = SizedBox(
       width: LiquidWinXMenu.panelWidth,
       height: LiquidWinXMenu.panelHeight,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
+        padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Two-column compact Win+X grid with native hotkeys
+            // Two-column compact Win+X grid with unified 2D bubble glide
             Expanded(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        for (final item in _leftColumn)
-                          _WinXTile(
-                            entry: item,
-                            isDark: isDark,
-                            fg: fg,
-                            subFg: subFg,
-                            accent: accent,
-                            onTap: () => widget.onSelectAction(item.id),
-                          ),
-                      ],
+              child: LiquidBubbleSurface(
+                controller: _gridBubbleCtrl,
+                isDarkGlass: isDark,
+                preset: LiquidBubblePreset.textRow,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          for (final item in _leftColumn)
+                            _WinXTile(
+                              entry: item,
+                              height: tileHeight,
+                              fg: fg,
+                              subFg: subFg,
+                              accent: accent,
+                              onTap: () => widget.onSelectAction(item.id),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                  Container(
-                    width: 0.8,
-                    margin: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 4,
+                    Container(
+                      width: 0.8,
+                      margin: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 4,
+                      ),
+                      color: dividerColor,
                     ),
-                    color: dividerColor,
-                  ),
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        for (final item in _rightColumn)
-                          _WinXTile(
-                            entry: item,
-                            isDark: isDark,
-                            fg: fg,
-                            subFg: subFg,
-                            accent: accent,
-                            onTap: () => widget.onSelectAction(item.id),
-                          ),
-                      ],
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          for (final item in _rightColumn)
+                            _WinXTile(
+                              entry: item,
+                              height: tileHeight,
+                              fg: fg,
+                              subFg: subFg,
+                              accent: accent,
+                              onTap: () => widget.onSelectAction(item.id),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
 
-            // Hairline separator + power strip header
+            // Hairline separator + conditional power/update status hint
             Container(
               height: 0.8,
-              margin: const EdgeInsets.fromLTRB(4, 6, 4, 5),
+              margin: const EdgeInsets.fromLTRB(4, 6, 4, 6),
               color: dividerColor,
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
+            if (showStatusHint)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 0, 4, 5),
+                child: Text(
+                  _powerSubMode
+                      ? '按 L / S / I / R / U 执行，Esc 返回'
+                      : '有待安装的系统更新',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: _powerSubMode ? accent : const Color(0xFFFF9F0A),
+                    fontSize: 10.8,
+                    fontWeight: FontWeight.w600,
+                    height: 1.1,
+                  ),
+                ),
+              ),
+
+            // Bottom power strip with horizontal liquid glass bubble glide
+            LiquidBubbleSurface(
+              controller: _powerBubbleCtrl,
+              isDarkGlass: isDark,
+              preset: LiquidBubblePreset.segmentedPill,
               child: Row(
                 children: [
-                  Expanded(
-                    child: Text(
-                      _powerSubMode
-                          ? '电源快捷键已激活：按 L / S / I / R / U 执行，Esc 返回'
-                          : (widget.updatePending
-                              ? '检测到系统更新待安装 · 按 U 进入电源快捷键'
-                              : '关机或注销 (U)'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: _powerSubMode
-                            ? accent
-                            : (widget.updatePending
-                                ? const Color(0xFFFF9F0A)
-                                : subFg),
-                        fontSize: 11,
-                        fontWeight: (_powerSubMode || widget.updatePending)
-                            ? FontWeight.w600
-                            : FontWeight.w500,
+                  for (var i = 0; i < powerActions.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 4),
+                    Expanded(
+                      flex: powerActions[i].isUpdateAction ? 13 : 10,
+                      child: _PowerPillButton(
+                        action: powerActions[i],
+                        confirming: _confirmingPowerId == powerActions[i].id,
+                        showHotkey: _powerSubMode,
+                        isDark: isDark,
+                        fg: fg,
+                        onTap: () => _handlePowerTap(powerActions[i]),
                       ),
                     ),
-                  ),
+                  ],
                 ],
               ),
-            ),
-            Row(
-              children: [
-                for (var i = 0; i < powerActions.length; i++) ...[
-                  if (i > 0) const SizedBox(width: 4),
-                  Expanded(
-                    flex: powerActions[i].isUpdateAction ? 13 : 10,
-                    child: _PowerPillButton(
-                      action: powerActions[i],
-                      confirming: _confirmingPowerId == powerActions[i].id,
-                      showHotkey: _powerSubMode,
-                      isDark: isDark,
-                      fg: fg,
-                      subFg: subFg,
-                      onTap: () => _handlePowerTap(powerActions[i]),
-                    ),
-                  ),
-                ],
-              ],
             ),
           ],
         ),
@@ -451,7 +458,7 @@ class _LiquidWinXMenuState extends State<LiquidWinXMenu> {
 class _WinXTile extends StatefulWidget {
   const _WinXTile({
     required this.entry,
-    required this.isDark,
+    required this.height,
     required this.fg,
     required this.subFg,
     required this.accent,
@@ -459,7 +466,7 @@ class _WinXTile extends StatefulWidget {
   });
 
   final _WinXEntry entry;
-  final bool isDark;
+  final double height;
   final Color fg;
   final Color subFg;
   final Color accent;
@@ -471,41 +478,18 @@ class _WinXTile extends StatefulWidget {
 
 class _WinXTileState extends State<_WinXTile> {
   bool _hovered = false;
-  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
-    final pillBase = widget.isDark ? Colors.white : const Color(0xFF0F172A);
-    final bg = _pressed
-        ? pillBase.withValues(alpha: widget.isDark ? 0.19 : 0.12)
-        : (_hovered
-            ? pillBase.withValues(alpha: widget.isDark ? 0.13 : 0.08)
-            : pillBase.withValues(alpha: 0.0));
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() {
-        _hovered = false;
-        _pressed = false;
-      }),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTapDown: (_) => setState(() => _pressed = true),
-        onTapCancel: () => setState(() => _pressed = false),
-        onTapUp: (_) {
-          setState(() => _pressed = false);
-          widget.onTap();
-        },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          curve: Curves.easeOutCubic,
-          height: 32,
+    return LiquidBubbleItem(
+      id: widget.entry.id,
+      borderRadius: 10.0,
+      onHoverChanged: (v) => setState(() => _hovered = v),
+      onTap: widget.onTap,
+      child: SizedBox(
+        height: widget.height,
+        child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(10),
-          ),
           child: Row(
             children: [
               Icon(
@@ -557,7 +541,7 @@ class _WinXTileState extends State<_WinXTile> {
                 style: TextStyle(
                   color: _hovered
                       ? widget.accent
-                      : widget.subFg.withValues(alpha: 0.65),
+                      : widget.subFg.withValues(alpha: 0.60),
                   fontSize: 10.5,
                   fontWeight: FontWeight.w600,
                   height: 1.0,
@@ -579,7 +563,6 @@ class _PowerPillButton extends StatefulWidget {
     required this.showHotkey,
     required this.isDark,
     required this.fg,
-    required this.subFg,
     required this.onTap,
   });
 
@@ -588,7 +571,6 @@ class _PowerPillButton extends StatefulWidget {
   final bool showHotkey;
   final bool isDark;
   final Color fg;
-  final Color subFg;
   final VoidCallback onTap;
 
   @override
@@ -602,96 +584,85 @@ class _PowerPillButtonState extends State<_PowerPillButton> {
   Widget build(BuildContext context) {
     const danger = Color(0xFFFF453A);
     const warn = Color(0xFFFF9F0A);
-    final highlightColor = widget.action.destructive
-        ? danger
-        : (widget.confirming || widget.action.isUpdateAction
-            ? warn
-            : (widget.isDark ? Colors.white : const Color(0xFF0F172A)));
 
     final bg = widget.confirming
         ? (widget.action.destructive ? danger : warn).withValues(alpha: 0.24)
         : (widget.showHotkey
             ? const Color(0xFF0A84FF).withValues(alpha: 0.14)
-            : (_hovered
-                ? highlightColor.withValues(
-                    alpha: widget.action.destructive
-                        ? 0.18
-                        : (widget.isDark ? 0.14 : 0.08),
-                  )
-                : (widget.isDark ? Colors.white : const Color(0xFF0F172A))
-                    .withValues(alpha: widget.isDark ? 0.05 : 0.04)));
+            : (widget.isDark ? Colors.white : const Color(0xFF0F172A))
+                .withValues(alpha: widget.isDark ? 0.05 : 0.04));
 
     final contentColor = widget.confirming
         ? (widget.action.destructive ? danger : warn)
         : (widget.action.destructive && _hovered ? danger : widget.fg);
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 130),
-          height: 30,
-          padding: const EdgeInsets.symmetric(horizontal: 4),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(10),
-            border: (widget.confirming || widget.showHotkey)
-                ? Border.all(
-                    color: (widget.confirming
-                            ? (widget.action.destructive ? danger : warn)
-                            : const Color(0xFF0A84FF))
-                        .withValues(alpha: 0.50),
-                    width: 0.8,
-                  )
-                : null,
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Icon(widget.action.icon, size: 13, color: contentColor),
-                  if (widget.action.isUpdateAction && !widget.confirming)
-                    Positioned(
-                      right: -2,
-                      top: -2,
-                      child: Container(
-                        width: 5,
-                        height: 5,
-                        decoration: const BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: warn,
-                        ),
+    return LiquidBubbleItem(
+      id: widget.action.id,
+      borderRadius: 10.0,
+      destructive: widget.action.destructive,
+      tintColor: widget.confirming && !widget.action.destructive
+          ? warn.withValues(alpha: 0.24)
+          : null,
+      onHoverChanged: (v) => setState(() => _hovered = v),
+      onTap: widget.onTap,
+      child: Container(
+        height: 30,
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(10),
+          border: (widget.confirming || widget.showHotkey)
+              ? Border.all(
+                  color: (widget.confirming
+                          ? (widget.action.destructive ? danger : warn)
+                          : const Color(0xFF0A84FF))
+                      .withValues(alpha: 0.50),
+                  width: 0.8,
+                )
+              : null,
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Icon(widget.action.icon, size: 13, color: contentColor),
+                if (widget.action.isUpdateAction && !widget.confirming)
+                  Positioned(
+                    right: -2,
+                    top: -2,
+                    child: Container(
+                      width: 5,
+                      height: 5,
+                      decoration: const BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: warn,
                       ),
                     ),
-                ],
-              ),
-              const SizedBox(width: 3),
-              Flexible(
-                child: Text(
-                  widget.confirming
-                      ? '确认?'
-                      : (widget.showHotkey
-                          ? '${widget.action.label}(${widget.action.hotkey})'
-                          : widget.action.label),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: contentColor,
-                    fontSize: 11,
-                    fontWeight:
-                        widget.confirming ? FontWeight.w700 : FontWeight.w500,
-                    height: 1.1,
                   ),
+              ],
+            ),
+            const SizedBox(width: 3),
+            Flexible(
+              child: Text(
+                widget.confirming
+                    ? '确认?'
+                    : (widget.showHotkey
+                        ? '${widget.action.label}(${widget.action.hotkey})'
+                        : widget.action.label),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: contentColor,
+                  fontSize: 11,
+                  fontWeight:
+                      widget.confirming ? FontWeight.w700 : FontWeight.w500,
+                  height: 1.1,
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

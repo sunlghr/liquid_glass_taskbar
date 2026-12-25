@@ -24,6 +24,8 @@ class LiquidTaskbarLensIndicator extends StatefulWidget {
     required this.pinchStrength,
     required this.settings,
     required this.isDarkGlass,
+    this.tightVerticalClip = false,
+    this.clipBounds,
     super.key,
   });
 
@@ -64,6 +66,15 @@ class LiquidTaskbarLensIndicator extends StatefulWidget {
 
   /// Whether the taskbar is currently in dark glass appearance.
   final bool isDarkGlass;
+
+  /// When true, quantizes BOTH width and height of the BackdropFilter clip
+  /// rect tightly around [pillRect] in 16px buckets instead of spanning the
+  /// full parent height. Essential for tall submenus & 2D grids.
+  final bool tightVerticalClip;
+
+  /// Optional local-coordinate viewport clamp (e.g., for scrollable lists so
+  /// the bubble lens and outer shadow never spill outside the scroll viewport).
+  final Rect? clipBounds;
 
   @override
   State<LiquidTaskbarLensIndicator> createState() =>
@@ -122,6 +133,8 @@ class _LiquidTaskbarLensIndicatorState
         settings: widget.settings,
         isDarkGlass: widget.isDarkGlass,
         devicePixelRatio: dpr,
+        tightVerticalClip: widget.tightVerticalClip,
+        clipBounds: widget.clipBounds,
       );
     }
 
@@ -129,7 +142,7 @@ class _LiquidTaskbarLensIndicatorState
       return const SizedBox.expand();
     }
 
-    return IgnorePointer(
+    Widget fallback = IgnorePointer(
       child: CustomPaint(
         painter: _FallbackGlassLensPainter(
           pillRect: widget.pillRect,
@@ -140,7 +153,26 @@ class _LiquidTaskbarLensIndicatorState
         child: const SizedBox.expand(),
       ),
     );
+    if (widget.clipBounds != null) {
+      fallback = ClipRect(
+        clipper: _FixedRectClipper(widget.clipBounds!),
+        child: fallback,
+      );
+    }
+    return fallback;
   }
+}
+
+class _FixedRectClipper extends CustomClipper<Rect> {
+  const _FixedRectClipper(this.rect);
+
+  final Rect rect;
+
+  @override
+  Rect getClip(Size size) => rect;
+
+  @override
+  bool shouldReclip(_FixedRectClipper oldClipper) => oldClipper.rect != rect;
 }
 
 class _AnalyticLensRenderWidget extends LeafRenderObjectWidget {
@@ -153,6 +185,8 @@ class _AnalyticLensRenderWidget extends LeafRenderObjectWidget {
     required this.settings,
     required this.isDarkGlass,
     required this.devicePixelRatio,
+    required this.tightVerticalClip,
+    this.clipBounds,
   });
 
   final ui.FragmentShader shader;
@@ -163,6 +197,8 @@ class _AnalyticLensRenderWidget extends LeafRenderObjectWidget {
   final LiquidGlassSettings settings;
   final bool isDarkGlass;
   final double devicePixelRatio;
+  final bool tightVerticalClip;
+  final Rect? clipBounds;
 
   @override
   RenderObject createRenderObject(BuildContext context) {
@@ -175,6 +211,8 @@ class _AnalyticLensRenderWidget extends LeafRenderObjectWidget {
       settings: settings,
       isDarkGlass: isDarkGlass,
       devicePixelRatio: devicePixelRatio,
+      tightVerticalClip: tightVerticalClip,
+      clipBounds: clipBounds,
     );
   }
 
@@ -191,7 +229,9 @@ class _AnalyticLensRenderWidget extends LeafRenderObjectWidget {
       ..pinchStrength = pinchStrength
       ..settings = settings
       ..isDarkGlass = isDarkGlass
-      ..devicePixelRatio = devicePixelRatio;
+      ..devicePixelRatio = devicePixelRatio
+      ..tightVerticalClip = tightVerticalClip
+      ..clipBounds = clipBounds;
   }
 }
 
@@ -205,6 +245,8 @@ class _RenderAnalyticLens extends RenderBox {
     required this._settings,
     required this._isDarkGlass,
     required this._devicePixelRatio,
+    required this._tightVerticalClip,
+    required this._clipBounds,
   });
 
   ui.FragmentShader _shader;
@@ -263,6 +305,20 @@ class _RenderAnalyticLens extends RenderBox {
     markNeedsPaint();
   }
 
+  bool _tightVerticalClip;
+  set tightVerticalClip(bool value) {
+    if (_tightVerticalClip == value) return;
+    _tightVerticalClip = value;
+    markNeedsPaint();
+  }
+
+  Rect? _clipBounds;
+  set clipBounds(Rect? value) {
+    if (_clipBounds == value) return;
+    _clipBounds = value;
+    markNeedsPaint();
+  }
+
   final _clipRectHandle = LayerHandle<ClipRectLayer>();
   final _backdropHandle = LayerHandle<BackdropFilterLayer>();
 
@@ -278,37 +334,60 @@ class _RenderAnalyticLens extends RenderBox {
   @override
   bool hitTestSelf(Offset position) => false;
 
-  Offset _enclosingPassOriginPhysical(double dpr) {
+  /// Returns `(passOriginPx, insidePartialOpacitySubpass)`.
+  /// When an enclosing `RenderOpacity` is actively fading (`opacity < 0.999`),
+  /// Impeller allocates a tight transformed subpass whose origin shifts frame
+  /// to frame during spring scale/translate; skipping the backdrop shader pass
+  /// for those ~120ms avoids subpass coordinate mismatch and doubles popup
+  /// open/close framerate.
+  (Offset, bool) _enclosingPassState(double dpr) {
     RenderObject? node = parent;
+    Offset passOrigin = Offset.zero;
+    bool foundBackdrop = false;
     while (node != null) {
-      if (node is RenderBackdropFilter) {
+      if (node is RenderOpacity && node.opacity < 0.999) {
+        return (Offset.zero, true);
+      }
+      if (!foundBackdrop && node is RenderBackdropFilter) {
         final global = MatrixUtils.transformRect(
           node.getTransformTo(null),
           Offset.zero & node.size,
         );
-        return Offset(
+        passOrigin = Offset(
           (global.left * dpr).floorToDouble(),
           (global.top * dpr).floorToDouble(),
         );
+        foundBackdrop = true;
       }
       node = node.parent;
     }
-    return Offset.zero;
+    return (passOrigin, false);
+  }
+
+  void _clearLayers() {
+    _backdropHandle.layer?.filter = null;
+    _clipRectHandle.layer = null;
+    _backdropHandle.layer = null;
   }
 
   @override
   void paint(PaintingContext context, Offset offset) {
     if (!attached || _visibility <= 0.005 || _pillRect.isEmpty) {
-      _backdropHandle.layer?.filter = null;
-      _clipRectHandle.layer = null;
-      _backdropHandle.layer = null;
+      _clearLayers();
       return;
     }
 
     final dpr = _devicePixelRatio.clamp(1.0, 4.0);
+    final (passOriginPx, inPartialOpacity) = _enclosingPassState(dpr);
+    if (inPartialOpacity) {
+      _clearLayers();
+      return;
+    }
+
     final screenTransform = getTransformTo(null);
     final globalPill = MatrixUtils.transformRect(screenTransform, _pillRect);
-    final passOriginPx = _enclosingPassOriginPhysical(dpr);
+    final effectiveScale =
+        screenTransform.getMaxScaleOnAxis().clamp(0.5, 3.0);
 
     // Unsnapped sub-pixel physical coordinates eliminate 1x pixel-snapping
     // step jitter while sliding smoothly across icons.
@@ -336,9 +415,9 @@ class _RenderAnalyticLens extends RenderBox {
       ..setFloat(4, halfWPx)
       ..setFloat(5, halfHPx)
       // Slot 6-9: uShapeParams (cornerRadiusPx, dpr, thicknessLogical, vis)
-      ..setFloat(6, _borderRadius * dpr)
+      ..setFloat(6, _borderRadius * dpr * effectiveScale)
       ..setFloat(7, dpr)
-      ..setFloat(8, _settings.thickness)
+      ..setFloat(8, _settings.thickness * effectiveScale)
       ..setFloat(9, f)
       // Slot 10-13: uOptics (ior, chromaticAberration, pinch, lightIntensity)
       ..setFloat(10, _settings.refractiveIndex)
@@ -358,18 +437,38 @@ class _RenderAnalyticLens extends RenderBox {
     );
 
     // Tightly bound the BackdropFilter pass to the bubble + soft lift shadow
-    // halo (~96-112 x 81 px), quantized to fixed 16px width buckets and a
-    // constant vertical span so Impeller / ANGLE D3D11 reuses 1-2 offscreen
-    // render targets across all 60-144 FPS jelly frames instead of allocating
-    // dozens of unique texture sizes into shared GPU memory.
-    final snappedW = ((_pillRect.width + 26.0) / 16.0).ceil() * 16.0;
+    // halo, quantized to fixed 16px buckets so Impeller / ANGLE D3D11 reuses
+    // 1-2 offscreen render targets across all 60-144 FPS jelly frames instead
+    // of allocating dozens of unique texture sizes into shared GPU memory.
+    // Compensate for effectiveScale < 1.0 (e.g. popupScale < 1.0 inside
+    // FittedBox) so the 3*sigma Gaussian lift shadow never clips internally.
+    final shadowScale = effectiveScale < 1.0 ? (1.0 / effectiveScale) : 1.0;
+    final padX = (38.0 * shadowScale).ceilToDouble();
+    final padY = (44.0 * shadowScale).ceilToDouble();
+    final snappedW = ((_pillRect.width + padX) / 16.0).ceil() * 16.0;
     final clipLeft = (_pillRect.center.dx - snappedW * 0.5).floorToDouble();
-    final clipRect = Rect.fromLTRB(
-      clipLeft,
-      -8.0,
-      clipLeft + snappedW,
-      size.height + 15.0,
-    );
+    Rect clipRect;
+    if (_tightVerticalClip) {
+      final snappedH = ((_pillRect.height + padY) / 16.0).ceil() * 16.0;
+      final clipTop =
+          (_pillRect.center.dy + 3.5 * shadowScale - snappedH * 0.5)
+              .floorToDouble();
+      clipRect = Rect.fromLTWH(clipLeft, clipTop, snappedW, snappedH);
+    } else {
+      clipRect = Rect.fromLTRB(
+        clipLeft,
+        -8.0 * shadowScale,
+        clipLeft + snappedW,
+        size.height + 16.0 * shadowScale,
+      );
+    }
+    if (_clipBounds != null) {
+      clipRect = clipRect.intersect(_clipBounds!);
+      if (clipRect.isEmpty) {
+        _clearLayers();
+        return;
+      }
+    }
 
     final backdropLayer = (_backdropHandle.layer ??= BackdropFilterLayer())
       ..filter = filter;
