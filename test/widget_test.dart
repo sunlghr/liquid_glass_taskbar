@@ -2986,4 +2986,260 @@ void main() {
     expect(retractedStripRect.height, closeTo(58, 0.5));
     expect(retractedStripRect.bottom, closeTo(720 - 10, 0.5));
   });
+
+  testWidgets(
+      'LiquidTaskbarTabStrip smoothly animates window enter, exit, and rapid reopen resurrection',
+      (WidgetTester tester) async {
+    const config = GlassTuningConfig(iconSize: 24.0, iconSpacing: 6.0);
+    final activatedHwnds = <int>[];
+    late StateSetter setHostState;
+    var windows = <AppWindowItem>[
+      AppWindowItem(
+        hwnd: 101,
+        title: 'App One',
+        groupKey: 'app:1',
+        isActive: true,
+        isMinimized: false,
+        iconPng: Uint8List(0),
+      ),
+      AppWindowItem(
+        hwnd: 102,
+        title: 'App Two',
+        groupKey: 'app:2',
+        isActive: false,
+        isMinimized: false,
+        iconPng: Uint8List(0),
+      ),
+    ];
+
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: StatefulBuilder(
+                builder: (context, setState) {
+                  setHostState = setState;
+                  return SizedBox(
+                    width: 900,
+                    height: 58,
+                    child: AdaptiveLiquidGlassLayer(
+                      quality: GlassQuality.premium,
+                      settings: config.toBarSettings(),
+                      child: LiquidTaskbarTabStrip(
+                        windows: windows,
+                        isDarkGlass: false,
+                        tuning: config,
+                        onSystemShortcut: (_, _) {},
+                        onActivateOrMinimizeWindow: activatedHwnds.add,
+                        onLaunchNewInstance: (_) {},
+                        onShowWindowContextMenu: (_, _) {},
+                        onStartSecondaryTap: (_) {},
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final slot1Key = find.byKey(const ValueKey<String>('slot_app:1'));
+    final slot2Key = find.byKey(const ValueKey<String>('slot_app:2'));
+    final slot3Key = find.byKey(const ValueKey<String>('slot_app:3'));
+    expect(tester.getSize(slot1Key).width, closeTo(48.0, 0.5));
+    expect(tester.getSize(slot2Key).width, closeTo(48.0, 0.5));
+    expect(slot3Key, findsNothing);
+
+    // 1. Add a 3rd window -> smoothly expands from 0 -> 48px
+    setHostState(() {
+      windows = [
+        ...windows,
+        AppWindowItem(
+          hwnd: 103,
+          title: 'App Three',
+          groupKey: 'app:3',
+          isActive: false,
+          isMinimized: false,
+          iconPng: Uint8List(0),
+        ),
+      ];
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 90));
+    final midEnterW = tester.getSize(slot3Key).width;
+    expect(midEnterW, greaterThan(4.0));
+    expect(midEnterW, lessThan(47.0));
+
+    await tester.pumpAndSettle();
+    expect(tester.getSize(slot3Key).width, closeTo(48.0, 0.5));
+
+    // 2. Close window 2 -> keeps collapsing ghost mid-exit, then removes cleanly
+    setHostState(() {
+      windows = [windows[0], windows[2]];
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(slot2Key, findsOneWidget);
+    final midExitW = tester.getSize(slot2Key).width;
+    expect(midExitW, greaterThan(4.0));
+    expect(midExitW, lessThan(47.0));
+
+    // Tapping a collapsing ghost must never activate the closed HWND (102)
+    await tester.tapAt(tester.getCenter(slot2Key));
+    await tester.pump();
+    expect(activatedHwnds, isNot(contains(102)));
+
+    await tester.pumpAndSettle();
+    expect(slot2Key, findsNothing);
+
+    // 3. Rapid reopen resurrection: close window 3, then re-add mid-exit
+    setHostState(() {
+      windows = [windows[0]];
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(slot3Key, findsOneWidget);
+
+    setHostState(() {
+      windows = [
+        windows[0],
+        AppWindowItem(
+          hwnd: 103,
+          title: 'App Three Reborn',
+          groupKey: 'app:3',
+          isActive: true,
+          isMinimized: false,
+          iconPng: Uint8List(0),
+        ),
+      ];
+    });
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(slot3Key, findsOneWidget);
+    expect(tester.getSize(slot3Key).width, closeTo(48.0, 0.5));
+  });
+
+  testWidgets(
+      'LiquidGlassTaskbarApp prevents clipping for 16, 24, and 38+ windows without colliding with SystemTrayArea',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    List<AppWindowItem> makeApps(int count) => [
+          for (var i = 0; i < count; i++)
+            AppWindowItem(
+              hwnd: 500 + i,
+              title: 'Window $i',
+              groupKey: 'win:$i',
+              isActive: i == count - 1,
+              isMinimized: false,
+              iconPng: Uint8List(0),
+            ),
+        ];
+
+    // Stage 1 + 2 inside full TaskbarShellPage: 16 and 24 apps must all stay
+    // completely inside the bar and strictly to the left of SystemTrayArea.
+    for (final count in [16, 24]) {
+      await tester.pumpWidget(
+        LiquidGlassTaskbarApp(
+          key: ValueKey<int>(count),
+          enableNativeBridge: false,
+          initialWindows: makeApps(count),
+        ),
+      );
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      final stripRect = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+      final trayRect = tester.getRect(find.byType(SystemTrayArea));
+      final firstSlot =
+          tester.getRect(find.byKey(const ValueKey<String>('slot_win:0')));
+      final lastSlot =
+          tester.getRect(find.byKey(ValueKey<String>('slot_win:${count - 1}')));
+
+      expect(firstSlot.left, greaterThanOrEqualTo(stripRect.left));
+      expect(lastSlot.right, lessThanOrEqualTo(trayRect.left + 1.0));
+      if (count == 24) {
+        // Compressed below 48px yet still comfortably >= 30px
+        expect(lastSlot.width, lessThan(48.0));
+        expect(lastSlot.width, greaterThanOrEqualTo(30.0));
+      }
+    }
+
+    // Stage 3 extreme overflow (38 -> 39 apps): wheel scroll + auto-scroll newly
+    // opened app #38 into view so it is never clipped off-screen.
+    const config = GlassTuningConfig(iconSize: 24.0, iconSpacing: 6.0);
+    final activated = <int>[];
+    late StateSetter setHostState;
+    var many = makeApps(38);
+
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        adaptiveQuality: false,
+        respectSystemAccessibility: false,
+        theme: const GlassThemeData.ios27(brightness: Brightness.light),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: StatefulBuilder(
+                builder: (context, setState) {
+                  setHostState = setState;
+                  return SizedBox(
+                    width: 820,
+                    height: 58,
+                    child: AdaptiveLiquidGlassLayer(
+                      quality: GlassQuality.premium,
+                      settings: config.toBarSettings(),
+                      child: LiquidTaskbarTabStrip(
+                        windows: many,
+                        isDarkGlass: false,
+                        tuning: config,
+                        leftSafeInset: 24,
+                        rightSafeInset: 196,
+                        onSystemShortcut: (_, _) {},
+                        onActivateOrMinimizeWindow: activated.add,
+                        onLaunchNewInstance: (_) {},
+                        onShowWindowContextMenu: (_, _) {},
+                        onStartSecondaryTap: (_) {},
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final stripBox = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+    final visibleRightBound = stripBox.right - 196.0 + 2.0;
+
+    // Open app #38 at the tail -> auto-scrolls into visible viewport
+    setHostState(() {
+      many = makeApps(39);
+    });
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    final newestSlotRect =
+        tester.getRect(find.byKey(const ValueKey<String>('slot_win:38')));
+    expect(newestSlotRect.right, lessThanOrEqualTo(visibleRightBound));
+    expect(newestSlotRect.left, greaterThanOrEqualTo(stripBox.left + 20.0));
+
+    // Tapping the newly opened 39th window activates hwnd 538 cleanly
+    await tester.tapAt(newestSlotRect.center);
+    await tester.pumpAndSettle();
+    expect(activated, contains(538));
+  });
 }

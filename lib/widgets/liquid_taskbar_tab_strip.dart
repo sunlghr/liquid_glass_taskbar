@@ -11,40 +11,153 @@ import '../models/taskbar_models.dart';
 import 'app_tab_item.dart';
 import 'liquid_taskbar_lens_indicator.dart';
 
+const String _kStartSlotKey = '__start__';
+const String _kSearchSlotKey = '__search__';
+
 enum _SlotKind { start, search, app }
 
 class _TaskbarSlot {
   const _TaskbarSlot._({
     required this.kind,
+    required this.key,
     required this.tooltip,
     this.window,
   });
 
   factory _TaskbarSlot.start() => const _TaskbarSlot._(
         kind: _SlotKind.start,
+        key: _kStartSlotKey,
         tooltip: '开始菜单 (Win)',
       );
 
   factory _TaskbarSlot.search() => const _TaskbarSlot._(
         kind: _SlotKind.search,
+        key: _kSearchSlotKey,
         tooltip: '搜索 (Win+S)',
       );
 
-  factory _TaskbarSlot.app(AppWindowItem window) => _TaskbarSlot._(
+  factory _TaskbarSlot.app(String key, AppWindowItem window) => _TaskbarSlot._(
         kind: _SlotKind.app,
+        key: key,
         tooltip: window.title,
         window: window,
       );
 
   final _SlotKind kind;
+  final String key;
   final String tooltip;
   final AppWindowItem? window;
 }
 
-/// Interactive taskbar tab strip powered by [AnimatedGlassIndicator] +
-/// [JellyClipper] + [IndicatorJelly], bringing the `hero_row1.webp` lifted
-/// refractive liquid-glass droplet to Windows desktop hover, click, and
-/// horizontal scrub switching.
+/// Stateful animated representation of one taskbar app slot (entering, steady,
+/// or exiting) so newly opened and closed windows glide smoothly into/out of
+/// the taskbar without snapping neighbors or breaking hit-testing.
+class _AnimatedTabEntry {
+  _AnimatedTabEntry({
+    required this.key,
+    required this.window,
+    required this.controller,
+  });
+
+  final String key;
+  AppWindowItem window;
+  final AnimationController controller;
+  bool isExiting = false;
+
+  /// Monotonic [0.0, 1.0] layout width factor (never overshoots/negative).
+  double get widthFactor {
+    final t = controller.value.clamp(0.0, 1.0);
+    return isExiting
+        ? Curves.easeInOutCubic.transform(t)
+        : Curves.easeOutCubic.transform(t);
+  }
+
+  /// Tactile iOS 27 icon bloom on enter and soft shrink on exit.
+  double get iconScale {
+    final t = controller.value.clamp(0.0, 1.0);
+    if (isExiting) {
+      return ui.lerpDouble(0.42, 1.0, Curves.easeInCubic.transform(t)) ?? 1.0;
+    }
+    final curved = Curves.easeOutBack.transform(t);
+    return (0.42 + 0.58 * curved).clamp(0.42, 1.08);
+  }
+
+  /// Subtle vertical lift on enter (+9 -> 0) and gentle settle down on exit.
+  double get iconTranslateY {
+    final t = controller.value.clamp(0.0, 1.0);
+    if (isExiting) {
+      return (1.0 - Curves.easeInCubic.transform(t)) * 8.0;
+    }
+    return (1.0 - Curves.easeOutCubic.transform(t)) * 9.0;
+  }
+
+  /// Crisp opacity transition reaching full visibility slightly ahead of width.
+  double get iconOpacity {
+    final t = controller.value.clamp(0.0, 1.0);
+    if (isExiting) {
+      return Curves.easeInQuad.transform(t).clamp(0.0, 1.0);
+    }
+    return Curves.easeOut.transform((t * 1.45).clamp(0.0, 1.0));
+  }
+}
+
+class _VisualSlotGeom {
+  const _VisualSlotGeom({
+    required this.slot,
+    required this.left,
+    required this.width,
+    required this.widthFactor,
+    required this.isExiting,
+    required this.liveIndex,
+    this.entry,
+  });
+
+  final _TaskbarSlot slot;
+  final double left;
+  final double width;
+  final double widthFactor;
+  final bool isExiting;
+  final int liveIndex; // -1 when exiting
+  final _AnimatedTabEntry? entry;
+
+  double get right => left + width;
+  double get centerX => left + width * 0.5;
+}
+
+class _TrackLayoutSnapshot {
+  const _TrackLayoutSnapshot({
+    required this.maxWidth,
+    required this.availTrackWidth,
+    required this.contentTrackWidth,
+    required this.viewportTrackWidth,
+    required this.actualTrackLeft,
+    required this.effectiveSlotWidth,
+    required this.effectiveIconSize,
+    required this.needsScroll,
+    required this.visualSlots,
+    required this.liveSlots,
+  });
+
+  final double maxWidth;
+  final double availTrackWidth;
+  final double contentTrackWidth;
+  final double viewportTrackWidth;
+  final double actualTrackLeft;
+  final double effectiveSlotWidth;
+  final double effectiveIconSize;
+  final bool needsScroll;
+  final List<_VisualSlotGeom> visualSlots;
+  final List<_VisualSlotGeom> liveSlots;
+
+  int get liveCount => liveSlots.length;
+}
+
+/// Interactive taskbar tab strip powered by analytic-SDF
+/// [LiquidTaskbarLensIndicator] + [IndicatorJelly], supporting:
+/// - Smooth enter/exit slot animations (with rapid re-open resurrection and
+///   animated pinned-app running indicator transitions).
+/// - 3-stage overflow protection: dead-center -> leftward empty-space reclaim
+///   -> continuous slot/icon compression -> wheel scroll & auto-scroll into view.
 class LiquidTaskbarTabStrip extends StatefulWidget {
   const LiquidTaskbarTabStrip({
     required this.windows,
@@ -56,6 +169,9 @@ class LiquidTaskbarTabStrip extends StatefulWidget {
     required this.onShowWindowContextMenu,
     required this.onStartSecondaryTap,
     this.barHeightOverride,
+    this.leftSafeInset = 0.0,
+    this.rightSafeInset = 0.0,
+    this.emptyAreaBackground,
     this.onLaunchAppPath,
     this.onTapAppItem,
     this.onHoverAppItem,
@@ -75,6 +191,17 @@ class LiquidTaskbarTabStrip extends StatefulWidget {
   final bool isDarkGlass;
   final GlassTuningConfig tuning;
   final double? barHeightOverride;
+
+  /// Horizontal safety inset on the left edge (e.g. minimal drag breathing room).
+  final double leftSafeInset;
+
+  /// Horizontal safety inset on the right edge (e.g. measured SystemTrayArea width).
+  final double rightSafeInset;
+
+  /// Optional background sibling rendered behind the interactive icon track for
+  /// empty-bar drag / double-click recenter without interfering with icon clicks.
+  final Widget? emptyAreaBackground;
+
   final int iconAtlasTextureId;
   final int iconAtlasCols;
   final int iconAtlasRows;
@@ -100,20 +227,33 @@ class LiquidTaskbarTabStrip extends StatefulWidget {
 class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     with TickerProviderStateMixin {
   static const double _trackInset = 4.0;
+  static const double _minSlotWidth = 30.0;
+  static const Duration _enterDuration = Duration(milliseconds: 270);
+  static const Duration _exitDuration = Duration(milliseconds: 210);
   static const EdgeInsets _indicatorExpansion =
       EdgeInsets.symmetric(horizontal: 7.0, vertical: 3.2);
 
   final GlobalKey _trackKey = GlobalKey();
+  final ScrollController _scrollCtrl = ScrollController();
+  final ValueNotifier<int> _entryAnimTick = ValueNotifier<int>(0);
+  final ValueNotifier<double> _scrollOffsetNotifier = ValueNotifier<double>(0.0);
+
   late final SingleSpringController _trailCtrl;
   late final SingleSpringController _stretchCtrl;
+
+  final List<_AnimatedTabEntry> _entries = [];
+  bool _initialEmptyBootstrap = false;
+  String? _pendingScrollIntoViewKey;
+  String? _lastActiveAppKey;
+  _TrackLayoutSnapshot? _lastLayout;
 
   Timer? _stretchRelaxTimer;
   Timer? _tapPulseTimer;
   Timer? _optimisticTimer;
 
-  int? _hoveredSlot;
-  int? _optimisticSelectedSlot;
-  int _lastValidSlot = 0;
+  String? _hoveredKey;
+  String? _optimisticSelectedKey;
+  String _lastValidKey = _kStartSlotKey;
 
   bool _isPressed = false;
   bool _isDragging = false;
@@ -123,33 +263,67 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
   double _travelDirection = 1.0;
   int _teleportEpoch = 0;
 
-  double get _slotWidth => widget.tuning.slotWidth;
-  double get _barHeight => widget.barHeightOverride ?? widget.tuning.capsuleHeight;
-  double get _iconSize =>
+  double get _preferredSlotWidth => widget.tuning.slotWidth;
+  double get _barHeight =>
+      widget.barHeightOverride ?? widget.tuning.capsuleHeight;
+  double get _baseIconSize =>
       math.min(widget.tuning.iconSize, _barHeight - 16.0).clamp(18.0, 32.0);
-  double get _indicatorBorderRadius =>
-      (widget.tuning.cornerRadius - 4.0).clamp(10.0, (_barHeight * 0.44).clamp(12.0, 28.0));
+  double get _indicatorBorderRadius => (widget.tuning.cornerRadius - 4.0)
+      .clamp(10.0, (_barHeight * 0.44).clamp(12.0, 28.0));
   double get _magnification => widget.tuning.hoverMagnification;
   double get _pinchStrength => widget.tuning.lensPinchStrength;
 
-  int get _itemCount => 2 + widget.windows.length;
-  double get _trackWidth => _itemCount * _slotWidth + _trackInset * 2.0;
-
-  List<_TaskbarSlot> get _slots => [
-        _TaskbarSlot.start(),
-        _TaskbarSlot.search(),
-        for (final w in widget.windows) _TaskbarSlot.app(w),
-      ];
-
-  int? get _activeWindowSlot {
-    if (_optimisticSelectedSlot != null &&
-        _optimisticSelectedSlot! >= 2 &&
-        _optimisticSelectedSlot! < _itemCount) {
-      return _optimisticSelectedSlot;
+  List<String> _computeUniqueKeys(List<AppWindowItem> windows) {
+    final counts = <String, int>{};
+    final result = <String>[];
+    for (final w in windows) {
+      final base = w.effectiveGroupKey;
+      final seen = counts[base] ?? 0;
+      counts[base] = seen + 1;
+      result.add(seen == 0 ? base : '$base#$seen');
     }
-    final activeIdx = widget.windows.indexWhere((w) => w.isActive);
-    if (activeIdx >= 0) {
-      return activeIdx + 2;
+    return result;
+  }
+
+  List<_AnimatedTabEntry> get _liveAppEntries =>
+      _entries.where((e) => !e.isExiting).toList(growable: false);
+
+  int get _liveItemCount => 2 + _entries.where((e) => !e.isExiting).length;
+
+  int? _resolveLiveIndexForKey(String? key) {
+    if (key == null) return null;
+    if (key == _kStartSlotKey) return 0;
+    if (key == _kSearchSlotKey) return 1;
+    var liveIdx = 2;
+    for (final e in _entries) {
+      if (e.isExiting) continue;
+      if (e.key == key) return liveIdx;
+      liveIdx++;
+    }
+    return null;
+  }
+
+  int? get _activeWindowLiveIndex {
+    if (_optimisticSelectedKey != null) {
+      final optIdx = _resolveLiveIndexForKey(_optimisticSelectedKey);
+      if (optIdx != null && optIdx >= 2) {
+        return optIdx;
+      }
+    }
+    var liveIdx = 2;
+    for (final e in _entries) {
+      if (e.isExiting) continue;
+      if (e.window.isActive) return liveIdx;
+      liveIdx++;
+    }
+    return null;
+  }
+
+  String? get _activeWindowKey {
+    for (final e in _entries) {
+      if (!e.isExiting && e.window.isActive) {
+        return e.key;
+      }
     }
     return null;
   }
@@ -160,10 +334,26 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     return (rel * 2.0) - 1.0;
   }
 
-  static int _slotFromLocalDx(double dx, double trackWidth, int count) {
-    final innerWidth = math.max(1.0, trackWidth - _trackInset * 2.0);
-    final fraction = ((dx - _trackInset) / innerWidth).clamp(0.0, 0.9999);
-    return (fraction * count).floor().clamp(0, count - 1);
+  int _liveSlotFromLocalDx(double dx, _TrackLayoutSnapshot layout) {
+    final live = layout.liveSlots;
+    if (live.isEmpty) return 0;
+    for (var i = 0; i < live.length; i++) {
+      final slot = live[i];
+      if (dx >= slot.left && dx <= slot.right) {
+        return i;
+      }
+    }
+    // Nearest live slot when pointer is over edge padding or a collapsing exit gap.
+    var bestIdx = 0;
+    var bestDist = double.infinity;
+    for (var i = 0; i < live.length; i++) {
+      final d = (dx - live[i].centerX).abs();
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
   }
 
   static double _alignmentFromLocalDx(double dx, double trackWidth, int count) {
@@ -187,8 +377,16 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     return (resisted * 2.0) - 1.0;
   }
 
-  double _slotGlobalCenterX(int slot) {
-    final localCenterX = _trackInset + (slot + 0.5) * _slotWidth;
+  double _liveSlotGlobalCenterX(int liveIndex, _TrackLayoutSnapshot? layout) {
+    final resolvedLayout = layout ?? _lastLayout;
+    final double localCenterX;
+    if (resolvedLayout != null &&
+        liveIndex >= 0 &&
+        liveIndex < resolvedLayout.liveSlots.length) {
+      localCenterX = resolvedLayout.liveSlots[liveIndex].centerX;
+    } else {
+      localCenterX = _trackInset + (liveIndex + 0.5) * _preferredSlotWidth;
+    }
     final renderObject = _trackKey.currentContext?.findRenderObject();
     if (renderObject is RenderBox && renderObject.hasSize) {
       return renderObject.localToGlobal(Offset(localCenterX, 0.0)).dx;
@@ -196,25 +394,245 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     return localCenterX;
   }
 
-  int _effectiveTargetSlot() {
-    if (_hoveredSlot != null) {
-      _lastValidSlot = _hoveredSlot!.clamp(0, _itemCount - 1);
-      return _lastValidSlot;
+  int _effectiveTargetLiveIndex() {
+    final hoveredIdx = _resolveLiveIndexForKey(_hoveredKey);
+    if (hoveredIdx != null) {
+      _lastValidKey = _hoveredKey!;
+      return hoveredIdx;
     }
-    final activeSlot = _activeWindowSlot;
-    if (activeSlot != null) {
-      _lastValidSlot = activeSlot.clamp(0, _itemCount - 1);
-      return _lastValidSlot;
+    final activeIdx = _activeWindowLiveIndex;
+    if (activeIdx != null) {
+      _lastValidKey = _optimisticSelectedKey ?? _activeWindowKey ?? _kStartSlotKey;
+      return activeIdx;
     }
-    _lastValidSlot = _lastValidSlot.clamp(0, _itemCount - 1);
-    return _lastValidSlot;
+    final lastIdx = _resolveLiveIndexForKey(_lastValidKey);
+    if (lastIdx != null) return lastIdx;
+    _lastValidKey = _kStartSlotKey;
+    return 0;
+  }
+
+  _AnimatedTabEntry _createEntry(
+    String key,
+    AppWindowItem window, {
+    required double initialValue,
+  }) {
+    final ctrl = AnimationController(
+      vsync: this,
+      duration: _enterDuration,
+      reverseDuration: _exitDuration,
+      value: initialValue,
+    );
+    final entry = _AnimatedTabEntry(
+      key: key,
+      window: window,
+      controller: ctrl,
+    );
+    ctrl.addListener(_onEntryAnimationTick);
+    ctrl.addStatusListener((status) => _onEntryAnimationStatus(entry, status));
+    return entry;
+  }
+
+  void _onEntryAnimationTick() {
+    if (!mounted) return;
+    _entryAnimTick.value = _entryAnimTick.value + 1;
+    if (_pendingScrollIntoViewKey != null) {
+      _scheduleScrollIntoView();
+    }
+  }
+
+  void _onEntryAnimationStatus(_AnimatedTabEntry entry, AnimationStatus status) {
+    if (!entry.isExiting) {
+      if (status == AnimationStatus.completed &&
+          _pendingScrollIntoViewKey == entry.key) {
+        _scheduleScrollIntoView();
+      }
+      return;
+    }
+    if (status == AnimationStatus.dismissed || entry.controller.value <= 0.001) {
+      final removed = _entries.remove(entry);
+      if (removed) {
+        entry.controller.dispose();
+        if (mounted) {
+          _entryAnimTick.value = _entryAnimTick.value + 1;
+          _updateMotionTargets(snapOnCountChange: true);
+        }
+      }
+    }
+  }
+
+  void _handleScrollChanged() {
+    if (!_scrollCtrl.hasClients) return;
+    final next = _scrollCtrl.offset;
+    if ((next - _scrollOffsetNotifier.value).abs() > 0.25) {
+      _scrollOffsetNotifier.value = next;
+    }
+  }
+
+  void _syncEntries(List<AppWindowItem> nextWindows, {required bool isInitial}) {
+    final nextKeys = _computeUniqueKeys(nextWindows);
+    if (isInitial) {
+      _initialEmptyBootstrap = nextWindows.isEmpty;
+      for (var i = 0; i < nextWindows.length; i++) {
+        _entries.add(
+          _createEntry(nextKeys[i], nextWindows[i], initialValue: 1.0),
+        );
+      }
+      _lastActiveAppKey = _activeWindowKey;
+      return;
+    }
+
+    // Avoid a chaotic 10-icon wave on cold boot / --replace-running when the
+    // initial empty [] list hydrates with all pinned + open apps at once.
+    final snapHydration =
+        _initialEmptyBootstrap && _entries.isEmpty && nextWindows.length > 1;
+    if (nextWindows.isNotEmpty) {
+      _initialEmptyBootstrap = false;
+    }
+
+    final nextKeySet = nextKeys.toSet();
+    final oldByKey = <String, _AnimatedTabEntry>{
+      for (final e in _entries) e.key: e,
+    };
+
+    // Remember which surviving live key preceded each departing entry so it
+    // collapses gracefully right in place.
+    final exitingAfterKey = <String?, List<_AnimatedTabEntry>>{};
+    String? lastSurvivingKey;
+    for (final e in _entries) {
+      if (nextKeySet.contains(e.key)) {
+        lastSurvivingKey = e.key;
+      } else {
+        if (!e.isExiting) {
+          e.isExiting = true;
+          e.controller.reverse();
+        }
+        (exitingAfterKey[lastSurvivingKey] ??= []).add(e);
+      }
+    }
+
+    String? newlyEnteredKey;
+    final merged = <_AnimatedTabEntry>[];
+    final leadingExiting = exitingAfterKey[null];
+    if (leadingExiting != null) {
+      merged.addAll(leadingExiting);
+    }
+
+    for (var i = 0; i < nextWindows.length; i++) {
+      final key = nextKeys[i];
+      final win = nextWindows[i];
+      final existing = oldByKey[key];
+      if (existing != null) {
+        existing.window = win;
+        if (existing.isExiting) {
+          // Resurrect rapidly reopened app smoothly in place.
+          existing.isExiting = false;
+          existing.controller.forward();
+          newlyEnteredKey = key;
+        }
+        merged.add(existing);
+      } else {
+        final created = _createEntry(
+          key,
+          win,
+          initialValue: snapHydration ? 1.0 : 0.0,
+        );
+        if (!snapHydration) {
+          created.controller.forward();
+          newlyEnteredKey = key;
+        }
+        merged.add(created);
+      }
+
+      final trailingExiting = exitingAfterKey[key];
+      if (trailingExiting != null) {
+        merged.addAll(trailingExiting);
+      }
+    }
+
+    _entries
+      ..clear()
+      ..addAll(merged);
+
+    final nextActiveKey = _activeWindowKey;
+    if (newlyEnteredKey != null) {
+      _pendingScrollIntoViewKey = newlyEnteredKey;
+      _scheduleScrollIntoView();
+    } else if (nextActiveKey != null && nextActiveKey != _lastActiveAppKey) {
+      _pendingScrollIntoViewKey = nextActiveKey;
+      _scheduleScrollIntoView();
+    }
+    _lastActiveAppKey = nextActiveKey;
+  }
+
+  bool _scrollIntoViewScheduled = false;
+
+  void _scheduleScrollIntoView() {
+    if (_scrollIntoViewScheduled) return;
+    _scrollIntoViewScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollIntoViewScheduled = false;
+      if (!mounted) return;
+      final targetKey = _pendingScrollIntoViewKey;
+      if (targetKey == null) return;
+
+      _AnimatedTabEntry? targetEntry;
+      for (final e in _entries) {
+        if (!e.isExiting && e.key == targetKey) {
+          targetEntry = e;
+          break;
+        }
+      }
+      final stillEntering = targetEntry != null &&
+          (targetEntry.controller.isAnimating ||
+              targetEntry.controller.value < 0.999);
+      if (!stillEntering) {
+        _pendingScrollIntoViewKey = null;
+      }
+
+      if (!_scrollCtrl.hasClients) return;
+      final layout = _lastLayout;
+      if (layout == null || !layout.needsScroll) return;
+
+      final liveIdx = _resolveLiveIndexForKey(targetKey);
+      if (liveIdx == null || liveIdx >= layout.liveSlots.length) return;
+
+      final slot = layout.liveSlots[liveIdx];
+      final slotLeft = slot.left;
+      final slotRight = slot.right;
+      final curOffset = _scrollCtrl.offset;
+      final maxExtent = _scrollCtrl.position.maxScrollExtent;
+      final viewW = layout.viewportTrackWidth;
+      if (maxExtent <= 0.5) return;
+
+      double? desiredOffset;
+      if (slotRight > curOffset + viewW - 4.0) {
+        desiredOffset = (slotRight - viewW + 8.0).clamp(0.0, maxExtent);
+      } else if (slotLeft < curOffset + 4.0) {
+        desiredOffset = (slotLeft - 8.0).clamp(0.0, maxExtent);
+      }
+      if (desiredOffset != null && (desiredOffset - curOffset).abs() > 0.5) {
+        if (stillEntering) {
+          // Follow the expanding enter animation smoothly frame-by-frame.
+          _scrollCtrl.jumpTo(desiredOffset);
+        } else {
+          _scrollCtrl.animateTo(
+            desiredOffset,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      }
+    });
   }
 
   @override
   void initState() {
     super.initState();
-    final initialSlot = _effectiveTargetSlot();
-    _currentTargetAlign = _computeAlignment(initialSlot, _itemCount);
+    _syncEntries(widget.windows, isInitial: true);
+    _scrollCtrl.addListener(_handleScrollChanged);
+
+    final initialIdx = _effectiveTargetLiveIndex();
+    _currentTargetAlign = _computeAlignment(initialIdx, _liveItemCount);
     _trailCtrl = SingleSpringController(
       vsync: this,
       spring: SpringDescription.withDurationAndBounce(
@@ -236,21 +654,25 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
   @override
   void didUpdateWidget(covariant LiquidTaskbarTabStrip oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final oldCount = 2 + oldWidget.windows.length;
-    final countChanged = oldCount != _itemCount;
+    final oldLiveCount = _liveItemCount;
+    _syncEntries(widget.windows, isInitial: false);
+    final countChanged = oldLiveCount != _liveItemCount;
 
-    if (_hoveredSlot != null && _hoveredSlot! >= _itemCount) {
-      _hoveredSlot = _itemCount - 1;
+    if (_hoveredKey != null && _resolveLiveIndexForKey(_hoveredKey) == null) {
+      _hoveredKey = null;
     }
-    if (_optimisticSelectedSlot != null) {
-      if (_optimisticSelectedSlot! >= _itemCount) {
-        _optimisticSelectedSlot = null;
-      } else {
-        final optIdx = _optimisticSelectedSlot! - 2;
-        if (optIdx >= 0 &&
-            optIdx < widget.windows.length &&
-            widget.windows[optIdx].isActive) {
-          _optimisticSelectedSlot = null;
+    if (_optimisticSelectedKey != null) {
+      final optIdx = _resolveLiveIndexForKey(_optimisticSelectedKey);
+      if (optIdx == null) {
+        _optimisticSelectedKey = null;
+        _optimisticTimer?.cancel();
+      } else if (optIdx >= 2) {
+        final liveApps = _liveAppEntries;
+        final appIdx = optIdx - 2;
+        if (appIdx >= 0 &&
+            appIdx < liveApps.length &&
+            liveApps[appIdx].window.isActive) {
+          _optimisticSelectedKey = null;
           _optimisticTimer?.cancel();
         }
       }
@@ -260,11 +682,12 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
   }
 
   void _updateMotionTargets({bool snapOnCountChange = false}) {
+    final liveCount = _liveItemCount;
     final newTargetAlign = _isDragging && _dragAlign != null
         ? _dragAlign!
-        : _computeAlignment(_effectiveTargetSlot(), _itemCount);
+        : _computeAlignment(_effectiveTargetLiveIndex(), liveCount);
 
-    if (snapOnCountChange && !_isDragging && _hoveredSlot == null) {
+    if (snapOnCountChange && !_isDragging && _hoveredKey == null) {
       _teleportEpoch++;
       _stretchRelaxTimer?.cancel();
       _stretchCtrl.setValue(0.0);
@@ -326,32 +749,34 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     });
   }
 
-  void _activateSlot(int slot) {
-    final safeSlot = slot.clamp(0, _itemCount - 1);
-    _lastValidSlot = safeSlot;
+  void _activateLiveSlot(int liveIndex, _TrackLayoutSnapshot layout) {
+    if (layout.liveSlots.isEmpty) return;
+    final safeIdx = liveIndex.clamp(0, layout.liveSlots.length - 1);
+    final slotGeom = layout.liveSlots[safeIdx];
+    final slot = slotGeom.slot;
+    _lastValidKey = slot.key;
     _triggerTapPulse();
     widget.onHideTooltip?.call();
 
-    if (safeSlot == 0) {
-      final anchorX = _slotGlobalCenterX(0);
+    final anchorX = _liveSlotGlobalCenterX(safeIdx, layout);
+    if (slot.kind == _SlotKind.start) {
       setState(() {});
       widget.onSystemShortcut('start', anchorX);
       return;
     }
-    if (safeSlot == 1) {
-      final anchorX = _slotGlobalCenterX(1);
+    if (slot.kind == _SlotKind.search) {
       setState(() {});
       widget.onSystemShortcut('search', anchorX);
       return;
     }
 
-    final win = widget.windows[safeSlot - 2];
+    final win = slot.window!;
     if (!win.isRunning || win.hwnd == 0) {
       setState(() {
         _updateMotionTargets();
       });
       if (widget.onTapAppItem != null) {
-        widget.onTapAppItem!(win, _slotGlobalCenterX(safeSlot));
+        widget.onTapAppItem!(win, anchorX);
       } else if (win.exePath.isNotEmpty) {
         widget.onLaunchAppPath?.call(win.exePath);
       }
@@ -366,11 +791,11 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     if (widget.onTapAppItem != null) {
       if (!win.isActive && !win.hasMultipleWindows) {
         _optimisticTimer?.cancel();
-        _optimisticSelectedSlot = safeSlot;
+        _optimisticSelectedKey = slot.key;
         _optimisticTimer = Timer(const Duration(milliseconds: 650), () {
           if (!mounted) return;
           setState(() {
-            _optimisticSelectedSlot = null;
+            _optimisticSelectedKey = null;
             _updateMotionTargets();
           });
         });
@@ -378,17 +803,17 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
       setState(() {
         _updateMotionTargets();
       });
-      widget.onTapAppItem!(win, _slotGlobalCenterX(safeSlot));
+      widget.onTapAppItem!(win, anchorX);
       return;
     }
 
     if (!win.isActive) {
       _optimisticTimer?.cancel();
-      _optimisticSelectedSlot = safeSlot;
+      _optimisticSelectedKey = slot.key;
       _optimisticTimer = Timer(const Duration(milliseconds: 650), () {
         if (!mounted) return;
         setState(() {
-          _optimisticSelectedSlot = null;
+          _optimisticSelectedKey = null;
           _updateMotionTargets();
         });
       });
@@ -399,9 +824,10 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     widget.onActivateOrMinimizeWindow(win.hwnd);
   }
 
-  void _notifySlotHover(List<_TaskbarSlot> slots, int slotIndex) {
-    final slot = slots[slotIndex];
-    final anchorX = _slotGlobalCenterX(slotIndex);
+  void _notifyLiveSlotHover(int liveIndex, _TrackLayoutSnapshot layout) {
+    if (liveIndex < 0 || liveIndex >= layout.liveSlots.length) return;
+    final slot = layout.liveSlots[liveIndex].slot;
+    final anchorX = _liveSlotGlobalCenterX(liveIndex, layout);
     if (slot.kind == _SlotKind.app &&
         slot.window != null &&
         slot.window!.isRunning &&
@@ -420,6 +846,14 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     _stretchRelaxTimer?.cancel();
     _tapPulseTimer?.cancel();
     _optimisticTimer?.cancel();
+    _scrollCtrl.removeListener(_handleScrollChanged);
+    _scrollCtrl.dispose();
+    _entryAnimTick.dispose();
+    _scrollOffsetNotifier.dispose();
+    for (final entry in _entries) {
+      entry.controller.dispose();
+    }
+    _entries.clear();
     _trailCtrl.dispose();
     _stretchCtrl.dispose();
     super.dispose();
@@ -432,22 +866,160 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     return ui.lerpDouble(1.0, scale, proximity) ?? 1.0;
   }
 
-  /// Computes the exact unsnapped logical bounding rect of the lifted hover
-  /// lens after expansion and jelly deformation, keeping a small AA margin
-  /// inside the taskbar track so neither `SingleChildScrollView` nor the OS
-  /// window bottom edge ever hard-clips the anti-aliased squircle rim.
-  Rect _computeLensPillRect({
-    required double trackWidth,
-    required int itemCount,
+  _TrackLayoutSnapshot _resolveLayout(double maxWidth) {
+    final safeMaxW = math.max(1.0, maxWidth);
+    final leftInset = widget.leftSafeInset.clamp(0.0, safeMaxW * 0.45);
+    final rightInset = widget.rightSafeInset.clamp(0.0, safeMaxW * 0.45);
+    final minAvail = _minSlotWidth * 2.0 + _trackInset * 2.0;
+    final availTrackW = math.max(
+      math.min(safeMaxW, minAvail),
+      safeMaxW - leftInset - rightInset,
+    );
+
+    double totalUnits = 2.0;
+    for (final e in _entries) {
+      totalUnits += e.widthFactor;
+    }
+
+    final preferredSlotW = _preferredSlotWidth;
+    final fitSlotW = totalUnits > 0.0
+        ? (availTrackW - 2.0 * _trackInset) / totalUnits
+        : preferredSlotW;
+    final effectiveSlotW = fitSlotW.clamp(_minSlotWidth, preferredSlotW);
+    final effectiveIconSize = math.min(
+      _baseIconSize,
+      (effectiveSlotW - 10.0).clamp(16.0, _baseIconSize),
+    );
+
+    final contentTrackW = totalUnits * effectiveSlotW + 2.0 * _trackInset;
+    final needsScroll = contentTrackW > availTrackW + 0.5;
+    final viewportTrackW = math.min(contentTrackW, availTrackW);
+
+    final idealLeft = (safeMaxW - viewportTrackW) * 0.5;
+    final maxLeftBeforeTray =
+        math.max(leftInset, safeMaxW - rightInset - viewportTrackW);
+    final actualTrackLeft = idealLeft.clamp(leftInset, maxLeftBeforeTray);
+
+    final visualSlots = <_VisualSlotGeom>[];
+    final liveSlots = <_VisualSlotGeom>[];
+    double cursor = _trackInset;
+
+    final startGeom = _VisualSlotGeom(
+      slot: _TaskbarSlot.start(),
+      left: cursor,
+      width: effectiveSlotW,
+      widthFactor: 1.0,
+      isExiting: false,
+      liveIndex: 0,
+    );
+    visualSlots.add(startGeom);
+    liveSlots.add(startGeom);
+    cursor += effectiveSlotW;
+
+    final searchGeom = _VisualSlotGeom(
+      slot: _TaskbarSlot.search(),
+      left: cursor,
+      width: effectiveSlotW,
+      widthFactor: 1.0,
+      isExiting: false,
+      liveIndex: 1,
+    );
+    visualSlots.add(searchGeom);
+    liveSlots.add(searchGeom);
+    cursor += effectiveSlotW;
+
+    for (final e in _entries) {
+      final wf = e.widthFactor;
+      final w = wf * effectiveSlotW;
+      final liveIdx = e.isExiting ? -1 : liveSlots.length;
+      final geom = _VisualSlotGeom(
+        slot: _TaskbarSlot.app(e.key, e.window),
+        left: cursor,
+        width: w,
+        widthFactor: wf,
+        isExiting: e.isExiting,
+        liveIndex: liveIdx,
+        entry: e,
+      );
+      visualSlots.add(geom);
+      if (!e.isExiting) {
+        liveSlots.add(geom);
+      }
+      cursor += w;
+    }
+
+    return _TrackLayoutSnapshot(
+      maxWidth: safeMaxW,
+      availTrackWidth: availTrackW,
+      contentTrackWidth: contentTrackW,
+      viewportTrackWidth: viewportTrackW,
+      actualTrackLeft: actualTrackLeft,
+      effectiveSlotWidth: effectiveSlotW,
+      effectiveIconSize: effectiveIconSize,
+      needsScroll: needsScroll,
+      visualSlots: visualSlots,
+      liveSlots: liveSlots,
+    );
+  }
+
+  /// Resolves the exact logical horizontal bounds [rawLeft, rawRight] for the
+  /// continuous [leadValue] across live slots (staying magnetically locked to
+  /// target icons even while neighboring slots animate in or out).
+  (double, double) _resolveRawPillSpan({
+    required _TrackLayoutSnapshot layout,
+    required double leadValue,
+  }) {
+    final live = layout.liveSlots;
+    final liveCount = live.length;
+    if (liveCount == 0) {
+      return (_trackInset, _trackInset + layout.effectiveSlotWidth);
+    }
+    if (liveCount == 1) {
+      return (live[0].left, live[0].right);
+    }
+
+    final rawTab = ((leadValue + 1.0) * 0.5) * (liveCount - 1);
+    final baseIndex = rawTab.floor();
+    double rawLeft;
+    double rawRight;
+    if (baseIndex < 0) {
+      final overshoot = rawTab * layout.effectiveSlotWidth;
+      rawLeft = live.first.left + overshoot;
+      rawRight = live.first.right + overshoot;
+    } else if (baseIndex >= liveCount - 1) {
+      final overshoot = (rawTab - (liveCount - 1)) * layout.effectiveSlotWidth;
+      rawLeft = live.last.left + overshoot;
+      rawRight = live.last.right + overshoot;
+    } else {
+      final frac = rawTab - baseIndex;
+      rawLeft = ui.lerpDouble(live[baseIndex].left, live[baseIndex + 1].left, frac)!;
+      rawRight =
+          ui.lerpDouble(live[baseIndex].right, live[baseIndex + 1].right, frac)!;
+    }
+
+    // Keep pill visually well-proportioned if targeting a just-entering slot.
+    final minPillW = layout.effectiveSlotWidth * 0.65;
+    if ((rawRight - rawLeft) < minPillW) {
+      final c = (rawLeft + rawRight) * 0.5;
+      rawLeft = c - minPillW * 0.5;
+      rawRight = c + minPillW * 0.5;
+    }
+    return (rawLeft, rawRight);
+  }
+
+  /// Computes the exact unsnapped logical bounding rect of the pill (used both
+  /// for Layer 1 resting selection background and Layer 3 analytic SDF lens).
+  Rect _computePillRect({
+    required _TrackLayoutSnapshot layout,
     required double leadValue,
     required double thickness,
     required IndicatorJelly jelly,
   }) {
-    final innerWidth = math.max(1.0, trackWidth - 2.0 * _trackInset);
-    final cellWidth = innerWidth / math.max(1, itemCount);
-    final availableWidth = math.max(0.0, innerWidth - cellWidth);
-    final rawLeft = _trackInset + ((leadValue + 1.0) * 0.5) * availableWidth;
-    final baseRight = rawLeft + cellWidth;
+    final trackWidth = layout.contentTrackWidth;
+    final (rawLeft, baseRight) = _resolveRawPillSpan(
+      layout: layout,
+      leadValue: leadValue,
+    );
 
     const edgeMarginX = 1.5;
     final roomLeft = math.max(0.0, rawLeft - edgeMarginX);
@@ -473,19 +1045,57 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     var left = cx - halfW;
     var right = cx + halfW;
     if (!_isDragging && trackWidth > 20.0) {
-      left = left.clamp(1.25, trackWidth - 17.25);
-      right = right.clamp(left + 16.0, trackWidth - 1.25);
+      left = left.clamp(1.25, math.max(1.25, trackWidth - 17.25));
+      right = right.clamp(left + 16.0, math.max(left + 16.0, trackWidth - 1.25));
     }
 
     return Rect.fromLTRB(left, cy - halfH, right, cy + halfH);
   }
 
+  Widget _maybeWrapIconEdgeFade({
+    required Widget child,
+    required _TrackLayoutSnapshot layout,
+    required double scrollOffset,
+  }) {
+    if (!layout.needsScroll) return child;
+    final contentW = layout.contentTrackWidth;
+    final viewW = layout.viewportTrackWidth;
+    if (contentW <= 1.0 || viewW <= 1.0) return child;
+    final maxExtent = math.max(0.0, contentW - viewW);
+    final canLeft = scrollOffset > 1.5;
+    final canRight = scrollOffset < maxExtent - 1.5;
+    if (!canLeft && !canRight) return child;
+
+    final vLeft = (scrollOffset / contentW).clamp(0.0, 1.0);
+    final vRight = ((scrollOffset + viewW) / contentW).clamp(0.0, 1.0);
+    final fadeFrac =
+        (16.0 / contentW).clamp(0.004, math.max(0.004, (vRight - vLeft) * 0.22));
+    // Applied ONLY to icon/indicator layers (never wrapping the BackdropFilter
+    // lens layer) so Impeller backdrop sampling stays 100% aligned.
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (bounds) => LinearGradient(
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
+        colors: [
+          if (canLeft) Colors.transparent else Colors.white,
+          Colors.white,
+          Colors.white,
+          if (canRight) Colors.transparent else Colors.white,
+        ],
+        stops: [
+          canLeft ? vLeft : 0.0,
+          canLeft ? (vLeft + fadeFrac).clamp(0.0, 1.0) : 0.0,
+          canRight ? (vRight - fadeFrac).clamp(0.0, 1.0) : 1.0,
+          canRight ? vRight : 1.0,
+        ],
+      ).createShader(bounds),
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final slots = _slots;
-    final itemCount = slots.length;
-    final trackWidth = _trackWidth;
-    final hasActiveSlot = _activeWindowSlot != null;
     final defaultIndicatorColor = widget.isDarkGlass
         ? Colors.white.withValues(alpha: 0.1)
         : Colors.black.withValues(alpha: 0.1);
@@ -494,463 +1104,627 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
         ? IndicatorJellyPhysics.native
         : IndicatorJellyPhysics.disabled;
 
-    return Center(
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: SizedBox(
-          key: _trackKey,
-          width: trackWidth,
-          height: _barHeight,
-          child: MouseRegion(
-            cursor: _isDragging
-                ? SystemMouseCursors.grabbing
-                : SystemMouseCursors.click,
-            onEnter: (event) {
-              if (_isDragging) return;
-              final next =
-                  _slotFromLocalDx(event.localPosition.dx, trackWidth, itemCount);
-              if (_hoveredSlot != next) {
-                setState(() {
-                  _hoveredSlot = next;
-                  _updateMotionTargets();
-                });
-              }
-              _notifySlotHover(slots, next);
-            },
-            onHover: (event) {
-              if (_isDragging) return;
-              final next =
-                  _slotFromLocalDx(event.localPosition.dx, trackWidth, itemCount);
-              if (_hoveredSlot != next) {
-                setState(() {
-                  _hoveredSlot = next;
-                  _updateMotionTargets();
-                });
-                _notifySlotHover(slots, next);
-              }
-            },
-            onExit: (_) {
-              widget.onHideTooltip?.call();
-              widget.onLeaveAppStrip?.call();
-              if (_hoveredSlot != null) {
-                setState(() {
-                  _hoveredSlot = null;
-                  _isPressed = false;
-                  _updateMotionTargets();
-                });
-              }
-            },
-            child: Listener(
-              behavior: HitTestBehavior.opaque,
-              onPointerDown: (event) {
-                widget.onHideTooltip?.call();
-                if (event.buttons == kMiddleMouseButton) {
-                  final slot = _slotFromLocalDx(
-                    event.localPosition.dx,
-                    trackWidth,
-                    itemCount,
-                  );
-                  if (slot >= 2 && slot < itemCount) {
-                    final win = widget.windows[slot - 2];
-                    if (win.isRunning && win.hwnd != 0) {
-                      widget.onLaunchNewInstance(win.hwnd);
-                    } else if (widget.onTapAppItem != null) {
-                      widget.onTapAppItem!(win, _slotGlobalCenterX(slot));
-                    } else if (win.exePath.isNotEmpty) {
-                      widget.onLaunchAppPath?.call(win.exePath);
-                    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxWidth = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : (_liveItemCount * _preferredSlotWidth + _trackInset * 2.0);
+
+        return AnimatedBuilder(
+          animation: Listenable.merge([_entryAnimTick, _scrollOffsetNotifier]),
+          builder: (context, _) {
+            final layout = _resolveLayout(maxWidth);
+            _lastLayout = layout;
+            final liveCount = layout.liveCount;
+            final trackWidth = layout.contentTrackWidth;
+            final hasActiveSlot = _activeWindowLiveIndex != null;
+            final scrollOffset =
+                _scrollCtrl.hasClients ? _scrollCtrl.offset : 0.0;
+
+            final Rect? lensClipBounds = layout.needsScroll
+                ? Rect.fromLTRB(
+                    scrollOffset,
+                    -16.0,
+                    scrollOffset + layout.viewportTrackWidth,
+                    _barHeight + 24.0,
+                  )
+                : null;
+
+            final interactiveTrack = SizedBox(
+              key: _trackKey,
+              width: trackWidth,
+              height: _barHeight,
+              child: MouseRegion(
+                cursor: _isDragging
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.click,
+                onEnter: (event) {
+                  if (_isDragging) return;
+                  final nextIdx =
+                      _liveSlotFromLocalDx(event.localPosition.dx, layout);
+                  final nextKey = layout.liveSlots[nextIdx].slot.key;
+                  if (_hoveredKey != nextKey) {
+                    setState(() {
+                      _hoveredKey = nextKey;
+                      _updateMotionTargets();
+                    });
                   }
-                  return;
-                }
-                if (event.buttons == kPrimaryMouseButton) {
-                  setState(() => _isPressed = true);
-                }
-              },
-              onPointerUp: (_) {
-                if (_isPressed) {
-                  setState(() => _isPressed = false);
-                }
-              },
-              onPointerCancel: (_) {
-                if (_isPressed) {
-                  setState(() => _isPressed = false);
-                }
-              },
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                excludeFromSemantics: true,
-                onTapUp: (details) {
-                  final slot = _slotFromLocalDx(
-                    details.localPosition.dx,
-                    trackWidth,
-                    itemCount,
-                  );
-                  _activateSlot(slot);
+                  _notifyLiveSlotHover(nextIdx, layout);
                 },
-                onSecondaryTapUp: (details) {
-                  widget.onHideTooltip?.call();
-                  final slot = _slotFromLocalDx(
-                    details.localPosition.dx,
-                    trackWidth,
-                    itemCount,
-                  );
-                  final anchorX = _slotGlobalCenterX(slot);
-                  if (slot == 0) {
-                    widget.onStartSecondaryTap(anchorX);
-                  } else if (slot >= 2 && slot < itemCount) {
-                    final item = widget.windows[slot - 2];
-                    if (widget.onShowItemContextMenu != null) {
-                      widget.onShowItemContextMenu!(item, anchorX);
-                    } else {
-                      widget.onShowWindowContextMenu(item.hwnd, anchorX);
-                    }
-                  } else {
-                    widget.onSecondaryTapEmpty?.call(anchorX);
+                onHover: (event) {
+                  if (_isDragging) return;
+                  final nextIdx =
+                      _liveSlotFromLocalDx(event.localPosition.dx, layout);
+                  final nextKey = layout.liveSlots[nextIdx].slot.key;
+                  if (_hoveredKey != nextKey) {
+                    setState(() {
+                      _hoveredKey = nextKey;
+                      _updateMotionTargets();
+                    });
+                    _notifyLiveSlotHover(nextIdx, layout);
                   }
                 },
-                onHorizontalDragStart: (details) {
+                onExit: (_) {
                   widget.onHideTooltip?.call();
                   widget.onLeaveAppStrip?.call();
-                  setState(() {
-                    _isDragging = true;
-                    _hoveredSlot = null;
-                    _dragAlign = _alignmentFromLocalDx(
-                      details.localPosition.dx,
-                      trackWidth,
-                      itemCount,
-                    );
-                    _updateMotionTargets();
-                  });
+                  if (_hoveredKey != null) {
+                    setState(() {
+                      _hoveredKey = null;
+                      _isPressed = false;
+                      _updateMotionTargets();
+                    });
+                  }
                 },
-                onHorizontalDragUpdate: (details) {
-                  setState(() {
-                    _isDragging = true;
-                    _dragAlign = _alignmentFromLocalDx(
-                      details.localPosition.dx,
-                      trackWidth,
-                      itemCount,
-                    );
-                    _updateMotionTargets();
-                  });
-                },
-                onHorizontalDragEnd: (details) {
-                  final relX =
-                      ((_dragAlign ?? _currentTargetAlign) + 1.0) / 2.0;
-                  final velocityRel =
-                      details.velocity.pixelsPerSecond.dx / trackWidth;
-                  final projected = (relX + velocityRel * 0.12).clamp(0.0, 1.0);
-                  final targetSlot = (projected * (itemCount - 1))
-                      .round()
-                      .clamp(0, itemCount - 1);
-                  setState(() {
-                    _isDragging = false;
-                    _isPressed = false;
-                    _dragAlign = null;
-                  });
-                  _activateSlot(targetSlot);
-                },
-                onHorizontalDragCancel: () {
-                  setState(() {
-                    _isDragging = false;
-                    _isPressed = false;
-                    _dragAlign = null;
-                    _updateMotionTargets();
-                  });
-                },
-                child: VelocitySpringBuilder(
-                  value: _currentTargetAlign,
-                  active: _isDragging,
-                  teleportEpoch: _teleportEpoch,
-                  springWhenActive: GlassSpring.interactive(),
-                  springWhenReleased: GlassSpring.snappy(
-                    duration: const Duration(milliseconds: 350),
-                  ),
-                  builder: (context, leadValue, velocity, _) {
-                    return AnimatedBuilder(
-                      animation: Listenable.merge([_trailCtrl, _stretchCtrl]),
-                      builder: (context, _) {
-                        final jelly = jellyPhysics.enabled
-                            ? IndicatorJelly.resolve(
-                                lead: leadValue,
-                                trail: _trailCtrl.value,
-                                itemCount: itemCount,
-                                travelDirection: _travelDirection,
-                                dragging: _isDragging,
-                                stretch: _stretchCtrl.value,
-                                flatten: _stretchCtrl.value.abs() * 0.18,
-                                physics: jellyPhysics,
-                              )
-                            : IndicatorJelly.identity;
-
-                        final effectiveVisible = hasActiveSlot ||
-                            _hoveredSlot != null ||
-                            _isDragging ||
-                            _isPressed ||
-                            _tapPulseActive;
-                        final isMoving =
-                            (leadValue - _currentTargetAlign).abs() > 0.04;
-
-                        final double thicknessTarget;
-                        if (!effectiveVisible) {
-                          thicknessTarget = 0.0;
-                        } else if (_isDragging ||
-                            _isPressed ||
-                            _tapPulseActive ||
-                            isMoving) {
-                          thicknessTarget = 1.0;
-                        } else if (_hoveredSlot != null) {
-                          thicknessTarget = 0.92;
-                        } else {
-                          thicknessTarget = 0.0;
+                child: Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerSignal: (event) {
+                    if (event is PointerScrollEvent &&
+                        layout.needsScroll &&
+                        _scrollCtrl.hasClients &&
+                        _scrollCtrl.position.maxScrollExtent > 0.5) {
+                      final delta = event.scrollDelta.dx != 0.0
+                          ? event.scrollDelta.dx
+                          : event.scrollDelta.dy;
+                      if (delta != 0.0) {
+                        widget.onHideTooltip?.call();
+                        final nextOffset = (_scrollCtrl.offset + delta * 1.15)
+                            .clamp(0.0, _scrollCtrl.position.maxScrollExtent);
+                        _scrollCtrl.jumpTo(nextOffset);
+                      }
+                    }
+                  },
+                  onPointerDown: (event) {
+                    widget.onHideTooltip?.call();
+                    if (event.buttons == kMiddleMouseButton) {
+                      final liveIdx =
+                          _liveSlotFromLocalDx(event.localPosition.dx, layout);
+                      final slot = layout.liveSlots[liveIdx].slot;
+                      if (slot.kind == _SlotKind.app && slot.window != null) {
+                        final win = slot.window!;
+                        if (win.isRunning && win.hwnd != 0) {
+                          widget.onLaunchNewInstance(win.hwnd);
+                        } else if (widget.onTapAppItem != null) {
+                          widget.onTapAppItem!(
+                            win,
+                            _liveSlotGlobalCenterX(liveIdx, layout),
+                          );
+                        } else if (win.exePath.isNotEmpty) {
+                          widget.onLaunchAppPath?.call(win.exePath);
                         }
+                      }
+                      return;
+                    }
+                    if (event.buttons == kPrimaryMouseButton) {
+                      setState(() => _isPressed = true);
+                    }
+                  },
+                  onPointerUp: (_) {
+                    if (_isPressed) {
+                      setState(() => _isPressed = false);
+                    }
+                  },
+                  onPointerCancel: (_) {
+                    if (_isPressed) {
+                      setState(() => _isPressed = false);
+                    }
+                  },
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    excludeFromSemantics: true,
+                    onTapUp: (details) {
+                      final liveIdx = _liveSlotFromLocalDx(
+                        details.localPosition.dx,
+                        layout,
+                      );
+                      _activateLiveSlot(liveIdx, layout);
+                    },
+                    onSecondaryTapUp: (details) {
+                      widget.onHideTooltip?.call();
+                      final liveIdx = _liveSlotFromLocalDx(
+                        details.localPosition.dx,
+                        layout,
+                      );
+                      final slot = layout.liveSlots[liveIdx].slot;
+                      final anchorX = _liveSlotGlobalCenterX(liveIdx, layout);
+                      if (slot.kind == _SlotKind.start) {
+                        widget.onStartSecondaryTap(anchorX);
+                      } else if (slot.kind == _SlotKind.app &&
+                          slot.window != null) {
+                        final item = slot.window!;
+                        if (widget.onShowItemContextMenu != null) {
+                          widget.onShowItemContextMenu!(item, anchorX);
+                        } else {
+                          widget.onShowWindowContextMenu(item.hwnd, anchorX);
+                        }
+                      } else {
+                        widget.onSecondaryTapEmpty?.call(anchorX);
+                      }
+                    },
+                    onHorizontalDragStart: (details) {
+                      widget.onHideTooltip?.call();
+                      widget.onLeaveAppStrip?.call();
+                      setState(() {
+                        _isDragging = true;
+                        _hoveredKey = null;
+                        _dragAlign = _alignmentFromLocalDx(
+                          details.localPosition.dx,
+                          trackWidth,
+                          liveCount,
+                        );
+                        _updateMotionTargets();
+                      });
+                    },
+                    onHorizontalDragUpdate: (details) {
+                      setState(() {
+                        _isDragging = true;
+                        _dragAlign = _alignmentFromLocalDx(
+                          details.localPosition.dx,
+                          trackWidth,
+                          liveCount,
+                        );
+                        _updateMotionTargets();
+                      });
+                    },
+                    onHorizontalDragEnd: (details) {
+                      final relX =
+                          ((_dragAlign ?? _currentTargetAlign) + 1.0) / 2.0;
+                      final velocityRel =
+                          details.velocity.pixelsPerSecond.dx / trackWidth;
+                      final projected =
+                          (relX + velocityRel * 0.12).clamp(0.0, 1.0);
+                      final targetSlot = (projected * (liveCount - 1))
+                          .round()
+                          .clamp(0, liveCount - 1);
+                      setState(() {
+                        _isDragging = false;
+                        _isPressed = false;
+                        _dragAlign = null;
+                      });
+                      _activateLiveSlot(targetSlot, layout);
+                    },
+                    onHorizontalDragCancel: () {
+                      setState(() {
+                        _isDragging = false;
+                        _isPressed = false;
+                        _dragAlign = null;
+                        _updateMotionTargets();
+                      });
+                    },
+                    child: VelocitySpringBuilder(
+                      value: _currentTargetAlign,
+                      active: _isDragging,
+                      teleportEpoch: _teleportEpoch,
+                      springWhenActive: GlassSpring.interactive(),
+                      springWhenReleased: GlassSpring.snappy(
+                        duration: const Duration(milliseconds: 350),
+                      ),
+                      builder: (context, leadValue, velocity, _) {
+                        return AnimatedBuilder(
+                          animation:
+                              Listenable.merge([_trailCtrl, _stretchCtrl]),
+                          builder: (context, _) {
+                            final jelly = jellyPhysics.enabled
+                                ? IndicatorJelly.resolve(
+                                    lead: leadValue,
+                                    trail: _trailCtrl.value,
+                                    itemCount: liveCount,
+                                    travelDirection: _travelDirection,
+                                    dragging: _isDragging,
+                                    stretch: _stretchCtrl.value,
+                                    flatten: _stretchCtrl.value.abs() * 0.18,
+                                    physics: jellyPhysics,
+                                  )
+                                : IndicatorJelly.identity;
 
-                        return SpringBuilder(
-                          spring: GlassSpring.snappy(
-                            duration: const Duration(milliseconds: 280),
-                          ),
-                          value: thicknessTarget,
-                          builder: (context, thickness, _) {
-                            final clampedThickness = thickness.clamp(0.0, 1.0);
-                            final alignment = Alignment(leadValue, 0.0);
+                            final effectiveVisible = hasActiveSlot ||
+                                _hoveredKey != null ||
+                                _isDragging ||
+                                _isPressed ||
+                                _tapPulseActive;
+                            final isMoving =
+                                (leadValue - _currentTargetAlign).abs() > 0.04;
 
-                            final pillTabIndex = itemCount <= 1
-                                ? 0.0
-                                : ((leadValue + 1.0) * 0.5) * (itemCount - 1);
-                            final maxScale = effectiveVisible
-                                ? (ui.lerpDouble(
-                                      1.0,
-                                      _magnification,
-                                      clampedThickness,
-                                    ) ??
-                                    1.0)
-                                : 1.0;
+                            final double thicknessTarget;
+                            if (!effectiveVisible) {
+                              thicknessTarget = 0.0;
+                            } else if (_isDragging ||
+                                _isPressed ||
+                                _tapPulseActive ||
+                                isMoving) {
+                              thicknessTarget = 1.0;
+                            } else if (_hoveredKey != null) {
+                              thicknessTarget = 0.92;
+                            } else {
+                              thicknessTarget = 0.0;
+                            }
 
-                            // Single crisp icon row with smooth proximity scale:
-                            // eliminates dual ClipPath(JellyClipper) saveLayer
-                            // overhead and prevents icons from being sliced in
-                            // half along a jagged clip seam during hover glides.
-                            final iconRow = Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: _trackInset,
+                            return SpringBuilder(
+                              spring: GlassSpring.snappy(
+                                duration: const Duration(milliseconds: 280),
                               ),
-                              height: _barHeight,
-                              child: _buildSlotRow(
-                                slots: slots,
-                                itemCount: itemCount,
-                                pillTabIndex: pillTabIndex,
-                                maxScale: maxScale,
-                              ),
-                            );
+                              value: thicknessTarget,
+                              builder: (context, thickness, _) {
+                                final clampedThickness =
+                                    thickness.clamp(0.0, 1.0);
+                                final pillTabIndex = liveCount <= 1
+                                    ? 0.0
+                                    : ((leadValue + 1.0) * 0.5) *
+                                        (liveCount - 1);
+                                final maxScale = effectiveVisible
+                                    ? (ui.lerpDouble(
+                                          1.0,
+                                          _magnification,
+                                          clampedThickness,
+                                        ) ??
+                                        1.0)
+                                    : 1.0;
 
-                            final lensPillRect =
-                                (effectiveVisible && clampedThickness > 0.02)
-                                    ? _computeLensPillRect(
-                                        trackWidth: trackWidth,
-                                        itemCount: itemCount,
+                                final restingPillRect = effectiveVisible
+                                    ? _computePillRect(
+                                        layout: layout,
                                         leadValue: leadValue,
                                         thickness: clampedThickness,
                                         jelly: jelly,
                                       )
                                     : Rect.zero;
+                                final lensPillRect =
+                                    (effectiveVisible &&
+                                            clampedThickness > 0.02)
+                                        ? restingPillRect
+                                        : Rect.zero;
 
-                            return Stack(
-                              clipBehavior: Clip.none,
-                              children: [
-                                // Layer 1: Resting selection pill behind icons
-                                AnimatedGlassIndicator(
-                                  velocity: velocity,
-                                  jelly: jelly,
-                                  itemCount: itemCount,
-                                  alignment: alignment,
-                                  thickness: clampedThickness,
-                                  quality: GlassQuality.premium,
-                                  indicatorColor: defaultIndicatorColor,
-                                  isBackgroundIndicator: false,
-                                  paintBackground: effectiveVisible,
-                                  paintGlass: false,
-                                  padding: const EdgeInsets.all(_trackInset),
-                                  expansion: _indicatorExpansion,
-                                  settings: indicatorSettings,
-                                  borderRadius: _indicatorBorderRadius,
-                                  clampExpansionToTrack: true,
-                                ),
-
-                                // Layer 2: Single smooth proximity-scaled icons
-                                Positioned.fill(child: iconRow),
-
-                                // Layer 3: Single-pass analytic SDF liquid lens
-                                // (kept persistently mounted to avoid per-hover
-                                // FragmentShader churn; detaches layers cleanly
-                                // when hidden with zero idle GPU cost).
-                                Positioned.fill(
-                                  child: LiquidTaskbarLensIndicator(
-                                    pillRect: lensPillRect,
-                                    borderRadius: _indicatorBorderRadius,
-                                    visibility:
-                                        effectiveVisible ? clampedThickness : 0.0,
-                                    pinchStrength: _pinchStrength,
-                                    settings: indicatorSettings,
-                                    isDarkGlass: widget.isDarkGlass,
-                                  ),
-                                ),
-
-                                // Layer 4: Crisp active/running underlines rendered
-                                // ABOVE the refractive glass lens so hovering never
-                                // refracts or merges the indicator bar into the rim.
-                                Positioned.fill(
-                                  child: IgnorePointer(
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: _trackInset,
-                                      ),
-                                      height: _barHeight,
-                                      child: _buildRunningIndicatorsRow(
-                                        slots: slots,
-                                        hoveredIndex: _hoveredSlot,
-                                      ),
+                                final iconRow = _maybeWrapIconEdgeFade(
+                                  layout: layout,
+                                  scrollOffset: scrollOffset,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: _trackInset,
+                                    ),
+                                    height: _barHeight,
+                                    child: _buildSlotRow(
+                                      layout: layout,
+                                      pillTabIndex: pillTabIndex,
+                                      maxScale: maxScale,
                                     ),
                                   ),
-                                ),
-                              ],
+                                );
+
+                                return Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    // Layer 1: Exact resting selection pill behind icons
+                                    // (stays locked to live slot bounds even mid-enter/exit).
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: CustomPaint(
+                                          painter: _RestingSelectionPillPainter(
+                                            pillRect: restingPillRect,
+                                            borderRadius:
+                                                _indicatorBorderRadius,
+                                            color: defaultIndicatorColor,
+                                            visible: effectiveVisible,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+
+                                    // Layer 2: Smoothly animated & proximity-scaled icons
+                                    Positioned.fill(child: iconRow),
+
+                                    // Layer 3: Single-pass analytic SDF liquid lens
+                                    Positioned.fill(
+                                      child: LiquidTaskbarLensIndicator(
+                                        pillRect: lensPillRect,
+                                        borderRadius: _indicatorBorderRadius,
+                                        visibility: effectiveVisible
+                                            ? clampedThickness
+                                            : 0.0,
+                                        pinchStrength: _pinchStrength,
+                                        settings: indicatorSettings,
+                                        isDarkGlass: widget.isDarkGlass,
+                                        clipBounds: lensClipBounds,
+                                      ),
+                                    ),
+
+                                    // Layer 4: Crisp active/running underlines rendered
+                                    // ABOVE the refractive glass lens in lockstep width.
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: _maybeWrapIconEdgeFade(
+                                          layout: layout,
+                                          scrollOffset: scrollOffset,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: _trackInset,
+                                            ),
+                                            height: _barHeight,
+                                            child: _buildRunningIndicatorsRow(
+                                              layout: layout,
+                                              hoveredKey: _hoveredKey,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
                             );
                           },
                         );
                       },
-                    );
-                  },
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
-        ),
-      ),
+            );
+
+            final scrollableTrack = SingleChildScrollView(
+              controller: _scrollCtrl,
+              scrollDirection: Axis.horizontal,
+              physics: layout.needsScroll
+                  ? const ClampingScrollPhysics()
+                  : const NeverScrollableScrollPhysics(),
+              child: interactiveTrack,
+            );
+
+            return SizedBox(
+              width: maxWidth,
+              height: _barHeight,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  if (widget.emptyAreaBackground != null)
+                    Positioned.fill(child: widget.emptyAreaBackground!),
+                  Positioned(
+                    left: layout.actualTrackLeft,
+                    top: 0.0,
+                    width: layout.viewportTrackWidth,
+                    height: _barHeight,
+                    child: scrollableTrack,
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
   Widget _buildSlotRow({
-    required List<_TaskbarSlot> slots,
-    required int itemCount,
+    required _TrackLayoutSnapshot layout,
     required double pillTabIndex,
     required double maxScale,
   }) {
+    final slotW = layout.effectiveSlotWidth;
+    final iconSize = layout.effectiveIconSize;
     return Row(
       textDirection: TextDirection.ltr,
       children: [
-        for (var i = 0; i < itemCount; i++)
-          Expanded(
-            child: Transform.scale(
-              scale: maxScale > 1.001
-                  ? _tabProximityScale(pillTabIndex, i, maxScale)
-                  : 1.0,
-              child: _buildSlotContent(slot: slots[i]),
-            ),
+        for (final v in layout.visualSlots)
+          SizedBox(
+            key: ValueKey<String>('slot_${v.slot.key}'),
+            width: v.width,
+            height: _barHeight,
+            child: v.width <= 0.5
+                ? const SizedBox.shrink()
+                : OverflowBox(
+                    minWidth: 0.0,
+                    maxWidth: math.max(slotW, v.width),
+                    minHeight: 0.0,
+                    maxHeight: _barHeight,
+                    child: SizedBox(
+                      width: slotW,
+                      height: _barHeight,
+                      child: _buildAnimatedSlotVisual(
+                        v: v,
+                        iconSize: iconSize,
+                        pillTabIndex: pillTabIndex,
+                        maxScale: maxScale,
+                      ),
+                    ),
+                  ),
           ),
       ],
     );
   }
 
-  Widget _buildRunningIndicatorsRow({
-    required List<_TaskbarSlot> slots,
-    required int? hoveredIndex,
+  Widget _buildAnimatedSlotVisual({
+    required _VisualSlotGeom v,
+    required double iconSize,
+    required double pillTabIndex,
+    required double maxScale,
   }) {
+    final proximityScale = (!v.isExiting && maxScale > 1.001 && v.liveIndex >= 0)
+        ? _tabProximityScale(pillTabIndex, v.liveIndex, maxScale)
+        : 1.0;
+
+    final entry = v.entry;
+    if (entry == null) {
+      return Transform.scale(
+        scale: proximityScale,
+        child: _buildSlotContent(slot: v.slot, iconSize: iconSize),
+      );
+    }
+
+    final animScale = entry.iconScale;
+    final animDy = entry.iconTranslateY;
+    final animOpacity = entry.iconOpacity;
+    Widget content = _buildSlotContent(slot: v.slot, iconSize: iconSize);
+    final combinedScale = proximityScale * animScale;
+    if ((combinedScale - 1.0).abs() > 0.001) {
+      content = Transform.scale(scale: combinedScale, child: content);
+    }
+    if (animDy.abs() > 0.05) {
+      content = Transform.translate(offset: Offset(0.0, animDy), child: content);
+    }
+    if (animOpacity < 0.999) {
+      content = Opacity(opacity: animOpacity, child: content);
+    }
+    return content;
+  }
+
+  Widget _buildRunningIndicatorsRow({
+    required _TrackLayoutSnapshot layout,
+    required String? hoveredKey,
+  }) {
+    final slotW = layout.effectiveSlotWidth;
     return Row(
       textDirection: TextDirection.ltr,
       children: [
-        for (var i = 0; i < slots.length; i++)
-          Expanded(
-            child: Builder(
-              builder: (_) {
-                final win = slots[i].window;
-                if (slots[i].kind != _SlotKind.app ||
-                    win == null ||
-                    !win.isRunning) {
-                  return const SizedBox.shrink();
-                }
-                final isActiveApp = win.isActive;
-                final isHovered = hoveredIndex == i;
-                final isMulti = win.hasMultipleWindows;
-                final indicatorColor = isActiveApp
-                    ? const Color(0xFF0A84FF)
-                    : (widget.isDarkGlass
-                        ? Colors.white
-                            .withValues(alpha: isHovered ? 0.90 : 0.68)
-                        : Colors.white
-                            .withValues(alpha: isHovered ? 0.96 : 0.84));
-                final secondaryColor = isActiveApp
-                    ? const Color(0xFF0A84FF).withValues(alpha: 0.56)
-                    : (widget.isDarkGlass
-                        ? Colors.white
-                            .withValues(alpha: isHovered ? 0.56 : 0.40)
-                        : Colors.white
-                            .withValues(alpha: isHovered ? 0.68 : 0.52));
-                final pillHeight = isActiveApp ? 3.0 : 2.5;
-                final glowShadow = isActiveApp
-                    ? [
-                        BoxShadow(
-                          color: const Color(0xFF0A84FF)
-                              .withValues(alpha: 0.36),
-                          blurRadius: 3,
-                        ),
-                      ]
-                    : null;
-
-                return Align(
-                  alignment: Alignment.bottomCenter,
-                  child: Padding(
-                    padding: EdgeInsets.only(bottom: _barHeight < 46.0 ? 3.5 : 5.5),
-                    child: isMulti
-                        ? Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              AnimatedContainer(
-                                duration: const Duration(milliseconds: 180),
-                                curve: Curves.easeOutCubic,
-                                width: isActiveApp ? 13.5 : (isHovered ? 9.5 : 7.5),
-                                height: pillHeight,
-                                decoration: BoxDecoration(
-                                  color: indicatorColor,
-                                  borderRadius: BorderRadius.circular(999),
-                                  boxShadow: glowShadow,
-                                ),
-                              ),
-                              const SizedBox(width: 2.5),
-                              AnimatedContainer(
-                                duration: const Duration(milliseconds: 180),
-                                curve: Curves.easeOutCubic,
-                                width: isActiveApp ? 4.5 : (isHovered ? 4.0 : 3.5),
-                                height: pillHeight,
-                                decoration: BoxDecoration(
-                                  color: secondaryColor,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                              ),
-                            ],
-                          )
-                        : AnimatedContainer(
-                            duration: const Duration(milliseconds: 180),
-                            curve: Curves.easeOutCubic,
-                            width: isActiveApp ? 16 : (isHovered ? 11 : 8),
-                            height: pillHeight,
-                            decoration: BoxDecoration(
-                              color: indicatorColor,
-                              borderRadius: BorderRadius.circular(999),
-                              boxShadow: glowShadow,
-                            ),
-                          ),
+        for (final v in layout.visualSlots)
+          SizedBox(
+            key: ValueKey<String>('ind_${v.slot.key}'),
+            width: v.width,
+            height: _barHeight,
+            child: v.width < 6.0
+                ? const SizedBox.shrink()
+                : OverflowBox(
+                    minWidth: 0.0,
+                    maxWidth: math.max(slotW, v.width),
+                    minHeight: 0.0,
+                    maxHeight: _barHeight,
+                    child: SizedBox(
+                      width: slotW,
+                      height: _barHeight,
+                      child: _buildRunningIndicatorForSlot(
+                        v: v,
+                        isHovered: !v.isExiting && hoveredKey == v.slot.key,
+                      ),
+                    ),
                   ),
-                );
-              },
-            ),
           ),
       ],
+    );
+  }
+
+  Widget _buildRunningIndicatorForSlot({
+    required _VisualSlotGeom v,
+    required bool isHovered,
+  }) {
+    final win = v.slot.window;
+    if (v.slot.kind != _SlotKind.app || win == null) {
+      return const SizedBox.shrink();
+    }
+
+    final isRunning = win.isRunning;
+    final isActiveApp = isRunning && win.isActive;
+    final isMulti = isRunning && win.hasMultipleWindows;
+    final entryOpacity = v.entry?.iconOpacity ?? 1.0;
+
+    final indicatorColor = isActiveApp
+        ? const Color(0xFF0A84FF)
+        : (widget.isDarkGlass
+            ? Colors.white.withValues(alpha: isHovered ? 0.90 : 0.68)
+            : Colors.white.withValues(alpha: isHovered ? 0.96 : 0.84));
+    final secondaryColor = isActiveApp
+        ? const Color(0xFF0A84FF).withValues(alpha: 0.56)
+        : (widget.isDarkGlass
+            ? Colors.white.withValues(alpha: isHovered ? 0.56 : 0.40)
+            : Colors.white.withValues(alpha: isHovered ? 0.68 : 0.52));
+    final pillHeight = isActiveApp ? 3.0 : 2.5;
+    final glowShadow = isActiveApp
+        ? [
+            BoxShadow(
+              color: const Color(0xFF0A84FF).withValues(alpha: 0.36),
+              blurRadius: 3,
+            ),
+          ]
+        : null;
+
+    final pill = isMulti
+        ? Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                width: isActiveApp ? 13.5 : (isHovered ? 9.5 : 7.5),
+                height: pillHeight,
+                decoration: BoxDecoration(
+                  color: indicatorColor,
+                  borderRadius: BorderRadius.circular(999),
+                  boxShadow: glowShadow,
+                ),
+              ),
+              const SizedBox(width: 2.5),
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                width: isActiveApp ? 4.5 : (isHovered ? 4.0 : 3.5),
+                height: pillHeight,
+                decoration: BoxDecoration(
+                  color: secondaryColor,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+            ],
+          )
+        : AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            width: isRunning
+                ? (isActiveApp ? 16.0 : (isHovered ? 11.0 : 8.0))
+                : 0.0,
+            height: pillHeight,
+            decoration: BoxDecoration(
+              color: indicatorColor,
+              borderRadius: BorderRadius.circular(999),
+              boxShadow: glowShadow,
+            ),
+          );
+
+    Widget animatedPill = AnimatedOpacity(
+      duration: const Duration(milliseconds: 190),
+      curve: Curves.easeOutCubic,
+      opacity: isRunning ? 1.0 : 0.0,
+      child: AnimatedScale(
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+        scale: isRunning ? 1.0 : 0.4,
+        child: pill,
+      ),
+    );
+    if (entryOpacity < 0.999) {
+      animatedPill = Opacity(opacity: entryOpacity, child: animatedPill);
+    }
+
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: _barHeight < 46.0 ? 3.5 : 5.5),
+        child: animatedPill,
+      ),
     );
   }
 
   Widget _buildSlotContent({
     required _TaskbarSlot slot,
+    required double iconSize,
   }) {
     final Widget iconWidget;
-    final systemGlyphSize = (_iconSize * 0.80).clamp(15.0, 26.0);
+    final systemGlyphSize = (iconSize * 0.80).clamp(14.0, 26.0);
 
     switch (slot.kind) {
       case _SlotKind.start:
@@ -961,11 +1735,13 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
         final win = slot.window!;
         final isRunningApp = win.isRunning;
         iconWidget = Center(
-          child: Padding(
+          child: AnimatedPadding(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
             padding: EdgeInsets.only(
               bottom: isRunningApp ? (_barHeight < 46.0 ? 3.0 : 4.0) : 0.0,
             ),
-            child: _buildAppIcon(win),
+            child: _buildAppIcon(win, iconSize),
           ),
         );
     }
@@ -976,7 +1752,7 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
     );
   }
 
-  Widget _buildAppIcon(AppWindowItem win) {
+  Widget _buildAppIcon(AppWindowItem win, double iconSize) {
     final cols = widget.iconAtlasCols;
     final rows = widget.iconAtlasRows;
     if (widget.iconAtlasTextureId >= 0 &&
@@ -987,16 +1763,16 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
       final col = win.iconSlot % cols;
       final row = win.iconSlot ~/ cols;
       return SizedBox(
-        width: _iconSize,
-        height: _iconSize,
+        width: iconSize,
+        height: iconSize,
         child: Stack(
           clipBehavior: Clip.hardEdge,
           children: [
             Positioned(
-              left: -col * _iconSize,
-              top: -row * _iconSize,
-              width: _iconSize * cols,
-              height: _iconSize * rows,
+              left: -col * iconSize,
+              top: -row * iconSize,
+              width: iconSize * cols,
+              height: iconSize * rows,
               child: Texture(
                 textureId: widget.iconAtlasTextureId,
                 filterQuality: FilterQuality.medium,
@@ -1006,46 +1782,50 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
         ),
       );
     }
-    return _fallbackGlyph(win.exePath);
+    return _fallbackGlyph(win.exePath, iconSize);
   }
 
-  Widget _fallbackGlyph([String exePath = '']) {
+  Widget _fallbackGlyph(String exePath, double iconSize) {
     final lower = exePath.toLowerCase();
     if (lower.endsWith('explorer.exe')) {
       return _demoBadgeIcon(
         Icons.folder_rounded,
         const [Color(0xFFFBBF24), Color(0xFFF59E0B)],
+        iconSize,
       );
     }
     if (lower.endsWith('msedge.exe')) {
       return _demoBadgeIcon(
         Icons.public_rounded,
         const [Color(0xFF38BDF8), Color(0xFF0284C7)],
+        iconSize,
       );
     }
     if (lower.endsWith('code.exe')) {
       return _demoBadgeIcon(
         Icons.code_rounded,
         const [Color(0xFF60A5FA), Color(0xFF2563EB)],
+        iconSize,
       );
     }
     if (lower.endsWith('wt.exe')) {
       return _demoBadgeIcon(
         Icons.terminal_rounded,
         const [Color(0xFF818CF8), Color(0xFF4F46E5)],
+        iconSize,
       );
     }
     return Icon(
       Icons.apps_rounded,
-      size: (_iconSize * 0.92).clamp(16.0, 30.0),
+      size: (iconSize * 0.92).clamp(15.0, 30.0),
       color: widget.isDarkGlass
           ? Colors.white.withValues(alpha: 0.88)
           : const Color(0xFF1F2329),
     );
   }
 
-  Widget _demoBadgeIcon(IconData icon, List<Color> colors) {
-    final dim = _iconSize.clamp(18.0, 30.0);
+  Widget _demoBadgeIcon(IconData icon, List<Color> colors, double iconSize) {
+    final dim = iconSize.clamp(16.0, 30.0);
     return Container(
       width: dim,
       height: dim,
@@ -1068,4 +1848,36 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
       child: Icon(icon, size: dim * 0.62, color: Colors.white),
     );
   }
+}
+
+class _RestingSelectionPillPainter extends CustomPainter {
+  const _RestingSelectionPillPainter({
+    required this.pillRect,
+    required this.borderRadius,
+    required this.color,
+    required this.visible,
+  });
+
+  final Rect pillRect;
+  final double borderRadius;
+  final Color color;
+  final bool visible;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (!visible || pillRect.isEmpty) return;
+    final maxR = pillRect.shortestSide * 0.5;
+    final r = Radius.circular(math.min(borderRadius, maxR));
+    final paint = Paint()
+      ..isAntiAlias = true
+      ..color = color;
+    canvas.drawRRect(RRect.fromRectAndRadius(pillRect, r), paint);
+  }
+
+  @override
+  bool shouldRepaint(_RestingSelectionPillPainter oldDelegate) =>
+      oldDelegate.pillRect != pillRect ||
+      oldDelegate.borderRadius != borderRadius ||
+      oldDelegate.color != color ||
+      oldDelegate.visible != visible;
 }

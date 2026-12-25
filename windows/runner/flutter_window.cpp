@@ -1099,6 +1099,14 @@ FlutterWindow::MessageHandler(HWND hwnd,
         }
         break;
 
+      case TaskbarShell::kWmHijackNativeStart:
+        if (taskbar_shell_) {
+          taskbar_shell_->OnHijackNativeStartMessage(
+              reinterpret_cast<HWND>(lparam));
+          return 0;
+        }
+        break;
+
       case WM_TIMER:
         if (wparam == kFirstFrameShowTimerId) {
           RevealWindowOnce();

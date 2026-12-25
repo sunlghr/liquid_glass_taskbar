@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -385,6 +386,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
   BackdropInfo _backdrop = const BackdropInfo();
   BackdropInfo _overlayBackdrop = const BackdropInfo();
   final ValueNotifier<int> _overlayRevision = ValueNotifier<int>(0);
+  final ValueNotifier<double> _trayReservedWidth = ValueNotifier<double>(196.0);
   late DockStateInfo _dockState =
       widget.initialDockState ?? const DockStateInfo();
   late bool _isDocked = widget.initialDockState?.isDocked ?? false;
@@ -407,12 +409,14 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
 
   double _lastViewportWidth = 1280.0;
   _ActiveOverlay? _activeOverlay;
+  _OverlayKind? _pendingOverlayKind;
   bool _overlayVisible = false;
   Timer? _overlayCloseFallbackTimer;
   int _overlaySeq = 0;
 
   bool _isOverlayLogicallyOpen(_OverlayKind kind) =>
-      _activeOverlay?.kind == kind && _overlayVisible;
+      (_activeOverlay?.kind == kind && _overlayVisible) ||
+      _pendingOverlayKind == kind;
 
   bool get _hasBlockingNonPreviewOverlay =>
       _overlayVisible &&
@@ -1410,6 +1414,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     final left = (anchorX - scaledW * 0.5).clamp(8.0, maxLeft).roundToDouble();
 
     final reqId = ++_overlaySeq;
+    _pendingOverlayKind = kind;
     _overlayCloseFallbackTimer?.cancel();
     BackdropInfo? updatedBackdrop;
     if (widget.enableNativeBridge) {
@@ -1429,6 +1434,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
       if (!mounted || reqId != _overlaySeq) return;
     }
 
+    _pendingOverlayKind = null;
     if (updatedBackdrop != null) {
       _applyBackdropFromNative(updatedBackdrop, updateOverlay: false);
     }
@@ -1453,12 +1459,16 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
 
   void _closeOverlay({bool notifyNative = true, bool immediate = false}) {
     // Bump sequence so any in-flight async _showOverlay is cancelled cleanly.
+    final hadPending = _pendingOverlayKind != null;
+    _pendingOverlayKind = null;
     _overlaySeq++;
     _cancelPreviewTimers();
     _pointerInPreview = false;
     final active = _activeOverlay;
     if (active == null) {
-      if (immediate && notifyNative && widget.enableNativeBridge) {
+      if ((immediate || hadPending) &&
+          notifyNative &&
+          widget.enableNativeBridge) {
         NativeBridge.instance.clearWindowThumbnails();
         NativeBridge.instance.clearOverlayPanel();
       }
@@ -1931,6 +1941,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     _volumeOptimisticClearTimer?.cancel();
     _overlayCloseFallbackTimer?.cancel();
     _overlayRevision.dispose();
+    _trayReservedWidth.dispose();
     _dockMorphCtrl.removeStatusListener(_handleDockMorphStatus);
     _dockMorphCtrl.dispose();
     _cancelPreviewTimers();
@@ -2037,6 +2048,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
                                             isDark,
                                             viewportWidth,
                                             geom.barHeight,
+                                            allowDrag: !_isDocked,
+                                            dockProgress: geom.progress,
                                           ),
                                         ),
                                       ),
@@ -2047,8 +2060,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
                             ),
                           ),
 
-                          // Foreground left drag handle & crisp direct-rendered
-                          // tray/clock aligned inside the animated bar bounds.
+                          // Crisp direct-rendered System Tray & Clock aligned
+                          // flush to the right inside the animated bar bounds.
                           Positioned(
                             left: geom.barLeft,
                             width: geom.barWidth,
@@ -2062,7 +2075,6 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
                                 isDark,
                                 viewportWidth,
                                 geom.barHeight,
-                                allowDrag: !_isDocked,
                               ),
                             ),
                           ),
@@ -2604,184 +2616,222 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
   Widget _buildBarGlassStrip(
     bool isDark,
     double viewportWidth,
-    double effectiveBarHeight,
-  ) {
-    return Row(
-      children: [
-        const Expanded(flex: 3, child: SizedBox.expand()),
+    double effectiveBarHeight, {
+    required bool allowDrag,
+    required double dockProgress,
+  }) {
+    final leftSafeInset =
+        ui.lerpDouble(32.0, 12.0, dockProgress.clamp(0.0, 1.0)) ?? 32.0;
+    final emptyDragLayer = allowDrag
+        ? GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onPanStart: (_) {
+              _tooltip.hideImmediate();
+              _closeOverlay();
+              if (widget.enableNativeBridge) {
+                NativeBridge.instance.startWindowDrag();
+              }
+            },
+            onDoubleTap: () {
+              _closeOverlay();
+              if (widget.enableNativeBridge) {
+                NativeBridge.instance.recenterWindow();
+              }
+            },
+            child: const SizedBox.expand(),
+          )
+        : null;
 
-        // Centered Start + Search + Pinned & Running App Tabs
-        Expanded(
-          flex: 6,
-          child: LiquidTaskbarTabStrip(
-            windows: _windows,
-            isDarkGlass: isDark,
-            tuning: widget.tuning,
-            barHeightOverride: effectiveBarHeight,
-            iconAtlasTextureId: _backdrop.iconAtlasTextureId,
-            iconAtlasCols: _backdrop.iconAtlasCols,
-            iconAtlasRows: _backdrop.iconAtlasRows,
-            onHoverTooltip: (text, anchorX) =>
-                _tooltip.requestShow(text, anchorX, isDark),
-            onHideTooltip: _tooltip.hideImmediate,
-            onHoverAppItem: (item, anchorX) =>
-                _handleHoverAppItem(item, anchorX, viewportWidth),
-            onLeaveAppStrip: _handleLeaveAppStrip,
-            onTapAppItem: (item, anchorX) =>
-                _handleTapAppItem(item, anchorX, viewportWidth),
-            onSystemShortcut: (action, anchorX) {
-              if (action == 'start') {
-                _toggleStartMenu(viewportWidth);
-                return;
-              }
-              if (action == 'search') {
-                _toggleEverythingSearch(viewportWidth);
-                return;
-              }
-              _closeOverlay();
-              if (widget.enableNativeBridge) {
-                NativeBridge.instance.sendSystemShortcut(
-                  action,
-                  anchorX: anchorX,
-                );
-              }
-            },
-            onActivateOrMinimizeWindow: (hwnd) {
-              _closeOverlay();
-              if (widget.enableNativeBridge) {
-                NativeBridge.instance.activateOrMinimizeWindow(hwnd);
-              }
-            },
-            onLaunchNewInstance: (hwnd) {
-              _closeOverlay();
-              if (widget.enableNativeBridge) {
-                NativeBridge.instance.launchNewInstance(hwnd);
-              }
-            },
-            onLaunchAppPath: (exePath) {
-              _closeOverlay();
-              if (widget.enableNativeBridge) {
-                NativeBridge.instance.launchAppPath(exePath);
-              }
-            },
-            onShowWindowContextMenu: (hwnd, anchorX) {
-              final match = _windows.where((w) => w.hwnd == hwnd);
-              if (match.isNotEmpty) {
-                _openWindowIconContextMenuAt(
-                  match.first,
-                  anchorX,
-                  viewportWidth,
-                );
-              }
-            },
-            onShowItemContextMenu: (item, anchorX) {
-              _openWindowIconContextMenuAt(item, anchorX, viewportWidth);
-            },
-            onStartSecondaryTap: (anchorX) {
-              _toggleWinXMenu(anchorX, viewportWidth);
-            },
-            onSecondaryTapEmpty: (anchorX) {
-              _openTaskbarContextMenuAt(anchorX, viewportWidth);
-            },
-            onCloseWindow: (hwnd) {
-              _closeOverlay();
-              if (widget.enableNativeBridge) {
-                NativeBridge.instance.closeWindow(hwnd);
-              }
-            },
-          ),
-        ),
-
-        const Expanded(flex: 3, child: SizedBox.expand()),
-      ],
+    return ValueListenableBuilder<double>(
+      valueListenable: _trayReservedWidth,
+      builder: (context, trayReserve, _) => LiquidTaskbarTabStrip(
+        windows: _windows,
+        isDarkGlass: isDark,
+        tuning: widget.tuning,
+        barHeightOverride: effectiveBarHeight,
+        leftSafeInset: leftSafeInset,
+        rightSafeInset: trayReserve,
+        emptyAreaBackground: emptyDragLayer,
+        iconAtlasTextureId: _backdrop.iconAtlasTextureId,
+        iconAtlasCols: _backdrop.iconAtlasCols,
+        iconAtlasRows: _backdrop.iconAtlasRows,
+        onHoverTooltip: (text, anchorX) =>
+            _tooltip.requestShow(text, anchorX, isDark),
+        onHideTooltip: _tooltip.hideImmediate,
+        onHoverAppItem: (item, anchorX) =>
+            _handleHoverAppItem(item, anchorX, viewportWidth),
+        onLeaveAppStrip: _handleLeaveAppStrip,
+        onTapAppItem: (item, anchorX) =>
+            _handleTapAppItem(item, anchorX, viewportWidth),
+        onSystemShortcut: (action, anchorX) {
+          if (action == 'start') {
+            _toggleStartMenu(viewportWidth);
+            return;
+          }
+          if (action == 'search') {
+            _toggleEverythingSearch(viewportWidth);
+            return;
+          }
+          _closeOverlay();
+          if (widget.enableNativeBridge) {
+            NativeBridge.instance.sendSystemShortcut(
+              action,
+              anchorX: anchorX,
+            );
+          }
+        },
+        onActivateOrMinimizeWindow: (hwnd) {
+          _closeOverlay();
+          if (widget.enableNativeBridge) {
+            NativeBridge.instance.activateOrMinimizeWindow(hwnd);
+          }
+        },
+        onLaunchNewInstance: (hwnd) {
+          _closeOverlay();
+          if (widget.enableNativeBridge) {
+            NativeBridge.instance.launchNewInstance(hwnd);
+          }
+        },
+        onLaunchAppPath: (exePath) {
+          _closeOverlay();
+          if (widget.enableNativeBridge) {
+            NativeBridge.instance.launchAppPath(exePath);
+          }
+        },
+        onShowWindowContextMenu: (hwnd, anchorX) {
+          final match = _windows.where((w) => w.hwnd == hwnd);
+          if (match.isNotEmpty) {
+            _openWindowIconContextMenuAt(
+              match.first,
+              anchorX,
+              viewportWidth,
+            );
+          }
+        },
+        onShowItemContextMenu: (item, anchorX) {
+          _openWindowIconContextMenuAt(item, anchorX, viewportWidth);
+        },
+        onStartSecondaryTap: (anchorX) {
+          _toggleWinXMenu(anchorX, viewportWidth);
+        },
+        onSecondaryTapEmpty: (anchorX) {
+          _openTaskbarContextMenuAt(anchorX, viewportWidth);
+        },
+        onCloseWindow: (hwnd) {
+          _closeOverlay();
+          if (widget.enableNativeBridge) {
+            NativeBridge.instance.closeWindow(hwnd);
+          }
+        },
+      ),
     );
   }
 
   Widget _buildBarForegroundChrome(
     bool isDark,
     double viewportWidth,
-    double effectiveBarHeight, {
-    required bool allowDrag,
-  }) {
+    double effectiveBarHeight,
+  ) {
     return Row(
       children: [
-        // Left breathing space: drag handle + double-click recenter when
-        // floating (right-click still opens Settings in both floating & docked).
-        Expanded(
-          flex: 3,
-          child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onPanStart: allowDrag
-                ? (_) {
-                    _tooltip.hideImmediate();
-                    _closeOverlay();
-                    if (widget.enableNativeBridge) {
-                      NativeBridge.instance.startWindowDrag();
-                    }
-                  }
-                : null,
-            onDoubleTap: allowDrag
-                ? () {
-                    _closeOverlay();
-                    if (widget.enableNativeBridge) {
-                      NativeBridge.instance.recenterWindow();
-                    }
-                  }
-                : null,
-            child: const SizedBox.expand(),
-          ),
-        ),
-
-        // Pass all pointer events cleanly down to the centered tab strip
+        // Pass all pointer events cleanly down to the full-width tab strip &
+        // underlying empty-bar drag zone so leftward-expanded icons never get
+        // intercepted by foreground chrome.
         const Expanded(
-          flex: 6,
           child: IgnorePointer(child: SizedBox.expand()),
         ),
 
         // Right System Tray & Clock rendered directly to the main framebuffer
-        Expanded(
-          flex: 3,
-          child: Align(
-            alignment: Alignment.centerRight,
-            child: ValueListenableBuilder<int>(
-              valueListenable: _overlayRevision,
-              builder: (context, _, _) => SystemTrayArea(
-                status: _isOverlayLogicallyOpen(_OverlayKind.trayOverflow)
-                    ? _systemStatus.copyWith(trayOverflowOpen: true)
-                    : _systemStatus,
-                volumeOverride: _optimisticVolume,
-                now: _now,
-                isDarkGlass: isDark,
-                barHeight: effectiveBarHeight,
-                onHoverTooltip: (text, anchorX) =>
-                    _tooltip.requestShow(text, anchorX, isDark),
-                onHideTooltip: _tooltip.hideImmediate,
-                onOpenTrayOverflow: (anchorX) {
-                  _toggleTrayOverflow(anchorX, viewportWidth);
-                },
-                onOpenQuickSettings: (anchorX) {
-                  _toggleControlCenter(anchorX, viewportWidth);
-                },
-                onOpenNotifications: (anchorX) {
-                  _closeOverlay();
-                  _dismissVolumePopupImmediate();
-                  if (widget.enableNativeBridge) {
-                    NativeBridge.instance.sendSystemShortcut(
-                      'notifications',
-                      anchorX: anchorX,
-                    );
-                  }
-                },
-                onTrayContextMenu: (area, anchorX) {
-                  _openTrayContextMenuAt(area, anchorX, viewportWidth);
-                },
-                onVolumeScroll: (delta, anchorX) =>
-                    _handleVolumeScroll(delta, anchorX, viewportWidth),
-              ),
+        // with live width reporting so the tab strip never collides with tray.
+        _TrayWidthReporter(
+          onWidthChanged: (w) {
+            if (!mounted) return;
+            final next = (w + 10.0).clamp(150.0, 320.0);
+            if ((_trayReservedWidth.value - next).abs() > 1.0) {
+              _trayReservedWidth.value = next;
+            }
+          },
+          child: ValueListenableBuilder<int>(
+            valueListenable: _overlayRevision,
+            builder: (context, _, _) => SystemTrayArea(
+              status: _isOverlayLogicallyOpen(_OverlayKind.trayOverflow)
+                  ? _systemStatus.copyWith(trayOverflowOpen: true)
+                  : _systemStatus,
+              volumeOverride: _optimisticVolume,
+              now: _now,
+              isDarkGlass: isDark,
+              barHeight: effectiveBarHeight,
+              onHoverTooltip: (text, anchorX) =>
+                  _tooltip.requestShow(text, anchorX, isDark),
+              onHideTooltip: _tooltip.hideImmediate,
+              onOpenTrayOverflow: (anchorX) {
+                _toggleTrayOverflow(anchorX, viewportWidth);
+              },
+              onOpenQuickSettings: (anchorX) {
+                _toggleControlCenter(anchorX, viewportWidth);
+              },
+              onOpenNotifications: (anchorX) {
+                _closeOverlay();
+                _dismissVolumePopupImmediate();
+                if (widget.enableNativeBridge) {
+                  NativeBridge.instance.sendSystemShortcut(
+                    'notifications',
+                    anchorX: anchorX,
+                  );
+                }
+              },
+              onTrayContextMenu: (area, anchorX) {
+                _openTrayContextMenuAt(area, anchorX, viewportWidth);
+              },
+              onVolumeScroll: (delta, anchorX) =>
+                  _handleVolumeScroll(delta, anchorX, viewportWidth),
             ),
           ),
         ),
       ],
     );
+  }
+}
+
+/// Reports the rendered logical width of [SystemTrayArea] via post-frame
+/// callback so [LiquidTaskbarTabStrip] dynamically reserves the exact tray
+/// clearance across all DPI scales, system text sizes, and fonts.
+class _TrayWidthReporter extends SingleChildRenderObjectWidget {
+  const _TrayWidthReporter({
+    required this.onWidthChanged,
+    required super.child,
+  });
+
+  final ValueChanged<double> onWidthChanged;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderTrayWidthReporter(onWidthChanged);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderTrayWidthReporter renderObject,
+  ) {
+    renderObject.onWidthChanged = onWidthChanged;
+  }
+}
+
+class _RenderTrayWidthReporter extends RenderProxyBox {
+  _RenderTrayWidthReporter(this.onWidthChanged);
+
+  ValueChanged<double> onWidthChanged;
+  double? _lastReportedWidth;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final w = size.width;
+    if (_lastReportedWidth == null || (_lastReportedWidth! - w).abs() > 0.5) {
+      _lastReportedWidth = w;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        onWidthChanged(w);
+      });
+    }
   }
 }

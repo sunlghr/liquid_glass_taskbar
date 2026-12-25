@@ -1890,6 +1890,7 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "openSettingsWindow") {
     tooltip_.Hide();
+    fullscreen_hotkey_return_hwnd_ = nullptr;
     OpenSettingsWindow();
     result->Success();
     return;
@@ -2209,6 +2210,7 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "launchNewInstance") {
     tooltip_.Hide();
+    fullscreen_hotkey_return_hwnd_ = nullptr;
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     int64_t target = 0;
     ExtractInt64Arg(args, "hwnd", &target);
@@ -2297,7 +2299,7 @@ void TaskbarShell::HandleMethodCall(
   }
 
   if (method == "clearContextMenuRegion" || method == "clearOverlayPanel") {
-    ClearContextMenuRegion();
+    ClearContextMenuRegion(true);
     result->Success();
     return;
   }
@@ -2461,6 +2463,7 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "interactTrayIcon") {
     tooltip_.Hide();
+    fullscreen_hotkey_return_hwnd_ = nullptr;
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     int64_t icon_id = 0;
     std::string action = "leftClick";
@@ -2834,6 +2837,7 @@ void TaskbarShell::HandleMethodCall(
   }
 
   if (method == "openSearchResult") {
+    fullscreen_hotkey_return_hwnd_ = nullptr;
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     std::string path;
     if (args) {
@@ -2851,6 +2855,7 @@ void TaskbarShell::HandleMethodCall(
   }
 
   if (method == "revealSearchResult") {
+    fullscreen_hotkey_return_hwnd_ = nullptr;
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     std::string path;
     if (args) {
@@ -2874,6 +2879,7 @@ void TaskbarShell::HandleMethodCall(
   }
 
   if (method == "openInEverything") {
+    fullscreen_hotkey_return_hwnd_ = nullptr;
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     std::string query;
     if (args) {
@@ -3625,9 +3631,12 @@ void TaskbarShell::SetOverlayPanelRegion(
 
   if (rect_changed || !snapshot_covers) {
     if (snapshot_covers) {
-      // Existing overlay strip snapshot already covers the new bounds: update
+      // Existing overlay strip already covers the new bounds: update
       // SetWindowRgn immediately with zero recapture, zero GPU texture churn,
-      // and zero UI-thread stalls.
+      // and zero UI-thread stalls, while waking adaptive capture cadence.
+      if (capture_) {
+        capture_->NotifyActivity();
+      }
       pending_overlay_reveal_ = true;
       if (!reveal_waiting_) {
         CommitPendingReveals();
@@ -3660,7 +3669,7 @@ void TaskbarShell::SetOverlayPanelRegion(
   }
 }
 
-void TaskbarShell::ClearContextMenuRegion() {
+void TaskbarShell::ClearContextMenuRegion(bool restore_fullscreen_focus) {
   ClearWindowThumbnails();
   UninstallContextMenuDismissHooks();
   if (self_hwnd_) {
@@ -3685,6 +3694,8 @@ void TaskbarShell::ClearContextMenuRegion() {
   }
   const bool was_open = context_menu_open_;
   const bool had_focus = overlay_allows_focus_;
+  HWND return_hwnd = fullscreen_hotkey_return_hwnd_;
+  fullscreen_hotkey_return_hwnd_ = nullptr;
   context_menu_open_ = false;
   overlay_use_bottom_offset_ = false;
   overlay_allows_focus_ = false;
@@ -3692,6 +3703,7 @@ void TaskbarShell::ClearContextMenuRegion() {
   tray_rightclick_pid_ = 0;
   tray_rightclick_started_ms_ = 0;
   tray_rightclick_repositioned_hwnd_ = nullptr;
+  fullscreen_hotkey_grace_until_ms_ = 0;
   SetRectEmpty(&context_menu_screen_rect_);
 
   if (self_hwnd_ && had_focus) {
@@ -3708,6 +3720,45 @@ void TaskbarShell::ClearContextMenuRegion() {
       capture_->ReleaseOverlaySnapshot();
       capture_->SetOverlayFrozen(false);
     }
+  }
+
+  if (restore_fullscreen_focus && self_hwnd_ &&
+      !shutting_down_.load(std::memory_order_acquire)) {
+    if (return_hwnd && return_hwnd != self_hwnd_ &&
+        GetForegroundWindow() == self_hwnd_ && IsWindow(return_hwnd) &&
+        IsWindowVisible(return_hwnd) && !IsIconic(return_hwnd)) {
+      SetForegroundWindow(return_hwnd);
+      // If UIPI prevented a Medium-IL taskbar from directly calling
+      // SetForegroundWindow() on an elevated fullscreen game, hiding our
+      // foreground HWND lets win32k return focus directly to the game below.
+      if (GetForegroundWindow() == self_hwnd_) {
+        HMONITOR bar_mon =
+            MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTOPRIMARY);
+        HMONITOR ret_mon =
+            MonitorFromWindow(return_hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT frame{};
+        const bool have_frame =
+            SUCCEEDED(DwmGetWindowAttribute(return_hwnd,
+                                            DWMWA_EXTENDED_FRAME_BOUNDS, &frame,
+                                            sizeof(frame))) ||
+            (GetWindowRect(return_hwnd, &frame) != FALSE);
+        if (bar_mon && ret_mon == bar_mon && GetMonitorInfoW(bar_mon, &mi) &&
+            have_frame &&
+            IsWindowFullscreenOnMonitor(return_hwnd, frame, mi.rcMonitor,
+                                        mi.rcWork)) {
+          hidden_for_fullscreen_ = true;
+          tooltip_.Hide();
+          ShowWindow(self_hwnd_, SW_HIDE);
+          if (capture_) {
+            capture_->SetEnabled(false);
+          }
+          return;
+        }
+      }
+    }
+    UpdateFullscreenAutoHide();
   }
 }
 
@@ -3895,6 +3946,9 @@ LRESULT CALLBACK TaskbarShell::ContextMenuKeyProc(int code,
     TaskbarShell* self = active_instance_;
     if (self && self->context_menu_open_ && self->self_hwnd_) {
       const auto* ks = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+      if (ks && ks->dwExtraInfo == kInjectedKeyTag) {
+        return CallNextHookEx(nullptr, code, wparam, lparam);
+      }
       if (ks && ks->vkCode == VK_ESCAPE) {
         // When a focusable popup (Everything Search / Start Menu / WinX) owns
         // foreground focus, let the active IME and Flutter key handler process
@@ -3936,6 +3990,17 @@ void TaskbarShell::OnDismissContextMenuMessage() {
   }
 }
 
+void TaskbarShell::ResetWinKeyTracking() {
+  lwin_down_ = false;
+  rwin_down_ = false;
+  lwin_forwarded_ = false;
+  rwin_forwarded_ = false;
+  win_combo_used_ = false;
+  win_combo_non_mod_ = false;
+  swallowed_combo_vk_ = 0;
+  win_down_tick_ms_ = 0;
+}
+
 void TaskbarShell::InstallGlobalHotkeyHook() {
   if (!global_hotkey_hook_) {
     global_hotkey_hook_ = SetWindowsHookExW(
@@ -3948,9 +4013,7 @@ void TaskbarShell::UninstallGlobalHotkeyHook() {
     UnhookWindowsHookEx(global_hotkey_hook_);
     global_hotkey_hook_ = nullptr;
   }
-  lwin_down_ = false;
-  rwin_down_ = false;
-  win_combo_used_ = false;
+  ResetWinKeyTracking();
 }
 
 LRESULT CALLBACK TaskbarShell::GlobalHotkeyProc(int code,
@@ -3967,67 +4030,220 @@ LRESULT CALLBACK TaskbarShell::GlobalHotkeyProc(int code,
     return CallNextHookEx(nullptr, code, wparam, lparam);
   }
 
-  // Never interfere with keyboard shortcuts during fullscreen games.
-  if (self->hidden_for_fullscreen_) {
-    self->lwin_down_ = false;
-    self->rwin_down_ = false;
-    self->win_combo_used_ = false;
-    return CallNextHookEx(nullptr, code, wparam, lparam);
-  }
-
   const bool is_down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
   const bool is_up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
   const DWORD vk = ks->vkCode;
 
+  auto is_modifier_vk = [](DWORD v) -> bool {
+    return v == VK_SHIFT || v == VK_LSHIFT || v == VK_RSHIFT ||
+           v == VK_CONTROL || v == VK_LCONTROL || v == VK_RCONTROL ||
+           v == VK_MENU || v == VK_LMENU || v == VK_RMENU;
+  };
+
+  // Swallow-on-DOWN strategy for VK_LWIN/VK_RWIN:
+  // - Solo Win and our intercepted combos (Win+X / Win+A / Win+S / Win+L) NEVER
+  //   reach win32k at all (zero SendInput required, immune to game anti-cheat
+  //   LLKHF_INJECTED filtering and RIT timing races).
+  // - Any other system Win combo (Win+D/E/R/Tab/Space/Arrow/Shift+S/etc.)
+  //   atomically replays [VK_LWIN DOWN, vk DOWN] via SendInput and preserves
+  //   the strict invariant: win32k sees Win UP iff win32k saw Win DOWN.
   if (vk == VK_LWIN || vk == VK_RWIN) {
-    if (is_down) {
-      const bool was_down = self->lwin_down_ || self->rwin_down_;
-      if (vk == VK_LWIN) self->lwin_down_ = true;
-      if (vk == VK_RWIN) self->rwin_down_ = true;
-      if (!was_down) {
-        self->win_combo_used_ = false;
-      }
+    const bool any_intercept =
+        self->intercept_start_menu_ || self->intercept_winx_ ||
+        self->intercept_quick_settings_ || self->intercept_search_;
+    if (!any_intercept) {
       return CallNextHookEx(nullptr, code, wparam, lparam);
     }
+
+    if (is_down) {
+      const bool was_down = self->lwin_down_ || self->rwin_down_;
+      self->win_down_tick_ms_ = GetTickCount64();
+      if (!was_down) {
+        self->win_combo_used_ = false;
+        self->win_combo_non_mod_ = false;
+        self->swallowed_combo_vk_ = 0;
+        const bool other_mods_already_down =
+            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (other_mods_already_down) {
+          // Chord initiated with Ctrl/Alt/Shift first (e.g. Ctrl+Win+Left,
+          // Shift+Win+S, Ctrl+Shift+Win+B): forward natively immediately.
+          if (vk == VK_LWIN) {
+            self->lwin_down_ = true;
+            self->lwin_forwarded_ = true;
+          } else {
+            self->rwin_down_ = true;
+            self->rwin_forwarded_ = true;
+          }
+          self->win_combo_used_ = true;
+          return CallNextHookEx(nullptr, code, wparam, lparam);
+        }
+      }
+
+      if (vk == VK_LWIN) self->lwin_down_ = true;
+      if (vk == VK_RWIN) self->rwin_down_ = true;
+
+      if (self->lwin_forwarded_ || self->rwin_forwarded_) {
+        if (vk == VK_LWIN) self->lwin_forwarded_ = true;
+        if (vk == VK_RWIN) self->rwin_forwarded_ = true;
+        return CallNextHookEx(nullptr, code, wparam, lparam);
+      }
+      return 1;
+    }
+
     if (is_up) {
+      const bool this_down =
+          (vk == VK_LWIN) ? self->lwin_down_ : self->rwin_down_;
+      const bool this_forwarded =
+          (vk == VK_LWIN) ? self->lwin_forwarded_ : self->rwin_forwarded_;
       const bool was_solo =
           (self->lwin_down_ || self->rwin_down_) && !self->win_combo_used_;
-      if (vk == VK_LWIN) self->lwin_down_ = false;
-      if (vk == VK_RWIN) self->rwin_down_ = false;
+      const bool mod_only_combo =
+          self->win_combo_used_ && !self->win_combo_non_mod_;
+
+      if (vk == VK_LWIN) {
+        self->lwin_down_ = false;
+        self->lwin_forwarded_ = false;
+      } else {
+        self->rwin_down_ = false;
+        self->rwin_forwarded_ = false;
+      }
       if (!self->lwin_down_ && !self->rwin_down_) {
         self->win_combo_used_ = false;
+        self->win_combo_non_mod_ = false;
+        self->lwin_forwarded_ = false;
+        self->rwin_forwarded_ = false;
+        self->win_down_tick_ms_ = 0;
       }
+
       if (was_solo && self->intercept_start_menu_) {
-        InjectWinSuppressDummyKey();
         PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeyStartMenu, 0);
+        if (!this_forwarded) {
+          return 1;
+        }
+        InjectWinSuppressDummyKey();
+        return CallNextHookEx(nullptr, code, wparam, lparam);
+      }
+
+      if (this_forwarded) {
+        if (mod_only_combo && !self->lwin_forwarded_ && !self->rwin_forwarded_) {
+          InjectWinSuppressDummyKey();
+        }
+        return CallNextHookEx(nullptr, code, wparam, lparam);
+      }
+
+      if (this_down) {
+        return 1;
       }
       return CallNextHookEx(nullptr, code, wparam, lparam);
     }
   }
 
+  if (is_up && self->swallowed_combo_vk_ != 0 &&
+      vk == self->swallowed_combo_vk_) {
+    self->swallowed_combo_vk_ = 0;
+    return 1;
+  }
+
   const bool win_held = self->lwin_down_ || self->rwin_down_;
   if (win_held && is_down) {
-    const bool other_mods =
-        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-        (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
-        (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    // Self-heal if a secure desktop / UAC / mode switch dropped Win KEYUP.
+    if (self->lwin_forwarded_ || self->rwin_forwarded_) {
+      const bool phys_win_down =
+          ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+          ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+      if (!phys_win_down) {
+        self->ResetWinKeyTracking();
+        return CallNextHookEx(nullptr, code, wparam, lparam);
+      }
+    } else if (self->win_down_tick_ms_ != 0 &&
+               (GetTickCount64() - self->win_down_tick_ms_) > 8000) {
+      self->ResetWinKeyTracking();
+      return CallNextHookEx(nullptr, code, wparam, lparam);
+    }
+
+    // Ignore hardware auto-repeat of keys that were ALREADY held before Win was
+    // pressed (e.g., holding W/A/S/D while walking in a game and tapping Win).
+    if (!self->lwin_forwarded_ && !self->rwin_forwarded_ &&
+        (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0) {
+      return CallNextHookEx(nullptr, code, wparam, lparam);
+    }
+
     self->win_combo_used_ = true;
-    if (!other_mods) {
-      if (vk == 'X' && self->intercept_winx_) {
-        InjectWinSuppressDummyKey();
-        PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeyWinX, 0);
+    if (!is_modifier_vk(vk)) {
+      self->win_combo_non_mod_ = true;
+    }
+    if (self->swallowed_combo_vk_ == vk) {
+      self->swallowed_combo_vk_ = 0;
+    }
+
+    if (!self->lwin_forwarded_ && !self->rwin_forwarded_) {
+      const bool other_mods =
+          (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+          (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+          (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+      if (!other_mods) {
+        if (vk == 'X' && self->intercept_winx_) {
+          self->swallowed_combo_vk_ = vk;
+          PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeyWinX, 0);
+          return 1;
+        }
+        if (vk == 'A' && self->intercept_quick_settings_) {
+          self->swallowed_combo_vk_ = vk;
+          PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeyQuickSettings,
+                       0);
+          return 1;
+        }
+        if (vk == 'S' && self->intercept_search_) {
+          self->swallowed_combo_vk_ = vk;
+          PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeySearch, 0);
+          return 1;
+        }
+        if (vk == 'L') {
+          // Synthetic SendInput Win+L is ignored by Winlogon for security;
+          // invoke LockWorkStation() directly on the UI thread instead.
+          self->ResetWinKeyTracking();
+          self->swallowed_combo_vk_ = vk;
+          PostMessageW(self->self_hwnd_, kWmGlobalHotkey,
+                       kHotkeyLockWorkstation, 0);
+          return 1;
+        }
+      }
+
+      // Forward any other system Win combo (Win+D/E/R/Tab/Space/Arrow/Shift+S)
+      // atomically in exact [Win DOWN, vk DOWN] order.
+      const WORD win_vk = self->lwin_down_ ? VK_LWIN : VK_RWIN;
+      INPUT inputs[2] = {};
+      inputs[0].type = INPUT_KEYBOARD;
+      inputs[0].ki.wVk = win_vk;
+      inputs[0].ki.wScan =
+          static_cast<WORD>(MapVirtualKeyW(win_vk, MAPVK_VK_TO_VSC));
+      inputs[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+      inputs[0].ki.dwExtraInfo = kInjectedKeyTag;
+
+      inputs[1].type = INPUT_KEYBOARD;
+      inputs[1].ki.wVk = static_cast<WORD>(vk);
+      inputs[1].ki.wScan = static_cast<WORD>(ks->scanCode);
+      inputs[1].ki.dwFlags =
+          ((ks->flags & LLKHF_EXTENDED) != 0) ? KEYEVENTF_EXTENDEDKEY : 0;
+      inputs[1].ki.dwExtraInfo = kInjectedKeyTag;
+
+      const UINT sent = SendInput(2, inputs, sizeof(INPUT));
+      if (sent == 2) {
+        if (win_vk == VK_LWIN) {
+          self->lwin_forwarded_ = true;
+        } else {
+          self->rwin_forwarded_ = true;
+        }
         return 1;
       }
-      if (vk == 'A' && self->intercept_quick_settings_) {
-        InjectWinSuppressDummyKey();
-        PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeyQuickSettings,
-                     0);
-        return 1;
-      }
-      if (vk == 'S' && self->intercept_search_) {
-        InjectWinSuppressDummyKey();
-        PostMessageW(self->self_hwnd_, kWmGlobalHotkey, kHotkeySearch, 0);
-        return 1;
+      if (sent == 1) {
+        if (win_vk == VK_LWIN) {
+          self->lwin_forwarded_ = true;
+        } else {
+          self->rwin_forwarded_ = true;
+        }
       }
     }
   }
@@ -4035,9 +4251,173 @@ LRESULT CALLBACK TaskbarShell::GlobalHotkeyProc(int code,
   return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
+void TaskbarShell::RevealFromFullscreenForHotkey(WPARAM hotkey_id) {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  HWND fg_before = GetForegroundWindow();
+  HWND return_candidate = nullptr;
+  if (fg_before && fg_before != self_hwnd_ &&
+      GetProcessExeLower(fg_before) != L"startmenuexperiencehost.exe") {
+    return_candidate = fg_before;
+  } else if (last_foreground_hwnd_ && last_foreground_hwnd_ != self_hwnd_ &&
+             GetProcessExeLower(last_foreground_hwnd_) !=
+                 L"startmenuexperiencehost.exe") {
+    return_candidate = last_foreground_hwnd_;
+  }
+  if (return_candidate && IsWindow(return_candidate) &&
+      IsWindowVisible(return_candidate) && !IsIconic(return_candidate)) {
+    fullscreen_hotkey_return_hwnd_ = return_candidate;
+  }
+
+  fullscreen_hotkey_grace_until_ms_ = GetTickCount64() + 1200;
+  hidden_for_fullscreen_ = false;
+
+  // Keep the taskbar in floating capsule mode over fullscreen games/videos and
+  // pull exclusive fullscreen (D3D/Vulkan FSE) windows cleanly back to desktop
+  // composition so our Liquid Glass bar + Start/Search/WinX/Control Center
+  // appear immediately on top with fresh live refraction.
+  UpdateDockState(true, true);
+  LayoutFloatingWindow(false);
+
+  const bool need_activate =
+      (hotkey_id == kHotkeyStartMenu || hotkey_id == kHotkeySearch ||
+       hotkey_id == kHotkeyWinX || hotkey_id == kHotkeyQuickSettings);
+  if (need_activate) {
+    LONG_PTR ex = GetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE);
+    if ((ex & WS_EX_NOACTIVATE) != 0) {
+      SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+    }
+    ShowWindow(self_hwnd_, SW_SHOW);
+    HWND fg = GetForegroundWindow();
+    if (fg != self_hwnd_) {
+      const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+      const DWORD cur_tid = GetCurrentThreadId();
+      const bool attached =
+          (fg_tid != 0 && fg_tid != cur_tid) &&
+          (AttachThreadInput(fg_tid, cur_tid, TRUE) != FALSE);
+      BringWindowToTop(self_hwnd_);
+      SetForegroundWindow(self_hwnd_);
+      if (attached) {
+        AttachThreadInput(fg_tid, cur_tid, FALSE);
+      }
+    }
+  } else {
+    ShowWindow(self_hwnd_, SW_SHOWNOACTIVATE);
+  }
+
+  if (capture_) {
+    capture_->SetEnabled(true);
+    capture_->NotifyTargetWindowShown();
+  }
+  if (tray_proxy_.IsRunning()) {
+    tray_proxy_.EnsureFront();
+  }
+}
+
+void TaskbarShell::OnHijackNativeStartMessage(HWND start_hwnd) {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire) ||
+      !intercept_start_menu_) {
+    return;
+  }
+  if (!start_hwnd || !IsWindow(start_hwnd) || !IsWindowVisible(start_hwnd) ||
+      IsWindowCloaked(start_hwnd)) {
+    return;
+  }
+
+  const ULONGLONG now = GetTickCount64();
+
+  // Preserve the fullscreen game HWND even if the 500 ms fullscreen check timer
+  // happened to unhide self_hwnd_ right as StartMenuExperienceHost opened.
+  if (!fullscreen_hotkey_return_hwnd_ && last_foreground_hwnd_ &&
+      last_foreground_hwnd_ != self_hwnd_ &&
+      IsWindow(last_foreground_hwnd_) &&
+      IsWindowVisible(last_foreground_hwnd_) &&
+      !IsIconic(last_foreground_hwnd_) &&
+      GetProcessExeLower(last_foreground_hwnd_) !=
+          L"startmenuexperiencehost.exe") {
+    HMONITOR bar_mon = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR prev_mon =
+        MonitorFromWindow(last_foreground_hwnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT frame{};
+    const bool have_frame =
+        SUCCEEDED(DwmGetWindowAttribute(last_foreground_hwnd_,
+                                        DWMWA_EXTENDED_FRAME_BOUNDS, &frame,
+                                        sizeof(frame))) ||
+        (GetWindowRect(last_foreground_hwnd_, &frame) != FALSE);
+    if (bar_mon && prev_mon == bar_mon && GetMonitorInfoW(bar_mon, &mi) &&
+        have_frame &&
+        IsWindowFullscreenOnMonitor(last_foreground_hwnd_, frame, mi.rcMonitor,
+                                    mi.rcWork)) {
+      fullscreen_hotkey_return_hwnd_ = last_foreground_hwnd_;
+      fullscreen_hotkey_grace_until_ms_ = now + 1200;
+    }
+  }
+
+  // Take foreground AWAY from StartMenuExperienceHost FIRST (while it is the
+  // Medium-IL/AppContainer foreground window, so SetForegroundWindow succeeds
+  // even when our taskbar is unelevated and the underlying game is elevated!).
+  // Losing foreground naturally dismisses Windows 11 Start Menu cleanly
+  // without ever handing focus back to the elevated game.
+  const bool was_hidden = hidden_for_fullscreen_ || !IsWindowVisible(self_hwnd_);
+  bool cleared_noactivate = false;
+  if (was_hidden) {
+    RevealFromFullscreenForHotkey(kHotkeyStartMenu);
+  } else {
+    LONG_PTR ex = GetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE);
+    if ((ex & WS_EX_NOACTIVATE) != 0) {
+      SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+      cleared_noactivate = true;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg != self_hwnd_) {
+      const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+      const DWORD cur_tid = GetCurrentThreadId();
+      const bool attached =
+          (fg_tid != 0 && fg_tid != cur_tid) &&
+          (AttachThreadInput(fg_tid, cur_tid, TRUE) != FALSE);
+      BringWindowToTop(self_hwnd_);
+      SetForegroundWindow(self_hwnd_);
+      if (attached) {
+        AttachThreadInput(fg_tid, cur_tid, FALSE);
+      }
+    }
+  }
+
+  // Fallback only if StartMenuExperienceHost still holds foreground focus.
+  if (GetForegroundWindow() == start_hwnd && IsWindowVisible(start_hwnd)) {
+    SendKeyStroke(VK_ESCAPE, false);
+    SendKeyStroke(VK_ESCAPE, true);
+  }
+
+  const bool recent_hotkey =
+      (last_start_hotkey_ms_ != 0 && (now - last_start_hotkey_ms_) <= 500);
+  const bool recent_hijack =
+      (last_native_start_hijack_ms_ != 0 &&
+       (now - last_native_start_hijack_ms_) <= 350);
+  if (!recent_hotkey && !recent_hijack && !context_menu_open_) {
+    last_native_start_hijack_ms_ = now;
+    OnGlobalHotkeyMessage(kHotkeyStartMenu);
+  } else if (cleared_noactivate && !overlay_allows_focus_ && !recent_hotkey) {
+    LONG_PTR ex = GetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE);
+    if ((ex & WS_EX_NOACTIVATE) == 0) {
+      SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+    }
+  }
+}
+
 void TaskbarShell::OnGlobalHotkeyMessage(WPARAM hotkey_id) {
-  if (!channel_ || shutting_down_.load(std::memory_order_acquire) ||
-      hidden_for_fullscreen_) {
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (hotkey_id == kHotkeyLockWorkstation) {
+    LockWorkStation();
+    return;
+  }
+  if (!channel_) {
     return;
   }
   std::string name;
@@ -4050,12 +4430,16 @@ void TaskbarShell::OnGlobalHotkeyMessage(WPARAM hotkey_id) {
       break;
     case kHotkeyStartMenu:
       name = "startMenu";
+      last_start_hotkey_ms_ = GetTickCount64();
       break;
     case kHotkeySearch:
       name = "search";
       break;
     default:
       return;
+  }
+  if (hidden_for_fullscreen_ || (self_hwnd_ && !IsWindowVisible(self_hwnd_))) {
+    RevealFromFullscreenForHotkey(hotkey_id);
   }
   flutter::EncodableMap payload;
   payload[flutter::EncodableValue("action")] = flutter::EncodableValue(name);
@@ -4228,6 +4612,7 @@ void TaskbarShell::SetExcludeFromCapture(bool exclude) {
     SetWindowDisplayAffinity(self_hwnd_, WDA_EXCLUDEFROMCAPTURE);
     tooltip_.SetExcludeFromCapture(true);
     if (capture_) {
+      capture_->NotifyGdiAffinityApplied();
       capture_->SetScreenshotFrozen(false);
     }
   }
@@ -4613,12 +4998,67 @@ bool TaskbarShell::IsFullscreenAppActive() const {
   return false;
 }
 
+bool TaskbarShell::IsWindowFullscreenOnMonitor(HWND hwnd,
+                                               const RECT& frame,
+                                               const RECT& rc_monitor,
+                                               const RECT& rc_work) const {
+  if (!hwnd) {
+    return false;
+  }
+  const bool covers_monitor =
+      frame.left <= rc_monitor.left + 2 &&
+      frame.top <= rc_monitor.top + 2 &&
+      frame.right >= rc_monitor.right - 2 &&
+      frame.bottom >= rc_monitor.bottom - 2;
+  if (!covers_monitor) {
+    return false;
+  }
+
+  // When the monitor work area reserves space for the taskbar (default), any
+  // visible app window whose frame spans the entire monitor all the way to
+  // rc_monitor does NOT yield taskbar space (fullscreen games, F11 browsers,
+  // HTML5/player fullscreen videos) and must keep the taskbar floating.
+  const bool has_work_area_margin =
+      (rc_work.bottom < rc_monitor.bottom - 4) ||
+      (rc_work.top > rc_monitor.top + 4) ||
+      (rc_work.left > rc_monitor.left + 4) ||
+      (rc_work.right < rc_monitor.right - 4);
+  if (has_work_area_margin) {
+    return true;
+  }
+
+  // Fallback if Windows native taskbar auto-hide makes rc_work == rc_monitor:
+  // distinguish fullscreen games/players from standard maximized windows.
+  if (IsZoomed(hwnd) == FALSE) {
+    return true;
+  }
+  const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+  const bool has_standard_frame =
+      ((style & WS_CAPTION) == WS_CAPTION) &&
+      ((style & WS_THICKFRAME) == WS_THICKFRAME);
+  if (!has_standard_frame) {
+    return true;
+  }
+  if (hwnd == GetForegroundWindow()) {
+    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+        quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void TaskbarShell::UpdateFullscreenAutoHide() {
   if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
     return;
   }
 
-  const bool fullscreen = IsFullscreenAppActive();
+  const bool overlay_protect =
+      context_menu_open_ || volume_popup_open_ ||
+      (fullscreen_hotkey_grace_until_ms_ != 0 &&
+       GetTickCount64() < fullscreen_hotkey_grace_until_ms_);
+  const bool fullscreen = !overlay_protect && IsFullscreenAppActive();
   if (fullscreen && !hidden_for_fullscreen_) {
     hidden_for_fullscreen_ = true;
     tooltip_.Hide();
@@ -4680,6 +5120,7 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
   const double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
 
   struct ScanCtx {
+    const TaskbarShell* shell;
     HWND self_hwnd;
     HMONITOR bar_mon;
     RECT rc_monitor;
@@ -4689,6 +5130,7 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
   };
 
   ScanCtx ctx{
+      this,
       self_hwnd_,
       bar_mon,
       mi.rcMonitor,
@@ -4732,6 +5174,11 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
         }
 
         const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        // Ignore click-through transparent overlays (FPS counters, dimmers,
+        // screen-recording frames) so they never block docking of real windows.
+        if ((ex & WS_EX_LAYERED) != 0 && (ex & WS_EX_TRANSPARENT) != 0) {
+          return TRUE;
+        }
         const bool is_app_window = (ex & WS_EX_APPWINDOW) != 0;
         if (!is_app_window) {
           if ((ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0) {
@@ -4758,14 +5205,6 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
           return TRUE;
         }
 
-        // 1. Standard maximized window (Win32 / Chromium / Electron / UWP).
-        if (IsZoomed(hwnd) != FALSE) {
-          c->matched_hwnd = hwnd;
-          return FALSE;
-        }
-
-        // 2. Custom frameless maximized window or Windows 11 Snap / Split-Screen
-        //    window whose bottom edge meets the work-area bottom.
         RECT frame{};
         if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
                                          &frame, sizeof(frame)))) {
@@ -4773,6 +5212,25 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
             return TRUE;
           }
         }
+
+        // 0. Fullscreen game / video window covering the full monitor without
+        //    yielding taskbar space: stop Z-order scan immediately (leaving
+        //    matched_hwnd = nullptr) so neither it nor any maximized window
+        //    occluded behind it triggers tiled/docked taskbar mode.
+        if (c->shell->IsWindowFullscreenOnMonitor(
+                hwnd, frame, c->rc_monitor, c->rc_work)) {
+          return FALSE;
+        }
+
+        // 1. Standard maximized window (Win32 / Chromium / Electron / UWP)
+        //    that respects the monitor work area.
+        if (IsZoomed(hwnd) != FALSE) {
+          c->matched_hwnd = hwnd;
+          return FALSE;
+        }
+
+        // 2. Custom frameless maximized window or Windows 11 Snap / Split-Screen
+        //    window whose bottom edge meets the work-area bottom.
         const LONG work_w =
             std::max<LONG>(1, c->rc_work.right - c->rc_work.left);
         const LONG work_h =
@@ -4784,9 +5242,13 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
         }
 
         const int tol = c->snap_tol_px;
+        const LONG bottom_cap =
+            (c->rc_work.bottom < c->rc_monitor.bottom - 4)
+                ? (c->rc_work.bottom + tol)
+                : (c->rc_monitor.bottom + tol);
         const bool touches_bottom =
             frame.bottom >= c->rc_work.bottom - tol &&
-            frame.bottom <= c->rc_monitor.bottom + tol;
+            frame.bottom <= bottom_cap;
         if (!touches_bottom) {
           return TRUE;
         }
@@ -4852,8 +5314,9 @@ void TaskbarShell::UpdateDockState(bool immediate, bool force_emit) {
       dock_on_maximize_ && IsAnyWindowMaximizedOrSnappedOnBarMonitor(&trigger);
   tracked_dock_trigger_hwnd_ = trigger;
 
+  const bool effective_immediate = immediate || hidden_for_fullscreen_;
   const bool changed = (next_docked != is_docked_);
-  if (immediate && dock_morph_active_) {
+  if (effective_immediate && dock_morph_active_) {
     dock_morph_active_ = false;
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
     RefreshWindowRegion(false, false);
@@ -4870,13 +5333,13 @@ void TaskbarShell::UpdateDockState(bool immediate, bool force_emit) {
     LayoutFloatingWindow(false);
   }
 
-  if (changed && !immediate) {
+  if (changed && !effective_immediate) {
     // Open the union bottom HRGN right away so the very first animation frame
     // in Flutter is never clipped while expanding from floating to docked.
     dock_morph_active_ = true;
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
     SetTimer(self_hwnd_, kDockMorphFallbackTimerId, 700, nullptr);
-  } else if (immediate) {
+  } else if (effective_immediate) {
     dock_morph_active_ = false;
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
   }
@@ -4885,7 +5348,7 @@ void TaskbarShell::UpdateDockState(bool immediate, bool force_emit) {
   if (capture_) {
     capture_->NotifyActivity();
   }
-  EmitDockState(immediate);
+  EmitDockState(effective_immediate);
 }
 
 void TaskbarShell::SetDockMorphActive(bool active) {
@@ -6966,6 +7429,7 @@ std::wstring ExtractParentDir(const std::wstring& path) {
 }  // namespace
 
 void TaskbarShell::ActivateOrMinimizeWindow(int64_t hwnd_val) {
+  fullscreen_hotkey_return_hwnd_ = nullptr;
   HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
   if (!target || !IsWindow(target)) {
     return;
@@ -7003,6 +7467,7 @@ void TaskbarShell::CloseTargetWindow(int64_t hwnd_val) {
 }
 
 void TaskbarShell::ActivateWindowOnly(int64_t hwnd_val) {
+  fullscreen_hotkey_return_hwnd_ = nullptr;
   HWND target = reinterpret_cast<HWND>(static_cast<intptr_t>(hwnd_val));
   if (!target || !IsWindow(target)) {
     return;
@@ -9029,6 +9494,9 @@ void TaskbarShell::UpdatePowerPauseState() {
 
 void TaskbarShell::OnSessionLockChanged(bool locked) {
   session_locked_ = locked;
+  if (locked) {
+    ResetWinKeyTracking();
+  }
   UpdatePowerPauseState();
   if (!locked && tray_proxy_.IsRunning()) {
     tray_proxy_.EnsureFront();
@@ -9037,6 +9505,9 @@ void TaskbarShell::OnSessionLockChanged(bool locked) {
 
 void TaskbarShell::OnDisplayStateChanged(bool display_on) {
   display_off_ = !display_on;
+  if (!display_on) {
+    ResetWinKeyTracking();
+  }
   UpdatePowerPauseState();
   if (display_on && tray_proxy_.IsRunning()) {
     tray_proxy_.EnsureFront();
@@ -9193,17 +9664,27 @@ void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
   }
 
   if (event == EVENT_SYSTEM_FOREGROUND) {
-    if (hwnd && hwnd != self->self_hwnd_) {
+    const std::wstring exe =
+        (hwnd && hwnd != self->self_hwnd_) ? GetProcessExeLower(hwnd) : L"";
+    const bool is_native_start = (exe == L"startmenuexperiencehost.exe");
+    if (hwnd && hwnd != self->self_hwnd_ && !is_native_start) {
       self->last_foreground_hwnd_ = hwnd;
     }
     if (self->dock_on_maximize_) {
       self->ScheduleDockCheck(25);
     }
-    // Also lift Start Menu above our floating taskbar when triggered via the
-    // physical Windows key on the keyboard.
-    if (self->align_system_flyouts_ && self->pending_flyout_action_.empty()) {
-      const std::wstring exe = GetProcessExeLower(hwnd);
-      if (exe == L"startmenuexperiencehost.exe") {
+    if (is_native_start) {
+      if (self->intercept_start_menu_ &&
+          self->pending_flyout_action_ != "start") {
+        RECT wr{};
+        if (IsWindowVisible(hwnd) && !IsWindowCloaked(hwnd) &&
+            GetWindowRect(hwnd, &wr) && (wr.right - wr.left) >= 200 &&
+            (wr.bottom - wr.top) >= 200) {
+          PostMessageW(self->self_hwnd_, kWmHijackNativeStart, 0,
+                       reinterpret_cast<LPARAM>(hwnd));
+        }
+      } else if (self->align_system_flyouts_ &&
+                 self->pending_flyout_action_.empty()) {
         int center_x = 0;
         int bar_top_y = 0;
         if (self->ClientLogicalToScreen(self->monitor_width_logical_ * 0.5,

@@ -18,16 +18,30 @@
 namespace {
 
 // Adaptive live capture pacing:
-// - Active user interaction / recent window changes: 20 FPS (50 ms)
-// - Continuous live wallpaper while user is idle (>= 5s): 12.5 FPS (80 ms)
-// - Static pixels for >= 8 ticks (~0.5s): 6.7 FPS (150 ms)
-// - Static pixels for >= 20 ticks (~2.2s): 4 FPS (250 ms)
+// - Bottom bar:
+//   - Active user interaction / recent window changes: 20 FPS (50 ms)
+//   - Continuous live wallpaper while user is idle (>= 5s): 12.5 FPS (80 ms)
+//   - Static pixels for >= 8 ticks (~0.5s): 6.7 FPS (150 ms)
+//   - Static pixels for >= 20 ticks (~2.2s): 4 FPS (250 ms)
+// - Active popup/preview overlay (Magnification mode with dedicated overlay_mag_):
+//   - Small/medium (<= 500k px): 20 FPS active (50 ms) / 15 FPS ambient (66 ms)
+//   - Large (> 500k px, e.g. Start Menu / Search / 2K-4K preview strip):
+//     15 FPS active (66 ms) / 12 FPS ambient (83 ms)
+//   - Static backoff: 6.7 FPS (150 ms) -> 4 FPS (250 ms), pixel-diff skips uploads
+//   - Open spring grace window (240 ms) preserves full-FPS bloom before live ticks
 constexpr auto kActiveCaptureInterval = std::chrono::milliseconds(50);
 constexpr auto kAmbientWallpaperInterval = std::chrono::milliseconds(80);
+constexpr auto kSmallOverlayAmbientInterval = std::chrono::milliseconds(66);
+constexpr auto kLargeOverlayActiveInterval = std::chrono::milliseconds(66);
+constexpr auto kLargeOverlayAmbientInterval = std::chrono::milliseconds(83);
 constexpr auto kSlowStaticInterval = std::chrono::milliseconds(150);
 constexpr auto kDeepIdleInterval = std::chrono::milliseconds(250);
 constexpr auto kPausedSleepInterval = std::chrono::milliseconds(160);
+constexpr auto kOverlayFailureBackoffInterval = std::chrono::milliseconds(120);
 constexpr uint64_t kActiveInteractionWindowMs = 5000;
+constexpr uint64_t kOverlayOpenGraceMs = 240;
+constexpr uint64_t kGdiAffinityGraceMs = 200;
+constexpr int64_t kLargeOverlayPixelThreshold = 500000;
 
 constexpr wchar_t kMagHostWindowClass[] = L"LiquidGlassMagHostWindow";
 constexpr int kMagMaxFilterWindows = 25;
@@ -439,6 +453,12 @@ void DesktopCapture::SetBackendFallbackNotify(HWND hwnd, UINT msg) {
   fallback_notify_msg_.store(msg, std::memory_order_release);
 }
 
+void DesktopCapture::NotifyGdiAffinityApplied() {
+  gdi_affinity_grace_until_ms_.store(0, std::memory_order_release);
+  activity_wake_.store(true, std::memory_order_release);
+  wake_cv_.notify_one();
+}
+
 void DesktopCapture::SetExcludedWindows(const std::vector<HWND>& hwnds) {
   uint64_t target_epoch = 0;
   {
@@ -534,6 +554,12 @@ bool DesktopCapture::Start(FlutterDesktopTextureRegistrarRef registrar,
   first_frame_rendered_.store(false, std::memory_order_release);
   retry_mag_requested_.store(false, std::memory_order_release);
   target_shown_since_ms_.store(0, std::memory_order_release);
+  overlay_active_.store(false, std::memory_order_release);
+  overlay_trim_requested_.store(false, std::memory_order_release);
+  activity_wake_.store(false, std::memory_order_release);
+  gdi_affinity_grace_until_ms_.store(0, std::memory_order_release);
+  unchanged_streak_.store(0, std::memory_order_release);
+  overlay_unchanged_streak_.store(0, std::memory_order_release);
 
   {
     std::lock_guard<std::mutex> lock(geom_mutex_);
@@ -541,7 +567,10 @@ bool DesktopCapture::Start(FlutterDesktopTextureRegistrarRef registrar,
     excluded_hwnds_.push_back(target_hwnd_);
     filter_requested_epoch_ = 0;
     filter_applied_epoch_ = 0;
+    overlay_session_epoch_ = 0;
     overlay_req_ = {};
+    overlay_live_ = {};
+    overlay_live_dirty_ = false;
   }
   {
     std::lock_guard<std::mutex> lock(init_mutex_);
@@ -634,10 +663,16 @@ void DesktopCapture::Stop() {
   }
   {
     std::lock_guard<std::mutex> lock(geom_mutex_);
+    ++overlay_session_epoch_;
     overlay_req_.pending = false;
     overlay_req_.completed = true;
     overlay_req_.result_generation = 0;
+    overlay_live_ = {};
+    overlay_live_dirty_ = false;
   }
+  overlay_active_.store(false, std::memory_order_release);
+  overlay_trim_requested_.store(false, std::memory_order_release);
+  gdi_affinity_grace_until_ms_.store(0, std::memory_order_release);
   wake_cv_.notify_all();
   overlay_req_cv_.notify_all();
   filter_applied_cv_.notify_all();
@@ -654,6 +689,10 @@ void DesktopCapture::Stop() {
       slot.reset();
     }
     last_published_bar_frame_.reset();
+    for (auto& slot : overlay_ring_) {
+      slot.reset();
+    }
+    last_published_overlay_frame_.reset();
   }
 
   if (bar_state_) {
@@ -699,6 +738,7 @@ void DesktopCapture::UpdateCaptureRect(const RECT& client_screen_rect) {
   BarCaptureGeometry geom = ComputeBarGeometry(client_screen_rect, bar_h);
   {
     std::lock_guard<std::mutex> lock(geom_mutex_);
+    const RECT prev_client = target_client_rect_;
     target_client_rect_ = client_screen_rect;
     current_metrics_.texture_id = texture_id_;
     current_metrics_.capture_width =
@@ -711,8 +751,53 @@ void DesktopCapture::UpdateCaptureRect(const RECT& client_screen_rect) {
     current_metrics_.margin_bottom = geom.margin_bottom;
     current_metrics_.overlay_texture_id = overlay_texture_id_;
     geometry_dirty_ = true;
+
+    // Keep live overlay capture strictly aligned if the taskbar window moves
+    // or resizes while a popup is open. Ignore no-op updates (same rect).
+    if (overlay_live_.active && !EqualRect(&prev_client, &client_screen_rect)) {
+      const LONG prev_w = prev_client.right - prev_client.left;
+      const LONG prev_h = prev_client.bottom - prev_client.top;
+      const LONG next_w = client_screen_rect.right - client_screen_rect.left;
+      const LONG next_h = client_screen_rect.bottom - client_screen_rect.top;
+      if (prev_w == next_w && prev_h == next_h) {
+        const LONG dx = client_screen_rect.left - prev_client.left;
+        const LONG dy = client_screen_rect.top - prev_client.top;
+        const LONG cap_w =
+            overlay_live_.screen_cap.right - overlay_live_.screen_cap.left;
+        const LONG cap_h =
+            overlay_live_.screen_cap.bottom - overlay_live_.screen_cap.top;
+        RECT shifted{
+            overlay_live_.screen_cap.left + dx,
+            overlay_live_.screen_cap.top + dy,
+            overlay_live_.screen_cap.right + dx,
+            overlay_live_.screen_cap.bottom + dy,
+        };
+        shifted.left = std::clamp(shifted.left, geom.monitor_rect.left,
+                                  geom.monitor_rect.right);
+        shifted.right = std::clamp(shifted.right, shifted.left,
+                                   geom.monitor_rect.right);
+        shifted.top = std::clamp(shifted.top, geom.monitor_rect.top,
+                                 geom.monitor_rect.bottom);
+        shifted.bottom = std::clamp(shifted.bottom, shifted.top,
+                                    geom.monitor_rect.bottom);
+        if ((shifted.right - shifted.left) == cap_w &&
+            (shifted.bottom - shifted.top) == cap_h) {
+          overlay_live_.screen_cap = shifted;
+          overlay_live_.monitor_rect = geom.monitor_rect;
+          overlay_live_.client_rect = client_screen_rect;
+          overlay_live_dirty_ = true;
+        } else {
+          // Clamping changed dimensions; pause until TaskbarShell re-syncs.
+          overlay_live_.active = false;
+        }
+      } else {
+        // DPI or resolution resize changed client dimensions; pause live ticks.
+        overlay_live_.active = false;
+      }
+    }
   }
   unchanged_streak_.store(0, std::memory_order_release);
+  overlay_unchanged_streak_.store(0, std::memory_order_release);
   last_activity_ms_.store(GetTickCount64(), std::memory_order_release);
   wake_cv_.notify_one();
 }
@@ -754,8 +839,12 @@ void DesktopCapture::SetEnabled(bool enabled) {
     {
       std::lock_guard<std::mutex> lock(geom_mutex_);
       geometry_dirty_ = true;
+      if (overlay_live_.active) {
+        overlay_live_dirty_ = true;
+      }
     }
     unchanged_streak_.store(0, std::memory_order_release);
+    overlay_unchanged_streak_.store(0, std::memory_order_release);
     wake_cv_.notify_one();
   }
 }
@@ -766,8 +855,12 @@ void DesktopCapture::SetPowerPaused(bool paused) {
     {
       std::lock_guard<std::mutex> lock(geom_mutex_);
       geometry_dirty_ = true;
+      if (overlay_live_.active) {
+        overlay_live_dirty_ = true;
+      }
     }
     unchanged_streak_.store(0, std::memory_order_release);
+    overlay_unchanged_streak_.store(0, std::memory_order_release);
     wake_cv_.notify_one();
   } else if (paused && !prev) {
     wake_cv_.notify_one();
@@ -776,34 +869,47 @@ void DesktopCapture::SetPowerPaused(bool paused) {
 
 void DesktopCapture::NotifyActivity() {
   last_activity_ms_.store(GetTickCount64(), std::memory_order_release);
-  if (unchanged_streak_.exchange(0, std::memory_order_acq_rel) >= 8) {
+  const int prev_bar = unchanged_streak_.exchange(0, std::memory_order_acq_rel);
+  const int prev_ov =
+      overlay_unchanged_streak_.exchange(0, std::memory_order_acq_rel);
+  if (prev_bar >= 8 || prev_ov >= 8) {
+    activity_wake_.store(true, std::memory_order_release);
     wake_cv_.notify_one();
   }
 }
 
 void DesktopCapture::SetOverlayFrozen(bool frozen) {
   const bool prev =
-      overlay_frozen_.exchange(frozen, std::memory_order_acq_rel);
-  if (!frozen && prev &&
-      !screenshot_frozen_.load(std::memory_order_acquire)) {
+      overlay_active_.exchange(frozen, std::memory_order_acq_rel);
+  if (!frozen) {
     {
       std::lock_guard<std::mutex> lock(geom_mutex_);
-      geometry_dirty_ = true;
+      overlay_live_.active = false;
+      overlay_live_dirty_ = false;
+      if (prev && !screenshot_frozen_.load(std::memory_order_acquire)) {
+        geometry_dirty_ = true;
+      }
     }
-    unchanged_streak_.store(0, std::memory_order_release);
-    wake_cv_.notify_one();
+    if (prev && !screenshot_frozen_.load(std::memory_order_acquire)) {
+      unchanged_streak_.store(0, std::memory_order_release);
+      wake_cv_.notify_one();
+    }
   }
 }
 
 void DesktopCapture::SetScreenshotFrozen(bool frozen) {
   const bool prev =
       screenshot_frozen_.exchange(frozen, std::memory_order_acq_rel);
-  if (!frozen && prev && !overlay_frozen_.load(std::memory_order_acquire)) {
+  if (!frozen && prev) {
     {
       std::lock_guard<std::mutex> lock(geom_mutex_);
       geometry_dirty_ = true;
+      if (overlay_live_.active) {
+        overlay_live_dirty_ = true;
+      }
     }
     unchanged_streak_.store(0, std::memory_order_release);
+    overlay_unchanged_streak_.store(0, std::memory_order_release);
     wake_cv_.notify_one();
   }
 }
@@ -878,65 +984,78 @@ void DesktopCapture::CaptureFullSnapshotAndScreenshotFreeze() {
 }
 
 uint64_t DesktopCapture::PublishOverlayViaGdi(const RECT& screen_cap,
-                                              const RECT& client_rect) {
+                                              const RECT& client_rect,
+                                              uint64_t expected_epoch) {
   const int width = screen_cap.right - screen_cap.left;
   const int height = screen_cap.bottom - screen_cap.top;
   if (width <= 0 || height <= 0 || width > 8192 || height > 4096) {
     return 0;
   }
 
-  std::lock_guard<std::mutex> cap_lock(capture_mutex_);
-  if (shutting_down_.load(std::memory_order_acquire) ||
-      !overlay_dib_.Ensure(width, height)) {
-    return 0;
-  }
-
-  HDC screen_dc = GetDC(nullptr);
-  if (!screen_dc) {
-    return 0;
-  }
-  const BOOL blt_ok =
-      BitBlt(overlay_dib_.mem_dc, 0, 0, width, height, screen_dc,
-             screen_cap.left, screen_cap.top, SRCCOPY);
-  ReleaseDC(nullptr, screen_dc);
-  if (!blt_ok || !overlay_dib_.bits) {
-    return 0;
-  }
-
-  const size_t pixel_count = static_cast<size_t>(width) * height;
-  const uint64_t gen =
-      next_overlay_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-  auto frame = std::make_shared<FrameBuffer>();
-  frame->width = static_cast<size_t>(width);
-  frame->height = static_cast<size_t>(height);
-  frame->pixels.resize(pixel_count * 4u);
-  SwizzleBgraToRgbaAndDiff(static_cast<const uint32_t*>(overlay_dib_.bits),
-                           reinterpret_cast<uint32_t*>(frame->pixels.data()),
-                           nullptr, pixel_count);
-  frame->generation = gen;
-
+  std::shared_ptr<FrameBuffer> frame;
   {
+    std::lock_guard<std::mutex> cap_lock(capture_mutex_);
+    if (shutting_down_.load(std::memory_order_acquire) ||
+        !overlay_dib_.Ensure(width, height)) {
+      return 0;
+    }
+
+    HDC screen_dc = GetDC(nullptr);
+    if (!screen_dc) {
+      return 0;
+    }
+    const BOOL blt_ok =
+        BitBlt(overlay_dib_.mem_dc, 0, 0, width, height, screen_dc,
+               screen_cap.left, screen_cap.top, SRCCOPY);
+    ReleaseDC(nullptr, screen_dc);
+    if (!blt_ok || !overlay_dib_.bits) {
+      return 0;
+    }
+
+    const size_t pixel_count = static_cast<size_t>(width) * height;
+    frame = std::make_shared<FrameBuffer>();
+    frame->width = static_cast<size_t>(width);
+    frame->height = static_cast<size_t>(height);
+    frame->pixels.resize(pixel_count * 4u);
+    SwizzleBgraToRgbaAndDiff(static_cast<const uint32_t*>(overlay_dib_.bits),
+                             reinterpret_cast<uint32_t*>(frame->pixels.data()),
+                             nullptr, pixel_count);
+  }
+
+  uint64_t gen = 0;
+  bool published = false;
+  {
+    // Strict lock ordering: geom_mutex_ (outer) -> overlay_state_->mutex (inner).
     std::lock_guard<std::mutex> lock(geom_mutex_);
+    if (expected_epoch != 0 && expected_epoch != overlay_session_epoch_) {
+      return 0;
+    }
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      return 0;
+    }
+    gen = next_overlay_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    frame->generation = gen;
     current_metrics_.overlay_texture_id = overlay_texture_id_;
     current_metrics_.overlay_origin_x = screen_cap.left - client_rect.left;
     current_metrics_.overlay_origin_y = screen_cap.top - client_rect.top;
     current_metrics_.overlay_width = width;
     current_metrics_.overlay_height = height;
-  }
 
-  {
-    std::lock_guard<std::mutex> lock(overlay_state_->mutex);
-    if (overlay_state_->alive &&
-        !overlay_state_->shutting_down.load(std::memory_order_acquire)) {
-      overlay_state_->latest_frame = std::move(frame);
+    if (overlay_state_) {
+      std::lock_guard<std::mutex> state_lock(overlay_state_->mutex);
+      if (overlay_state_->alive &&
+          !overlay_state_->shutting_down.load(std::memory_order_acquire)) {
+        overlay_state_->latest_frame = std::move(frame);
+        published = true;
+      }
     }
   }
-  if (registrar_ && overlay_texture_id_ >= 0 &&
+  if (published && registrar_ && overlay_texture_id_ >= 0 &&
       !shutting_down_.load(std::memory_order_acquire)) {
     FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
         registrar_, overlay_texture_id_);
   }
-  return gen;
+  return published ? gen : 0;
 }
 
 uint64_t DesktopCapture::CaptureOverlaySnapshotAndFreeze(
@@ -948,8 +1067,13 @@ uint64_t DesktopCapture::CaptureOverlaySnapshotAndFreeze(
     return 0;
   }
 
-  // Freeze the background live bar loop while an overlay is open.
-  overlay_frozen_.store(true, std::memory_order_release);
+  // Mark an overlay as open. In Magnification mode with a dedicated
+  // overlay_mag_ channel, both the bottom bar and this overlay keep refreshing
+  // live; in GDI fallback mode, the bottom bar freezes automatically.
+  overlay_active_.store(true, std::memory_order_release);
+  overlay_trim_requested_.store(false, std::memory_order_release);
+  overlay_unchanged_streak_.store(0, std::memory_order_release);
+  last_activity_ms_.store(GetTickCount64(), std::memory_order_release);
 
   RECT client_rect{};
   {
@@ -1035,15 +1159,27 @@ uint64_t DesktopCapture::CaptureOverlaySnapshotAndFreeze(
     return 0;
   }
 
-  // In Magnification mode, dispatch the snapshot to the Magnifier worker thread
-  // (~4 ms) so self_hwnd_ (WDA_NONE) is cleanly excluded by DWM without risking
-  // cross-thread Magnification API calls.
+  uint64_t req_epoch = 0;
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    req_epoch = ++overlay_session_epoch_;
+    overlay_live_.active = false;
+    overlay_live_dirty_ = false;
+  }
+
+  // In Magnification mode, dispatch the initial frame to the Magnifier worker
+  // thread (~4 ms) so self_hwnd_ (WDA_NONE) is cleanly excluded by DWM without
+  // cross-thread Magnification API calls, then keep it refreshing live.
   if (using_magnification_.load(std::memory_order_acquire) &&
       std::this_thread::get_id() != worker_thread_.get_id()) {
     std::unique_lock<std::mutex> lock(geom_mutex_);
+    if (req_epoch != overlay_session_epoch_) {
+      return 0;
+    }
     overlay_req_.screen_cap = screen_cap;
     overlay_req_.monitor_rect = mon_rect;
     overlay_req_.client_rect = client_rect;
+    overlay_req_.epoch = req_epoch;
     overlay_req_.pending = true;
     overlay_req_.completed = false;
     overlay_req_.result_generation = 0;
@@ -1065,7 +1201,7 @@ uint64_t DesktopCapture::CaptureOverlaySnapshotAndFreeze(
     overlay_req_.pending = false;
   }
 
-  return PublishOverlayViaGdi(screen_cap, client_rect);
+  return PublishOverlayViaGdi(screen_cap, client_rect, req_epoch);
 }
 
 bool DesktopCapture::OverlaySnapshotCovers(
@@ -1134,7 +1270,7 @@ bool DesktopCapture::OverlaySnapshotCovers(
          have_b >= need_b;
 }
 
-void DesktopCapture::PublishOverlayPlaceholder() {
+void DesktopCapture::PublishOverlayPlaceholderLocked() {
   if (!overlay_state_) return;
   auto tiny = std::make_shared<FrameBuffer>();
   tiny->width = 1;
@@ -1142,13 +1278,16 @@ void DesktopCapture::PublishOverlayPlaceholder() {
   tiny->pixels.assign(4u, 0);
   tiny->generation =
       next_overlay_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-  {
-    std::lock_guard<std::mutex> lock(overlay_state_->mutex);
-    if (overlay_state_->alive &&
-        !overlay_state_->shutting_down.load(std::memory_order_acquire)) {
-      overlay_state_->latest_frame = std::move(tiny);
-    }
+  std::lock_guard<std::mutex> lock(overlay_state_->mutex);
+  if (overlay_state_->alive &&
+      !overlay_state_->shutting_down.load(std::memory_order_acquire)) {
+    overlay_state_->latest_frame = std::move(tiny);
   }
+}
+
+void DesktopCapture::PublishOverlayPlaceholder() {
+  if (!overlay_state_) return;
+  PublishOverlayPlaceholderLocked();
   if (registrar_ && overlay_texture_id_ >= 0 &&
       !shutting_down_.load(std::memory_order_acquire)) {
     FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
@@ -1156,21 +1295,43 @@ void DesktopCapture::PublishOverlayPlaceholder() {
   }
 }
 
-void DesktopCapture::ReleaseOverlaySnapshot() {
-  {
-    std::lock_guard<std::mutex> cap_lock(capture_mutex_);
-    overlay_dib_.Release();
+void DesktopCapture::ReleaseOverlayBuffersOnWorker() {
+  for (auto& slot : overlay_ring_) {
+    slot.reset();
   }
+  last_published_overlay_frame_.reset();
+  std::lock_guard<std::mutex> cap_lock(capture_mutex_);
+  overlay_dib_.Release();
+}
+
+void DesktopCapture::ReleaseOverlaySnapshot() {
+  bool should_notify_texture = false;
   {
+    // Atomically invalidate any in-flight live overlay tick (epoch bump) and
+    // swap in the 1x1 placeholder under geom_mutex_ -> overlay_state_->mutex
+    // so an in-flight worker frame can never overwrite the placeholder.
+    // Heavy buffer reclamation runs asynchronously on worker_thread_ so the UI
+    // thread never stalls on MagSetWindowSource / capture_mutex_.
     std::lock_guard<std::mutex> lock(geom_mutex_);
+    ++overlay_session_epoch_;
+    overlay_live_.active = false;
+    overlay_live_dirty_ = false;
     current_metrics_.overlay_origin_x = 0;
     current_metrics_.overlay_origin_y = 0;
     current_metrics_.overlay_width = 0;
     current_metrics_.overlay_height = 0;
+    if (!shutting_down_.load(std::memory_order_acquire)) {
+      PublishOverlayPlaceholderLocked();
+      should_notify_texture = (registrar_ && overlay_texture_id_ >= 0);
+    }
   }
-  if (!shutting_down_.load(std::memory_order_acquire)) {
-    PublishOverlayPlaceholder();
+  overlay_active_.store(false, std::memory_order_release);
+  overlay_trim_requested_.store(true, std::memory_order_release);
+  if (should_notify_texture) {
+    FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+        registrar_, overlay_texture_id_);
   }
+  wake_cv_.notify_one();
 }
 
 BackdropCaptureMetrics DesktopCapture::GetMetrics() const {
@@ -1237,6 +1398,29 @@ DesktopCapture::AcquireBarFrameBuffer(size_t byte_count) {
   fresh->pixels.resize(byte_count);
   for (auto& slot : bar_ring_) {
     if (!slot || (slot.use_count() == 1 && slot != last_published_bar_frame_)) {
+      slot = fresh;
+      break;
+    }
+  }
+  return fresh;
+}
+
+std::shared_ptr<DesktopCapture::FrameBuffer>
+DesktopCapture::AcquireOverlayFrameBuffer(size_t byte_count) {
+  for (auto& slot : overlay_ring_) {
+    if (slot && slot.use_count() == 1 &&
+        slot != last_published_overlay_frame_) {
+      if (slot->pixels.size() != byte_count) {
+        slot->pixels.resize(byte_count);
+      }
+      return slot;
+    }
+  }
+  auto fresh = std::make_shared<FrameBuffer>();
+  fresh->pixels.resize(byte_count);
+  for (auto& slot : overlay_ring_) {
+    if (!slot ||
+        (slot.use_count() == 1 && slot != last_published_overlay_frame_)) {
       slot = fresh;
       break;
     }
@@ -1761,7 +1945,6 @@ bool DesktopCapture::CaptureRectViaMagOnWorker(MagChannel& channel,
   }
 
   channel.has_captured_once = true;
-  mag_consecutive_failures_ = 0;
   if (out_changed) {
     *out_changed = sink.changed;
   }
@@ -1840,10 +2023,18 @@ void DesktopCapture::ShutdownMagnificationOnWorker() {
   mag_leak_suspect_count_ = 0;
   mag_verify_after_ms_.store(0, std::memory_order_release);
   mag_consecutive_failures_ = 0;
+  overlay_mag_consecutive_failures_ = 0;
   mag_api_.Unload();
 }
 
 void DesktopCapture::DegradeToGdiOnWorker() {
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    overlay_live_.active = false;
+    overlay_live_dirty_ = false;
+  }
+  gdi_affinity_grace_until_ms_.store(GetTickCount64() + kGdiAffinityGraceMs,
+                                     std::memory_order_release);
   const bool was_mag =
       using_magnification_.exchange(false, std::memory_order_acq_rel);
   ShutdownMagnificationOnWorker();
@@ -1876,26 +2067,51 @@ void DesktopCapture::HandleMagFailureOnWorker() {
   }
 }
 
+void DesktopCapture::HandleOverlayMagFailureOnWorker() {
+  ++overlay_mag_consecutive_failures_;
+  if (overlay_mag_consecutive_failures_ == 3) {
+    // Recover ONLY the overlay Magnifier control without disturbing bar_mag_.
+    if (overlay_mag_.host_hwnd && IsWindow(overlay_mag_.host_hwnd)) {
+      if (RecreateMagControlOnWorker(overlay_mag_,
+                                     std::max(64, overlay_mag_.host_w),
+                                     std::max(64, overlay_mag_.host_h))) {
+        ApplyMagFilterListOnWorker(false, mag_include_children_);
+      }
+    }
+  } else if (overlay_mag_consecutive_failures_ >= 5) {
+    process_elevation::LogRelaunchEvent(
+        "[Mag] overlay live capture paused after repeated failures; keeping last clean frame");
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    overlay_live_.active = false;
+    overlay_live_dirty_ = false;
+  }
+}
+
 void DesktopCapture::ProcessOverlayRequestOnWorker(OverlayCaptureRequest& req) {
   const int width = req.screen_cap.right - req.screen_cap.left;
   const int height = req.screen_cap.bottom - req.screen_cap.top;
   uint64_t gen = 0;
 
-  if (width > 0 && height > 0 && width <= 8192 && height <= 4096 &&
-      overlay_state_ && overlay_texture_id_ >= 0 &&
+  bool stale_request = false;
+  {
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    stale_request = (req.epoch != 0 && req.epoch != overlay_session_epoch_);
+  }
+
+  if (!stale_request && width > 0 && height > 0 && width <= 8192 &&
+      height <= 4096 && overlay_state_ && overlay_texture_id_ >= 0 &&
       !shutting_down_.load(std::memory_order_acquire)) {
     if (using_magnification_.load(std::memory_order_acquire)) {
       const size_t pixel_count =
           static_cast<size_t>(width) * static_cast<size_t>(height);
-      auto frame = std::make_shared<FrameBuffer>();
+      const size_t byte_count = pixel_count * 4u;
+      auto frame = AcquireOverlayFrameBuffer(byte_count);
       frame->width = static_cast<size_t>(width);
       frame->height = static_cast<size_t>(height);
-      frame->pixels.resize(pixel_count * 4u);
 
-      MagChannel& ov_channel =
-          (overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd))
-              ? overlay_mag_
-              : bar_mag_;
+      bool used_dedicated_ov =
+          (overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd));
+      MagChannel& ov_channel = used_dedicated_ov ? overlay_mag_ : bar_mag_;
       bool dummy_changed = false;
       bool ok = CaptureRectViaMagOnWorker(
           ov_channel, req.monitor_rect, req.screen_cap,
@@ -1903,47 +2119,87 @@ void DesktopCapture::ProcessOverlayRequestOnWorker(OverlayCaptureRequest& req) {
           &dummy_changed);
       if (!ok) {
         // Retry once after rebuilding the Magnifier control at target size.
-        MagChannel& retry_channel =
-            (overlay_mag_.host_hwnd && IsWindow(overlay_mag_.host_hwnd))
-                ? overlay_mag_
-                : bar_mag_;
+        const bool can_rebuild_ov =
+            (overlay_mag_.host_hwnd && IsWindow(overlay_mag_.host_hwnd));
+        MagChannel& retry_channel = can_rebuild_ov ? overlay_mag_ : bar_mag_;
         if (RecreateMagControlOnWorker(retry_channel, width, height) &&
             ApplyMagFilterListOnWorker(false, mag_include_children_)) {
+          used_dedicated_ov =
+              (overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd));
           MagChannel& active_channel =
-              (overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd))
-                  ? overlay_mag_
-                  : bar_mag_;
+              used_dedicated_ov ? overlay_mag_ : bar_mag_;
           ok = CaptureRectViaMagOnWorker(
               active_channel, req.monitor_rect, req.screen_cap,
               reinterpret_cast<uint32_t*>(frame->pixels.data()), nullptr,
               &dummy_changed);
         }
       }
+      if (!ok && used_dedicated_ov && bar_mag_.mag_hwnd &&
+          IsWindow(bar_mag_.mag_hwnd)) {
+        // Dedicated overlay_mag_ failed even after rebuild: tear it down and
+        // try a one-shot static capture on bar_mag_ so healthy bar_mag_ is not
+        // unnecessarily degraded to GDI.
+        DestroyMagChannelOnWorker(overlay_mag_);
+        used_dedicated_ov = false;
+        ok = CaptureRectViaMagOnWorker(
+            bar_mag_, req.monitor_rect, req.screen_cap,
+            reinterpret_cast<uint32_t*>(frame->pixels.data()), nullptr,
+            &dummy_changed);
+      }
+
       if (ok) {
-        gen = next_overlay_generation_.fetch_add(1, std::memory_order_acq_rel) +
-              1;
-        frame->generation = gen;
+        overlay_mag_consecutive_failures_ = 0;
+        bool published = false;
         {
+          // Strict lock ordering: geom_mutex_ -> overlay_state_->mutex.
           std::lock_guard<std::mutex> lock(geom_mutex_);
-          current_metrics_.overlay_texture_id = overlay_texture_id_;
-          current_metrics_.overlay_origin_x =
-              req.screen_cap.left - req.client_rect.left;
-          current_metrics_.overlay_origin_y =
-              req.screen_cap.top - req.client_rect.top;
-          current_metrics_.overlay_width = width;
-          current_metrics_.overlay_height = height;
-        }
-        {
-          std::lock_guard<std::mutex> lock(overlay_state_->mutex);
-          if (overlay_state_->alive &&
-              !overlay_state_->shutting_down.load(std::memory_order_acquire)) {
-            overlay_state_->latest_frame = std::move(frame);
+          const bool epoch_valid =
+              (req.epoch == 0 || req.epoch == overlay_session_epoch_) &&
+              !shutting_down_.load(std::memory_order_acquire);
+          if (epoch_valid) {
+            gen = next_overlay_generation_.fetch_add(1,
+                                                     std::memory_order_acq_rel) +
+                  1;
+            frame->generation = gen;
+            current_metrics_.overlay_texture_id = overlay_texture_id_;
+            current_metrics_.overlay_origin_x =
+                req.screen_cap.left - req.client_rect.left;
+            current_metrics_.overlay_origin_y =
+                req.screen_cap.top - req.client_rect.top;
+            current_metrics_.overlay_width = width;
+            current_metrics_.overlay_height = height;
+
+            if (used_dedicated_ov) {
+              overlay_live_.active = true;
+              overlay_live_.epoch = req.epoch;
+              overlay_live_.screen_cap = req.screen_cap;
+              overlay_live_.monitor_rect = req.monitor_rect;
+              overlay_live_.client_rect = req.client_rect;
+              overlay_live_.live_after_ms =
+                  GetTickCount64() + kOverlayOpenGraceMs;
+              overlay_live_dirty_ = true;
+            } else {
+              overlay_live_.active = false;
+              overlay_live_dirty_ = false;
+            }
+
+            std::lock_guard<std::mutex> state_lock(overlay_state_->mutex);
+            if (overlay_state_->alive &&
+                !overlay_state_->shutting_down.load(
+                    std::memory_order_acquire)) {
+              overlay_state_->latest_frame = frame;
+              published = true;
+            }
           }
         }
-        if (registrar_ && overlay_texture_id_ >= 0 &&
-            !shutting_down_.load(std::memory_order_acquire)) {
-          FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
-              registrar_, overlay_texture_id_);
+        if (published) {
+          last_published_overlay_frame_ = std::move(frame);
+          overlay_unchanged_streak_.store(0, std::memory_order_release);
+          if (registrar_ && overlay_texture_id_ >= 0 &&
+              !shutting_down_.load(std::memory_order_acquire)) {
+            FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+                registrar_, overlay_texture_id_);
+          }
         }
       } else {
         DegradeToGdiOnWorker();
@@ -1951,7 +2207,7 @@ void DesktopCapture::ProcessOverlayRequestOnWorker(OverlayCaptureRequest& req) {
     }
 
     if (gen == 0 && !using_magnification_.load(std::memory_order_acquire)) {
-      gen = PublishOverlayViaGdi(req.screen_cap, req.client_rect);
+      gen = PublishOverlayViaGdi(req.screen_cap, req.client_rect, req.epoch);
     }
   }
 
@@ -1962,6 +2218,95 @@ void DesktopCapture::ProcessOverlayRequestOnWorker(OverlayCaptureRequest& req) {
     overlay_req_.result_generation = gen;
   }
   overlay_req_cv_.notify_all();
+}
+
+bool DesktopCapture::CaptureOverlayLiveOnWorker(const OverlayLiveState& live,
+                                                bool* out_changed) {
+  if (out_changed) *out_changed = false;
+  if (!live.active ||
+      !using_magnification_.load(std::memory_order_acquire) ||
+      !overlay_mag_.mag_hwnd || !IsWindow(overlay_mag_.mag_hwnd) ||
+      shutting_down_.load(std::memory_order_acquire) ||
+      !enabled_.load(std::memory_order_acquire) ||
+      power_paused_.load(std::memory_order_acquire) ||
+      screenshot_frozen_.load(std::memory_order_acquire) ||
+      !overlay_state_ || overlay_texture_id_ < 0) {
+    return true;
+  }
+
+  const int width = live.screen_cap.right - live.screen_cap.left;
+  const int height = live.screen_cap.bottom - live.screen_cap.top;
+  if (width <= 0 || height <= 0 || width > 8192 || height > 4096) {
+    return true;
+  }
+
+  const size_t pixel_count =
+      static_cast<size_t>(width) * static_cast<size_t>(height);
+  const size_t byte_count = pixel_count * 4u;
+  auto frame = AcquireOverlayFrameBuffer(byte_count);
+
+  const uint32_t* prev_ptr = nullptr;
+  if (last_published_overlay_frame_ &&
+      last_published_overlay_frame_->width == static_cast<size_t>(width) &&
+      last_published_overlay_frame_->height == static_cast<size_t>(height) &&
+      last_published_overlay_frame_->pixels.size() == byte_count) {
+    prev_ptr = reinterpret_cast<const uint32_t*>(
+        last_published_overlay_frame_->pixels.data());
+  }
+
+  bool changed = false;
+  if (!CaptureRectViaMagOnWorker(
+          overlay_mag_, live.monitor_rect, live.screen_cap,
+          reinterpret_cast<uint32_t*>(frame->pixels.data()), prev_ptr,
+          &changed)) {
+    HandleOverlayMagFailureOnWorker();
+    return false;
+  }
+
+  overlay_mag_consecutive_failures_ = 0;
+  if (!changed) {
+    return true;
+  }
+
+  bool published = false;
+  {
+    // Re-verify session epoch under geom_mutex_ -> overlay_state_->mutex so
+    // an in-flight capture can never overwrite a closed placeholder or new
+    // popup session.
+    std::lock_guard<std::mutex> lock(geom_mutex_);
+    if (!overlay_live_.active ||
+        overlay_live_.epoch != live.epoch ||
+        overlay_session_epoch_ != live.epoch ||
+        shutting_down_.load(std::memory_order_acquire) ||
+        !enabled_.load(std::memory_order_acquire) ||
+        power_paused_.load(std::memory_order_acquire) ||
+        screenshot_frozen_.load(std::memory_order_acquire)) {
+      return true;
+    }
+
+    frame->width = static_cast<size_t>(width);
+    frame->height = static_cast<size_t>(height);
+    frame->generation =
+        next_overlay_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    std::lock_guard<std::mutex> state_lock(overlay_state_->mutex);
+    if (overlay_state_->alive &&
+        !overlay_state_->shutting_down.load(std::memory_order_acquire)) {
+      overlay_state_->latest_frame = frame;
+      published = true;
+    }
+  }
+
+  if (published) {
+    if (out_changed) *out_changed = true;
+    last_published_overlay_frame_ = std::move(frame);
+    if (registrar_ && overlay_texture_id_ >= 0 &&
+        !shutting_down_.load(std::memory_order_acquire)) {
+      FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+          registrar_, overlay_texture_id_);
+    }
+  }
+  return true;
 }
 
 bool DesktopCapture::CaptureBarBitBltLocked(const BarCaptureGeometry& geom,
@@ -2039,14 +2384,19 @@ bool DesktopCapture::CaptureBarOnWorker(const BarCaptureGeometry& geom,
   }
 
   std::lock_guard<std::mutex> cap_lock(capture_mutex_);
-  if (overlay_frozen_.load(std::memory_order_acquire) ||
+  const bool using_mag = using_magnification_.load(std::memory_order_acquire);
+  const bool has_dedicated_ov =
+      using_mag && overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd);
+  const bool bar_blocked_by_overlay =
+      overlay_active_.load(std::memory_order_acquire) && !has_dedicated_ov;
+  if (bar_blocked_by_overlay ||
       screenshot_frozen_.load(std::memory_order_acquire) ||
       power_paused_.load(std::memory_order_acquire) ||
       shutting_down_.load(std::memory_order_acquire)) {
     return true;
   }
 
-  if (using_magnification_.load(std::memory_order_acquire)) {
+  if (using_mag) {
     const size_t pixel_count = static_cast<size_t>(width) * height;
     const size_t byte_count = pixel_count * 4u;
     auto frame = AcquireBarFrameBuffer(byte_count);
@@ -2065,6 +2415,7 @@ bool DesktopCapture::CaptureBarOnWorker(const BarCaptureGeometry& geom,
             bar_mag_, geom.monitor_rect, geom.capture_rect,
             reinterpret_cast<uint32_t*>(frame->pixels.data()), prev_ptr,
             &changed)) {
+      mag_consecutive_failures_ = 0;
       if (!mag_exclusion_verified_) {
         if (!VerifyMagExclusionOnWorker(
                 geom,
@@ -2101,11 +2452,9 @@ bool DesktopCapture::CaptureBarOnWorker(const BarCaptureGeometry& geom,
     }
 
     HandleMagFailureOnWorker();
-    if (using_magnification_.load(std::memory_order_acquire)) {
-      // Transient DWM stall (e.g. mode transition); wait for next tick.
-      return false;
-    }
-    // Degraded to GDI; fall through to GDI capture below.
+    // Do NOT fall through straight into GDI BitBlt on the tick where Mag
+    // degraded: wait for the UI thread to apply WDA_EXCLUDEFROMCAPTURE first.
+    return false;
   }
 
   return CaptureBarBitBltLocked(geom, force_publish, out_changed);
@@ -2121,6 +2470,10 @@ void DesktopCapture::WorkerLoop() {
   init_cv_.notify_all();
 
   bool trimmed_for_pause = false;
+  bool last_captured_was_overlay = false;
+  auto next_bar_tp = std::chrono::steady_clock::now();
+  auto next_overlay_tp = std::chrono::steady_clock::now();
+
   while (running_.load(std::memory_order_acquire) &&
          !shutting_down_.load(std::memory_order_acquire)) {
     PumpWorkerMessages();
@@ -2133,12 +2486,16 @@ void DesktopCapture::WorkerLoop() {
         if (InitMagnificationOnWorker()) {
           mag_exclusion_verified_ = false;
           mag_leak_suspect_count_ = 0;
+          overlay_mag_consecutive_failures_ = 0;
+          gdi_affinity_grace_until_ms_.store(0, std::memory_order_release);
           mag_verify_after_ms_.store(GetTickCount64() + 450,
                                      std::memory_order_release);
           {
             std::lock_guard<std::mutex> lock(geom_mutex_);
             geometry_dirty_ = true;
           }
+          next_bar_tp = std::chrono::steady_clock::now();
+          next_overlay_tp = next_bar_tp;
           HWND notify_hwnd =
               fallback_notify_hwnd_.load(std::memory_order_acquire);
           UINT notify_msg =
@@ -2180,8 +2537,21 @@ void DesktopCapture::WorkerLoop() {
       }
     }
 
-    // 2. Service high-priority synchronous overlay snapshot requests before
-    //    checking overlay_frozen_.
+    // 2. Reclaim closed overlay buffers asynchronously on the worker thread so
+    //    UI-thread popup dismissal never stalls on capture_mutex_.
+    if (overlay_trim_requested_.exchange(false, std::memory_order_acq_rel)) {
+      bool still_has_overlay = false;
+      {
+        std::lock_guard<std::mutex> lock(geom_mutex_);
+        still_has_overlay = overlay_live_.active || overlay_req_.pending;
+      }
+      if (!still_has_overlay) {
+        ReleaseOverlayBuffersOnWorker();
+      }
+    }
+
+    // 3. Service high-priority synchronous initial overlay requests before any
+    //    periodic live tick so opening/switching popups stays bounded to 1 tick.
     OverlayCaptureRequest active_req{};
     {
       std::lock_guard<std::mutex> lock(geom_mutex_);
@@ -2192,101 +2562,263 @@ void DesktopCapture::WorkerLoop() {
     }
     if (active_req.pending) {
       ProcessOverlayRequestOnWorker(active_req);
+      next_overlay_tp = std::chrono::steady_clock::now();
       continue;
     }
 
-    const auto frame_start = std::chrono::steady_clock::now();
+    const auto now_tp = std::chrono::steady_clock::now();
+    const uint64_t now_ms = GetTickCount64();
+
+    if (activity_wake_.exchange(false, std::memory_order_acq_rel)) {
+      if (next_bar_tp > now_tp) next_bar_tp = now_tp;
+      if (next_overlay_tp > now_tp) next_overlay_tp = now_tp;
+    }
 
     const bool fully_paused =
         !enabled_.load(std::memory_order_acquire) ||
         power_paused_.load(std::memory_order_acquire);
-    if (fully_paused ||
-        overlay_frozen_.load(std::memory_order_acquire) ||
-        screenshot_frozen_.load(std::memory_order_acquire)) {
+    const bool screenshot_frozen =
+        screenshot_frozen_.load(std::memory_order_acquire);
+    const bool using_mag = using_magnification_.load(std::memory_order_acquire);
+    const bool has_dedicated_ov_mag =
+        using_mag && overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd);
+    const uint64_t gdi_grace_until =
+        gdi_affinity_grace_until_ms_.load(std::memory_order_acquire);
+    const bool gdi_affinity_waiting =
+        !using_mag && gdi_grace_until > 0 && now_ms < gdi_grace_until;
+
+    RECT client_rect{};
+    bool bar_force_publish = false;
+    OverlayLiveState live_copy{};
+    bool overlay_live_just_started = false;
+    {
+      std::lock_guard<std::mutex> lock(geom_mutex_);
+      client_rect = target_client_rect_;
+      bar_force_publish = geometry_dirty_;
+      live_copy = overlay_live_;
+      overlay_live_just_started = overlay_live_dirty_;
+      overlay_live_dirty_ = false;
+    }
+    if (overlay_live_just_started) {
+      next_overlay_tp = now_tp;
+    }
+
+    const bool overlay_active =
+        overlay_active_.load(std::memory_order_acquire);
+    const bool bar_blocked_by_overlay = overlay_active && !has_dedicated_ov_mag;
+    const bool bar_allowed =
+        !fully_paused && !screenshot_frozen && !gdi_affinity_waiting &&
+        !bar_blocked_by_overlay &&
+        client_rect.right > client_rect.left &&
+        client_rect.bottom > client_rect.top;
+
+    const bool overlay_in_grace =
+        live_copy.active && live_copy.live_after_ms > 0 &&
+        now_ms < live_copy.live_after_ms;
+    const bool overlay_allowed =
+        !fully_paused && !screenshot_frozen && has_dedicated_ov_mag &&
+        live_copy.active && !overlay_in_grace;
+
+    if (!bar_allowed && !overlay_allowed) {
       // Never SW_HIDE mag_host_hwnd_: hiding a Magnification host can reset its
       // DWM filter list on Windows 11, while leaving the alpha=0 bottom-ordered
       // host idle (without calling MagSetWindowSource) consumes 0 CPU/GPU.
       // Release GDI DIB & spare ring buffers while hidden in fullscreen games
       // or during lock/screen-off so background footprint stays minimal.
       if (fully_paused && !trimmed_for_pause) {
-        std::lock_guard<std::mutex> cap_lock(capture_mutex_);
-        bar_dib_.Release();
-        overlay_dib_.Release();
-        for (auto& slot : bar_ring_) {
+        {
+          std::lock_guard<std::mutex> cap_lock(capture_mutex_);
+          bar_dib_.Release();
+          overlay_dib_.Release();
+          for (auto& slot : bar_ring_) {
+            if (slot && slot.use_count() == 1 &&
+                slot != last_published_bar_frame_) {
+              slot.reset();
+            }
+          }
+        }
+        for (auto& slot : overlay_ring_) {
           if (slot && slot.use_count() == 1 &&
-              slot != last_published_bar_frame_) {
+              slot != last_published_overlay_frame_) {
             slot.reset();
           }
         }
         trimmed_for_pause = true;
       }
+
+      auto sleep_dur = kPausedSleepInterval;
+      if (gdi_affinity_waiting) {
+        const auto wait_ms =
+            std::chrono::milliseconds(gdi_grace_until - now_ms + 2);
+        if (wait_ms < sleep_dur) sleep_dur = wait_ms;
+      }
+      if (overlay_in_grace && !fully_paused && !screenshot_frozen &&
+          has_dedicated_ov_mag) {
+        const auto wait_ms =
+            std::chrono::milliseconds(live_copy.live_after_ms - now_ms + 2);
+        if (wait_ms < sleep_dur) sleep_dur = wait_ms;
+      }
+
       std::unique_lock<std::mutex> lock(geom_mutex_);
-      wake_cv_.wait_for(lock, kPausedSleepInterval, [this]() {
+      wake_cv_.wait_for(lock, sleep_dur, [this]() {
+        const bool umag = using_magnification_.load(std::memory_order_acquire);
+        const bool has_ov =
+            umag && overlay_mag_.mag_hwnd && IsWindow(overlay_mag_.mag_hwnd);
+        const bool has_client_rect =
+            target_client_rect_.right > target_client_rect_.left &&
+            target_client_rect_.bottom > target_client_rect_.top;
+        const bool can_run_bar =
+            has_client_rect &&
+            enabled_.load(std::memory_order_acquire) &&
+            !power_paused_.load(std::memory_order_acquire) &&
+            !screenshot_frozen_.load(std::memory_order_acquire) &&
+            (!overlay_active_.load(std::memory_order_acquire) || has_ov);
         return !running_.load(std::memory_order_acquire) ||
                shutting_down_.load(std::memory_order_acquire) ||
                retry_mag_requested_.load(std::memory_order_acquire) ||
-               overlay_req_.pending ||
+               overlay_trim_requested_.load(std::memory_order_acquire) ||
+               activity_wake_.load(std::memory_order_acquire) ||
+               overlay_req_.pending || overlay_live_dirty_ ||
                (filter_requested_epoch_ > filter_applied_epoch_) ||
-               (enabled_.load(std::memory_order_acquire) &&
-                !power_paused_.load(std::memory_order_acquire) &&
-                !overlay_frozen_.load(std::memory_order_acquire) &&
-                !screenshot_frozen_.load(std::memory_order_acquire));
+               (can_run_bar &&
+                gdi_affinity_grace_until_ms_.load(std::memory_order_acquire) ==
+                    0);
       });
       continue;
     }
     trimmed_for_pause = false;
 
-    RECT client_rect{};
-    bool force_publish = false;
-    {
-      std::lock_guard<std::mutex> lock(geom_mutex_);
-      client_rect = target_client_rect_;
-      force_publish = geometry_dirty_;
-      geometry_dirty_ = false;
+    const bool bar_due =
+        bar_allowed && (bar_force_publish || now_tp >= next_bar_tp);
+    const bool overlay_due = overlay_allowed && (now_tp >= next_overlay_tp);
+
+    if (bar_due || overlay_due) {
+      // Execute at most ONE periodic channel per iteration, fairly alternating
+      // when both are due so neither channel starves the other and synchronous
+      // overlay_req_ latency remains bounded by a single MagSetWindowSource.
+      bool run_overlay = false;
+      if (bar_due && overlay_due) {
+        run_overlay = bar_force_publish ? false : !last_captured_was_overlay;
+      } else {
+        run_overlay = overlay_due;
+      }
+
+      if (!run_overlay) {
+        if (bar_force_publish) {
+          std::lock_guard<std::mutex> lock(geom_mutex_);
+          geometry_dirty_ = false;
+        }
+        const auto cap_start = std::chrono::steady_clock::now();
+        bool changed = false;
+        const int bar_h = bar_height_px_.load(std::memory_order_acquire);
+        BarCaptureGeometry geom = ComputeBarGeometry(client_rect, bar_h);
+        CaptureBarOnWorker(geom, bar_force_publish, &changed);
+
+        int streak = 0;
+        if (changed || bar_force_publish) {
+          unchanged_streak_.store(0, std::memory_order_release);
+        } else {
+          streak = unchanged_streak_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        }
+
+        auto target_interval = kActiveCaptureInterval;
+        if (streak >= 20) {
+          target_interval = kDeepIdleInterval;
+        } else if (streak >= 8) {
+          target_interval = kSlowStaticInterval;
+        } else {
+          const uint64_t last_act =
+              last_activity_ms_.load(std::memory_order_acquire);
+          if (last_act > 0 &&
+              (GetTickCount64() - last_act) >= kActiveInteractionWindowMs) {
+            target_interval = kAmbientWallpaperInterval;
+          }
+        }
+        const auto after_tp = std::chrono::steady_clock::now();
+        next_bar_tp = std::max(cap_start + target_interval,
+                               after_tp + std::chrono::milliseconds(1));
+        last_captured_was_overlay = false;
+      } else {
+        const auto cap_start = std::chrono::steady_clock::now();
+        bool changed = false;
+        const bool ok = CaptureOverlayLiveOnWorker(live_copy, &changed);
+
+        auto target_interval = kOverlayFailureBackoffInterval;
+        if (ok) {
+          int streak = 0;
+          if (changed) {
+            overlay_unchanged_streak_.store(0, std::memory_order_release);
+          } else {
+            streak = overlay_unchanged_streak_.fetch_add(
+                         1, std::memory_order_acq_rel) +
+                     1;
+          }
+
+          const int64_t ov_w = std::max<int64_t>(
+              0, live_copy.screen_cap.right - live_copy.screen_cap.left);
+          const int64_t ov_h = std::max<int64_t>(
+              0, live_copy.screen_cap.bottom - live_copy.screen_cap.top);
+          const bool is_large = (ov_w * ov_h) > kLargeOverlayPixelThreshold;
+
+          if (streak >= 20) {
+            target_interval = kDeepIdleInterval;
+          } else if (streak >= 8) {
+            target_interval = kSlowStaticInterval;
+          } else {
+            const uint64_t last_act =
+                last_activity_ms_.load(std::memory_order_acquire);
+            const bool is_ambient =
+                last_act > 0 &&
+                (GetTickCount64() - last_act) >= kActiveInteractionWindowMs;
+            if (is_ambient) {
+              target_interval = is_large ? kLargeOverlayAmbientInterval
+                                         : kSmallOverlayAmbientInterval;
+            } else {
+              target_interval = is_large ? kLargeOverlayActiveInterval
+                                         : kActiveCaptureInterval;
+            }
+          }
+        }
+        const auto after_tp = std::chrono::steady_clock::now();
+        next_overlay_tp = std::max(cap_start + target_interval,
+                                   after_tp + std::chrono::milliseconds(1));
+        last_captured_was_overlay = true;
+      }
+      continue;
     }
 
-    bool changed = false;
-    if (client_rect.right > client_rect.left &&
-        client_rect.bottom > client_rect.top) {
-      const int bar_h = bar_height_px_.load(std::memory_order_acquire);
-      BarCaptureGeometry geom = ComputeBarGeometry(client_rect, bar_h);
-      CaptureBarOnWorker(geom, force_publish, &changed);
+    // Neither channel is due yet: sleep precisely until the earliest deadline.
+    auto earliest_tp = now_tp + kDeepIdleInterval;
+    if (bar_allowed && next_bar_tp < earliest_tp) {
+      earliest_tp = next_bar_tp;
     }
-
-    int streak = 0;
-    if (changed || force_publish) {
-      unchanged_streak_.store(0, std::memory_order_release);
-    } else {
-      streak = unchanged_streak_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (overlay_allowed && next_overlay_tp < earliest_tp) {
+      earliest_tp = next_overlay_tp;
     }
-
-    auto target_interval = kActiveCaptureInterval;
-    if (streak >= 20) {
-      target_interval = kDeepIdleInterval;
-    } else if (streak >= 8) {
-      target_interval = kSlowStaticInterval;
-    } else {
-      const uint64_t last_act =
-          last_activity_ms_.load(std::memory_order_acquire);
-      if (last_act > 0 &&
-          (GetTickCount64() - last_act) >= kActiveInteractionWindowMs) {
-        target_interval = kAmbientWallpaperInterval;
+    if (overlay_in_grace && !fully_paused && !screenshot_frozen &&
+        has_dedicated_ov_mag) {
+      const auto grace_tp =
+          now_tp + std::chrono::milliseconds(live_copy.live_after_ms - now_ms + 1);
+      if (grace_tp < earliest_tp) {
+        earliest_tp = grace_tp;
+      }
+    }
+    if (gdi_affinity_waiting) {
+      const auto gdi_tp =
+          now_tp + std::chrono::milliseconds(gdi_grace_until - now_ms + 1);
+      if (gdi_tp < earliest_tp) {
+        earliest_tp = gdi_tp;
       }
     }
 
-    const auto elapsed = std::chrono::steady_clock::now() - frame_start;
-    const auto remaining =
-        elapsed < target_interval
-            ? std::chrono::duration_cast<std::chrono::milliseconds>(
-                  target_interval - elapsed)
-            : std::chrono::milliseconds(1);
-
     std::unique_lock<std::mutex> lock(geom_mutex_);
-    wake_cv_.wait_for(lock, remaining, [this]() {
+    wake_cv_.wait_until(lock, earliest_tp, [this]() {
       return !running_.load(std::memory_order_acquire) ||
              shutting_down_.load(std::memory_order_acquire) ||
              retry_mag_requested_.load(std::memory_order_acquire) ||
-             geometry_dirty_ || overlay_req_.pending ||
+             overlay_trim_requested_.load(std::memory_order_acquire) ||
+             activity_wake_.load(std::memory_order_acquire) ||
+             geometry_dirty_ || overlay_live_dirty_ || overlay_req_.pending ||
              (filter_requested_epoch_ > filter_applied_epoch_);
     });
   }
@@ -2296,9 +2828,9 @@ void DesktopCapture::WorkerLoop() {
     CoUninitialize();
   }
 
+  ReleaseOverlayBuffersOnWorker();
   std::lock_guard<std::mutex> cap_lock(capture_mutex_);
   bar_dib_.Release();
-  overlay_dib_.Release();
   for (auto& slot : bar_ring_) {
     slot.reset();
   }

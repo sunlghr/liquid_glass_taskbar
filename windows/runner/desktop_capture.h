@@ -46,8 +46,11 @@ struct BackdropCaptureMetrics {
 //   updated via a zero-allocation 3-slot ring buffer, single-pass BGRA->RGBA
 //   swizzle+diff, and adaptive frame pacing (20 -> 12.5 -> 6.7 -> 4 FPS; 0 FPS
 //   when locked/off/fullscreen).
-// - On-demand tightly-cropped overlay snapshot texture allocated solely for
-//   the active popup's bounding rect and released back to 1x1 on close.
+// - On-demand tightly-cropped overlay texture allocated solely for the active
+//   popup's bounding rect and released back to 1x1 on close. In Magnification
+//   mode (with dedicated overlay_mag_), BOTH the bottom bar and the active
+//   popup/preview overlay refresh continuously via interleaved adaptive pacing
+//   with zero-allocation 3-slot ring buffers and pixel-diff upload skipping.
 class DesktopCapture {
  public:
   DesktopCapture() = default;
@@ -75,6 +78,10 @@ class DesktopCapture {
   // backend degrades to GDI at runtime so the owner can re-enable
   // WDA_EXCLUDEFROMCAPTURE to prevent glass mirror echo.
   void SetBackendFallbackNotify(HWND hwnd, UINT msg);
+
+  // Signals that the UI thread has applied WDA_EXCLUDEFROMCAPTURE after a
+  // runtime Magnification -> GDI fallback, ending the transition grace guard.
+  void NotifyGdiAffinityApplied();
 
   // Updates the list of top-level HWNDs excluded by the Magnification backend
   // (e.g. main taskbar window + native tooltip window). Safe to call from the
@@ -122,10 +129,12 @@ class DesktopCapture {
   // Resets adaptive static backoff immediately (e.g. on window focus/move).
   void NotifyActivity();
 
-  // Takes ONE tightly-cropped synchronous snapshot for the active overlay
-  // into |overlay_texture_id_| and freezes the background bar capture loop
-  // while the overlay is open. In Magnification mode the capture executes on
-  // the worker thread (~4 ms) so Magnifier stays strictly single-threaded.
+  // Takes ONE tightly-cropped synchronous initial frame for the active overlay
+  // into |overlay_texture_id_|. In Magnification mode with a dedicated
+  // overlay Magnifier channel, both the bottom bar and the active overlay
+  // continue refreshing live on interleaved adaptive schedules (with a brief
+  // open-spring grace window on the overlay channel). In legacy GDI fallback
+  // mode, freezes the background bar loop and keeps the overlay static.
   // Returns the monotonic generation ID of the published overlay frame.
   uint64_t CaptureOverlaySnapshotAndFreeze(
       int exclude_bottom_px,
@@ -268,9 +277,19 @@ class DesktopCapture {
     RECT screen_cap{};
     RECT monitor_rect{};
     RECT client_rect{};
+    uint64_t epoch = 0;
     bool pending = false;
     bool completed = false;
     uint64_t result_generation = 0;
+  };
+
+  struct OverlayLiveState {
+    bool active = false;
+    uint64_t epoch = 0;
+    RECT screen_cap{};
+    RECT monitor_rect{};
+    RECT client_rect{};
+    uint64_t live_after_ms = 0;
   };
 
   static const FlutterDesktopPixelBuffer* CopyPixelBufferCallback(
@@ -318,20 +337,27 @@ class DesktopCapture {
                                  const uint32_t* prev_rgba,
                                  bool* out_changed);
   void HandleMagFailureOnWorker();
+  void HandleOverlayMagFailureOnWorker();
   void DegradeToGdiOnWorker();
   bool CaptureBarOnWorker(const BarCaptureGeometry& geom,
                           bool force_publish,
                           bool* out_changed);
+  bool CaptureOverlayLiveOnWorker(const OverlayLiveState& live,
+                                  bool* out_changed);
   bool CaptureBarBitBltLocked(const BarCaptureGeometry& geom,
                               bool force_publish,
                               bool* out_changed);
   uint64_t PublishOverlayViaGdi(const RECT& screen_cap,
-                                const RECT& client_rect);
+                                const RECT& client_rect,
+                                uint64_t expected_epoch);
   void ProcessOverlayRequestOnWorker(OverlayCaptureRequest& req);
+  void ReleaseOverlayBuffersOnWorker();
 
   BarCaptureGeometry ComputeBarGeometry(const RECT& client_rect,
                                         int bar_height_px) const;
   std::shared_ptr<FrameBuffer> AcquireBarFrameBuffer(size_t byte_count);
+  std::shared_ptr<FrameBuffer> AcquireOverlayFrameBuffer(size_t byte_count);
+  void PublishOverlayPlaceholderLocked();
   void PublishOverlayPlaceholder();
 
   FlutterDesktopTextureRegistrarRef registrar_ = nullptr;
@@ -361,7 +387,10 @@ class DesktopCapture {
   std::vector<HWND> excluded_hwnds_;
   uint64_t filter_requested_epoch_ = 0;
   uint64_t filter_applied_epoch_ = 0;
+  uint64_t overlay_session_epoch_ = 0;
   OverlayCaptureRequest overlay_req_{};
+  OverlayLiveState overlay_live_{};
+  bool overlay_live_dirty_ = false;
 
   std::mutex init_mutex_;
   std::condition_variable init_cv_;
@@ -378,10 +407,14 @@ class DesktopCapture {
   std::atomic<bool> shutting_down_{false};
   std::atomic<bool> enabled_{true};
   std::atomic<bool> power_paused_{false};
-  std::atomic<bool> overlay_frozen_{false};
+  std::atomic<bool> overlay_active_{false};
+  std::atomic<bool> overlay_trim_requested_{false};
+  std::atomic<bool> activity_wake_{false};
   std::atomic<bool> screenshot_frozen_{false};
+  std::atomic<uint64_t> gdi_affinity_grace_until_ms_{0};
   std::atomic<int> bar_height_px_{96};
   std::atomic<int> unchanged_streak_{0};
+  std::atomic<int> overlay_unchanged_streak_{0};
   std::atomic<uint64_t> last_activity_ms_{0};
   std::atomic<uint64_t> next_bar_generation_{0};
   std::atomic<uint64_t> next_overlay_generation_{0};
@@ -399,6 +432,7 @@ class DesktopCapture {
   MagChannel bar_mag_{};
   MagChannel overlay_mag_{};
   int mag_consecutive_failures_ = 0;
+  int overlay_mag_consecutive_failures_ = 0;
   MagCaptureSink* active_mag_sink_ = nullptr;
 
   // Protects GDI DIB & reusable ring buffers.
@@ -407,6 +441,8 @@ class DesktopCapture {
   DibSurface overlay_dib_;
   std::array<std::shared_ptr<FrameBuffer>, kRingBufferCount> bar_ring_;
   std::shared_ptr<const FrameBuffer> last_published_bar_frame_;
+  std::array<std::shared_ptr<FrameBuffer>, kRingBufferCount> overlay_ring_;
+  std::shared_ptr<const FrameBuffer> last_published_overlay_frame_;
 };
 
 #endif  // RUNNER_DESKTOP_CAPTURE_H_

@@ -57,11 +57,13 @@ class TaskbarShell {
   static constexpr UINT kWmQueryCaptureMode = WM_APP + 24;
   static constexpr UINT kWmShellNotify = WM_APP + 25;
   static constexpr UINT kWmPackageCatalogChanged = WM_APP + 26;
+  static constexpr UINT kWmHijackNativeStart = WM_APP + 27;
 
   static constexpr WPARAM kHotkeyWinX = 1;
   static constexpr WPARAM kHotkeyQuickSettings = 2;
   static constexpr WPARAM kHotkeyStartMenu = 3;
   static constexpr WPARAM kHotkeySearch = 4;
+  static constexpr WPARAM kHotkeyLockWorkstation = 5;
 
   // Fixed full headroom (accommodates Start Menu scaled up to 125%) so opening
   // ANY menu NEVER resizes the Win32 HWND or recreates the ANGLE/D3D11
@@ -109,6 +111,7 @@ class TaskbarShell {
   void OnStatusUpdatedMessage();
   void OnDismissContextMenuMessage();
   void OnGlobalHotkeyMessage(WPARAM hotkey_id);
+  void OnHijackNativeStartMessage(HWND start_hwnd);
   void OnControlCenterUpdatedMessage();
   void OnStartAppsUpdatedMessage();
   void OnTrayIconsUpdatedMessage();
@@ -278,7 +281,8 @@ class TaskbarShell {
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   void ScheduleNextFrameReveal(uint64_t target_generation);
   void CommitPendingReveals();
-  void ClearContextMenuRegion();
+  void ClearContextMenuRegion(bool restore_fullscreen_focus = false);
+  void ResetWinKeyTracking();
   void SetVolumePopupRegion(double left_logical,
                             double bottom_offset_logical,
                             double width_logical,
@@ -317,6 +321,11 @@ class TaskbarShell {
   void OpenSettingsWindow();
 
   bool IsFullscreenAppActive() const;
+  bool IsWindowFullscreenOnMonitor(HWND hwnd,
+                                   const RECT& frame,
+                                   const RECT& rc_monitor,
+                                   const RECT& rc_work) const;
+  void RevealFromFullscreenForHotkey(WPARAM hotkey_id);
   void UpdateFullscreenAutoHide();
   double CurrentBottomZoneLogical() const;
   double CurrentVisualBarTopFromBottomLogical() const;
@@ -478,7 +487,14 @@ class TaskbarShell {
   HHOOK global_hotkey_hook_ = nullptr;
   bool lwin_down_ = false;
   bool rwin_down_ = false;
+  bool lwin_forwarded_ = false;
+  bool rwin_forwarded_ = false;
   bool win_combo_used_ = false;
+  bool win_combo_non_mod_ = false;
+  DWORD swallowed_combo_vk_ = 0;
+  ULONGLONG win_down_tick_ms_ = 0;
+  ULONGLONG last_start_hotkey_ms_ = 0;
+  ULONGLONG last_native_start_hijack_ms_ = 0;
   bool intercept_winx_ = true;
   bool intercept_quick_settings_ = true;
   bool intercept_start_menu_ = true;
@@ -571,6 +587,8 @@ class TaskbarShell {
   bool overflow_seen_open_ = false;
   int overflow_watch_ticks_ = 0;
   bool hidden_for_fullscreen_ = false;
+  ULONGLONG fullscreen_hotkey_grace_until_ms_ = 0;
+  HWND fullscreen_hotkey_return_hwnd_ = nullptr;
   std::thread overflow_thread_;
 
   // Background MTA worker for out-of-process audio & network COM polling.
