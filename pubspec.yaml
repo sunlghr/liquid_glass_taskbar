@@ -63,6 +63,7 @@ flutter:
     - assets/images/neon_neko_mascot.png
 
   shaders:
+    - shaders/bar_morph_mask.frag
     - shaders/popup_liquid_glass.frag
     - shaders/taskbar_indicator_lens.frag
 

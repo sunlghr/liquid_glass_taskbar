@@ -275,12 +275,18 @@ void FlutterWindow::SetupSettingsChannel() {
                 flutter::EncodableValue(info.clash_running);
             map[flutter::EncodableValue("globalHotkeyEnabled")] =
                 flutter::EncodableValue(info.global_hotkey_enabled);
+            map[flutter::EncodableValue("uipiBlocked")] =
+                flutter::EncodableValue(info.uipi_blocked);
+            map[flutter::EncodableValue("clientName")] =
+                flutter::EncodableValue(info.client_name);
             map[flutter::EncodableValue("ruleHotkey")] =
                 flutter::EncodableValue(info.rule_hotkey);
             map[flutter::EncodableValue("globalHotkey")] =
                 flutter::EncodableValue(info.global_hotkey);
             map[flutter::EncodableValue("directHotkey")] =
                 flutter::EncodableValue(info.direct_hotkey);
+            map[flutter::EncodableValue("cycleHotkey")] =
+                flutter::EncodableValue(info.cycle_hotkey);
             auto payload = flutter::EncodableValue(std::move(map));
             if (!state || !state->alive.load(std::memory_order_acquire)) {
               return;
@@ -1155,6 +1161,10 @@ FlutterWindow::MessageHandler(HWND hwnd,
           }
           if (wparam == TaskbarShell::kDockMorphFallbackTimerId) {
             taskbar_shell_->OnDockMorphFallbackTimer();
+            return 0;
+          }
+          if (wparam == TaskbarShell::kDockDragReleaseTimerId) {
+            taskbar_shell_->OnDockDragReleaseTimer();
             return 0;
           }
         }

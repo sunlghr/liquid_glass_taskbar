@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
@@ -146,10 +147,11 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
             ? Icons.volume_down_rounded
             : Icons.volume_up_rounded);
 
-    final compact = (widget.barHeight ?? 58.0) < 44.0;
-    final clockVerticalPad = compact ? 2.0 : 4.0;
-    final timeFontSize = compact ? 12.0 : 13.0;
-    final dateFontSize = compact ? 11.0 : 12.0;
+    final barH = widget.barHeight ?? 58.0;
+    final compactT = ((44.0 - barH) / 4.0).clamp(0.0, 1.0);
+    final clockVerticalPad = ui.lerpDouble(4.0, 2.0, compactT) ?? 4.0;
+    final timeFontSize = ui.lerpDouble(13.0, 12.0, compactT) ?? 13.0;
+    final dateFontSize = ui.lerpDouble(12.0, 11.0, compactT) ?? 12.0;
 
     return LiquidBubbleSurface(
       controller: _bubbleCtrl,

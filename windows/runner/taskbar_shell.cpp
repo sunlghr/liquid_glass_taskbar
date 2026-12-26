@@ -1446,6 +1446,7 @@ void TaskbarShell::Shutdown() {
     KillTimer(self_hwnd_, kStartMenuRescanTimerId);
     KillTimer(self_hwnd_, kDockCheckTimerId);
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+    KillTimer(self_hwnd_, kDockDragReleaseTimerId);
   }
 
   everything_search_.Stop();
@@ -1797,6 +1798,11 @@ void TaskbarShell::ApplyLayoutConfigFromJson(const std::string& json,
     if (root.GetString("clashHotkeyDirect", &s_val) &&
         s_val != clash_hotkey_cfg_.direct_hotkey) {
       clash_hotkey_cfg_.direct_hotkey = s_val;
+      clash_cfg_changed = true;
+    }
+    if (root.GetString("clashHotkeyCycle", &s_val) &&
+        s_val != clash_hotkey_cfg_.cycle_hotkey) {
+      clash_hotkey_cfg_.cycle_hotkey = s_val;
       clash_cfg_changed = true;
     }
   }
@@ -3199,11 +3205,11 @@ void TaskbarShell::ApplyWindowRegion(int width_px,
 
   HRGN rgn = nullptr;
   if (dock_morph_active_) {
-    // During the ~400 ms spring morph, expose the union bottom strip once so
-    // Flutter's per-pixel DWM alpha smoothly animates with zero per-frame GDI
-    // SetWindowRgn churn or edge tearing.
-    const int bottom_zone_px =
-        static_cast<int>(std::ceil(CurrentBottomZoneLogical() * dpr));
+    // During the elastic spring morph, expose the union bottom strip + elastic
+    // retract headroom once so Flutter's ShaderMask per-pixel alpha animates
+    // smoothly with zero per-frame SetWindowRgn churn or top-rim clipping.
+    const int bottom_zone_px = static_cast<int>(std::ceil(
+        (CurrentBottomZoneLogical() + kMorphElasticHeadroomLogical) * dpr));
     const int union_top_px = std::max(0, total_height_px - bottom_zone_px);
     rgn = CreateRectRgn(0, union_top_px, width_px, total_height_px);
   } else if (is_docked_) {
@@ -3452,11 +3458,11 @@ void TaskbarShell::UpdateCaptureActiveHeight() {
   HMONITOR monitor = MonitorFromWindow(self_hwnd_, MONITOR_DEFAULTTONEAREST);
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double dpr = dpi > 0 ? (dpi / 96.0) : 1.0;
-  // Compact live capture strictly matches the bottom morph zone height
-  // (+ internal margin_px_ inside DesktopCapture), keeping live buffer ~1 MB
-  // and preventing any Magnifier resize during floating <-> docked morphs.
-  const int zone_px =
-      static_cast<int>(std::ceil(CurrentBottomZoneLogical() * dpr));
+  // Compact live capture strictly matches the bottom morph zone + elastic
+  // headroom (+ internal margin_px_ inside DesktopCapture), keeping live
+  // buffer ~1 MB and preventing any Magnifier resize during morphs.
+  const int zone_px = static_cast<int>(std::ceil(
+      (CurrentBottomZoneLogical() + kMorphElasticHeadroomLogical) * dpr));
   capture_->SetBarHeightPx(zone_px);
 }
 
@@ -5097,10 +5103,56 @@ void TaskbarShell::OnFullscreenCheckTimer() {
   }
 }
 
+bool TaskbarShell::IsWindowBeingDraggedOrResized(HWND hwnd) const {
+  if (!hwnd || !IsWindow(hwnd)) {
+    return false;
+  }
+  const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+  if (tid != 0) {
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(tid, &gti) && (gti.flags & GUI_INMOVESIZE) != 0) {
+      return true;
+    }
+  }
+  const bool lbutton_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+  const ULONGLONG now_ms = GetTickCount64();
+  if (hwnd == active_movesize_hwnd_) {
+    if (lbutton_down || (now_ms - active_movesize_since_ms_) < 350) {
+      return true;
+    }
+  }
+  // Custom-chrome Chromium / Electron / WPF windows sometimes drag via pointer
+  // capture + SetWindowPos without firing WM_ENTERSIZEMOVE. Treat the active
+  // foreground window as dragging while LBUTTON is held and its rect recently
+  // moved.
+  if (lbutton_down && hwnd == GetForegroundWindow() &&
+      hwnd == last_location_change_hwnd_ &&
+      (now_ms - last_location_change_ms_) <= 450) {
+    return true;
+  }
+  return false;
+}
+
+void TaskbarShell::ArmDockDragReleaseWatch() {
+  if (!self_hwnd_ || !dock_on_maximize_ ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (drag_release_poll_ticks_ == 0) {
+    drag_release_poll_ticks_ = 1;
+    SetTimer(self_hwnd_, kDockDragReleaseTimerId, 80, nullptr);
+  }
+}
+
 bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
-    HWND* out_trigger_hwnd) const {
+    HWND* out_trigger_hwnd,
+    bool* out_deferred_for_drag) const {
   if (out_trigger_hwnd) {
     *out_trigger_hwnd = nullptr;
+  }
+  if (out_deferred_for_drag) {
+    *out_deferred_for_drag = false;
   }
   if (!self_hwnd_ || !dock_on_maximize_ ||
       power_paused_.load(std::memory_order_acquire)) {
@@ -5126,7 +5178,9 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
     RECT rc_monitor;
     RECT rc_work;
     int snap_tol_px;
+    bool currently_docked;
     HWND matched_hwnd;
+    bool deferred_for_drag;
   };
 
   ScanCtx ctx{
@@ -5135,8 +5189,10 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
       bar_mon,
       mi.rcMonitor,
       mi.rcWork,
-      static_cast<int>(std::ceil(12.0 * dpr)),
+      static_cast<int>(std::ceil(8.0 * dpr)),
+      is_docked_,
       nullptr,
+      false,
   };
 
   EnumWindows(
@@ -5253,19 +5309,37 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
           return TRUE;
         }
 
-        const bool touches_top = frame.top <= c->rc_work.top + tol;
-        const bool touches_left = frame.left <= c->rc_work.left + tol;
-        const bool touches_right = frame.right >= c->rc_work.right - tol;
+        // Strict two-sided edge alignment prevents large windows partially
+        // dragged off the left/right/top edges of the monitor from falsely
+        // tripping split-screen snap detection.
+        const bool touches_top =
+            frame.top >= c->rc_work.top - tol &&
+            frame.top <= c->rc_work.top + tol;
+        const bool touches_left =
+            frame.left >= c->rc_work.left - tol &&
+            frame.left <= c->rc_work.left + tol;
+        const bool touches_right =
+            frame.right >= c->rc_work.right - tol &&
+            frame.right <= c->rc_work.right + tol;
 
         const bool is_full_work_area =
             touches_top && touches_left && touches_right;
         const bool is_full_height_snap =
             touches_top && win_w >= work_w / 5;
         const bool is_edge_bottom_snap =
+            frame.top >= c->rc_work.top - tol &&
             (touches_left || touches_right) && win_w >= work_w / 4 &&
             win_h >= (work_h * 3) / 10;
 
         if (is_full_work_area || is_full_height_snap || is_edge_bottom_snap) {
+          // Never transition floating -> docked from a geometric snap match
+          // while the user is actively dragging/resizing a non-maximized
+          // window; defer until mouse release / MOVESIZEEND.
+          if (!c->currently_docked &&
+              c->shell->IsWindowBeingDraggedOrResized(hwnd)) {
+            c->deferred_for_drag = true;
+            return TRUE;
+          }
           c->matched_hwnd = hwnd;
           return FALSE;
         }
@@ -5275,6 +5349,9 @@ bool TaskbarShell::IsAnyWindowMaximizedOrSnappedOnBarMonitor(
 
   if (out_trigger_hwnd) {
     *out_trigger_hwnd = ctx.matched_hwnd;
+  }
+  if (out_deferred_for_drag) {
+    *out_deferred_for_drag = ctx.deferred_for_drag;
   }
   return ctx.matched_hwnd != nullptr;
 }
@@ -5309,16 +5386,33 @@ void TaskbarShell::UpdateDockState(bool immediate, bool force_emit) {
   if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
     return;
   }
+  // Self-heal stale active_movesize_hwnd_ if a window died or missed END.
+  if (active_movesize_hwnd_ &&
+      (!IsWindow(active_movesize_hwnd_) ||
+       ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0 &&
+        !IsWindowBeingDraggedOrResized(active_movesize_hwnd_)))) {
+    active_movesize_hwnd_ = nullptr;
+    active_movesize_since_ms_ = 0;
+  }
+
   HWND trigger = nullptr;
+  bool deferred_for_drag = false;
   const bool next_docked =
-      dock_on_maximize_ && IsAnyWindowMaximizedOrSnappedOnBarMonitor(&trigger);
+      dock_on_maximize_ &&
+      IsAnyWindowMaximizedOrSnappedOnBarMonitor(&trigger, &deferred_for_drag);
   tracked_dock_trigger_hwnd_ = trigger;
+  if (deferred_for_drag && !next_docked) {
+    ArmDockDragReleaseWatch();
+  }
 
   const bool effective_immediate = immediate || hidden_for_fullscreen_;
   const bool changed = (next_docked != is_docked_);
   if (effective_immediate && dock_morph_active_) {
     dock_morph_active_ = false;
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+    if (capture_) {
+      capture_->SetMorphBurstActive(false);
+    }
     RefreshWindowRegion(false, false);
   }
   if (!changed && !force_emit) {
@@ -5338,10 +5432,16 @@ void TaskbarShell::UpdateDockState(bool immediate, bool force_emit) {
     // in Flutter is never clipped while expanding from floating to docked.
     dock_morph_active_ = true;
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
-    SetTimer(self_hwnd_, kDockMorphFallbackTimerId, 700, nullptr);
+    SetTimer(self_hwnd_, kDockMorphFallbackTimerId, 1400, nullptr);
+    if (capture_) {
+      capture_->SetMorphBurstActive(true);
+    }
   } else if (effective_immediate) {
     dock_morph_active_ = false;
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+    if (capture_) {
+      capture_->SetMorphBurstActive(false);
+    }
   }
 
   RefreshWindowRegion(false, false);
@@ -5357,9 +5457,12 @@ void TaskbarShell::SetDockMorphActive(bool active) {
   }
   if (active) {
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
-    SetTimer(self_hwnd_, kDockMorphFallbackTimerId, 900, nullptr);
+    SetTimer(self_hwnd_, kDockMorphFallbackTimerId, 1400, nullptr);
   } else {
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
+  }
+  if (capture_) {
+    capture_->SetMorphBurstActive(active);
   }
   if (dock_morph_active_ == active) {
     return;
@@ -5392,10 +5495,34 @@ void TaskbarShell::OnDockMorphFallbackTimer() {
   if (self_hwnd_) {
     KillTimer(self_hwnd_, kDockMorphFallbackTimerId);
   }
+  if (capture_) {
+    capture_->SetMorphBurstActive(false);
+  }
   if (dock_morph_active_) {
     dock_morph_active_ = false;
     RefreshWindowRegion(false, false);
   }
+}
+
+void TaskbarShell::OnDockDragReleaseTimer() {
+  if (!self_hwnd_ || shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const bool lbutton_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+  const bool movesize_active =
+      active_movesize_hwnd_ != nullptr &&
+      IsWindowBeingDraggedOrResized(active_movesize_hwnd_);
+  if ((lbutton_down || movesize_active) && drag_release_poll_ticks_ < 125) {
+    ++drag_release_poll_ticks_;
+    return;
+  }
+  KillTimer(self_hwnd_, kDockDragReleaseTimerId);
+  drag_release_poll_ticks_ = 0;
+  if (!movesize_active) {
+    active_movesize_hwnd_ = nullptr;
+    active_movesize_since_ms_ = 0;
+  }
+  UpdateDockState(false, false);
 }
 
 void TaskbarShell::OnWorkAreaChanged() {
@@ -9526,7 +9653,7 @@ void TaskbarShell::InstallWinEventHooks() {
   };
   hook_range(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
   hook_range(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART);
-  hook_range(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND);
+  hook_range(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND);
   hook_range(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
   hook_range(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE);
   hook_range(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE);
@@ -9564,6 +9691,11 @@ void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
   }
   if (hwnd == self->self_hwnd_) {
     return;
+  }
+  if (event == EVENT_OBJECT_HIDE && self->active_movesize_hwnd_ &&
+      hwnd == self->active_movesize_hwnd_) {
+    self->active_movesize_hwnd_ = nullptr;
+    self->active_movesize_since_ms_ = 0;
   }
   if (event == EVENT_OBJECT_HIDE && self->winx_locked_hwnd_ &&
       hwnd == self->winx_locked_hwnd_) {
@@ -9638,15 +9770,26 @@ void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
     }
     if (event == EVENT_OBJECT_LOCATIONCHANGE) {
       // Lightweight top-level maximize/snap detector: skip child/tool windows
-      // in <1 us and coalesce continuous drags to a 35 ms throttle without
-      // triggering the heavyweight full-icon refresh timer.
+      // in <1 us, suppress mid-drag floating -> docked false positives while
+      // keeping instant docked -> floating restore and maximize responsiveness.
       if (self->dock_on_maximize_ && GetAncestor(hwnd, GA_ROOT) == hwnd) {
         const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         const bool likely_app =
             ((ex & WS_EX_APPWINDOW) != 0) ||
             ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) == 0);
         if (likely_app || hwnd == self->tracked_dock_trigger_hwnd_) {
-          self->ScheduleDockCheck(35);
+          self->last_location_change_hwnd_ = hwnd;
+          self->last_location_change_ms_ = GetTickCount64();
+          const bool zoomed = IsZoomed(hwnd) != FALSE;
+          const bool dragging_non_zoomed =
+              !zoomed &&
+              (hwnd == self->active_movesize_hwnd_ ||
+               (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+          if (!self->is_docked_ && dragging_non_zoomed) {
+            self->ArmDockDragReleaseWatch();
+          } else {
+            self->ScheduleDockCheck((zoomed || self->is_docked_) ? 25 : 95);
+          }
         }
       }
       return;
@@ -9656,7 +9799,23 @@ void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
     }
   }
 
+  if (event == EVENT_SYSTEM_MOVESIZESTART) {
+    if (GetAncestor(hwnd, GA_ROOT) == hwnd) {
+      self->active_movesize_hwnd_ = hwnd;
+      self->active_movesize_since_ms_ = GetTickCount64();
+    }
+    return;
+  }
+
   if (event == EVENT_SYSTEM_MOVESIZEEND) {
+    if (hwnd == self->active_movesize_hwnd_) {
+      self->active_movesize_hwnd_ = nullptr;
+      self->active_movesize_since_ms_ = 0;
+    }
+    if (self->self_hwnd_) {
+      KillTimer(self->self_hwnd_, kDockDragReleaseTimerId);
+    }
+    self->drag_release_poll_ticks_ = 0;
     if (self->dock_on_maximize_) {
       self->UpdateDockState(false, false);
     }
@@ -9664,6 +9823,10 @@ void CALLBACK TaskbarShell::WinEventProc(HWINEVENTHOOK /*hook*/,
   }
 
   if (event == EVENT_SYSTEM_FOREGROUND) {
+    if (self->active_movesize_hwnd_ && self->active_movesize_hwnd_ != hwnd) {
+      self->active_movesize_hwnd_ = nullptr;
+      self->active_movesize_since_ms_ = 0;
+    }
     const std::wstring exe =
         (hwnd && hwnd != self->self_hwnd_) ? GetProcessExeLower(hwnd) : L"";
     const bool is_native_start = (exe == L"startmenuexperiencehost.exe");

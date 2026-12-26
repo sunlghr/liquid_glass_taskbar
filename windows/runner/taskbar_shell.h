@@ -41,6 +41,8 @@ class TaskbarShell {
   static constexpr UINT_PTR kStartMenuRescanTimerId = 4010;
   static constexpr UINT_PTR kDockCheckTimerId = 4011;
   static constexpr UINT_PTR kDockMorphFallbackTimerId = 4012;
+  static constexpr UINT_PTR kDockDragReleaseTimerId = 4013;
+  static constexpr double kMorphElasticHeadroomLogical = 10.0;
 
   static constexpr UINT kWmOverflowFallback = WM_APP + 12;
   static constexpr UINT kWmStatusUpdated = WM_APP + 13;
@@ -106,6 +108,7 @@ class TaskbarShell {
   void OnStartMenuRescanTimer();
   void OnDockCheckTimer();
   void OnDockMorphFallbackTimer();
+  void OnDockDragReleaseTimer();
   void OnWorkAreaChanged();
   void OnOverflowFallbackMessage();
   void OnStatusUpdatedMessage();
@@ -331,7 +334,10 @@ class TaskbarShell {
   double CurrentVisualBarTopFromBottomLogical() const;
   bool IsWindowAtHomePosition() const;
   bool IsAnyWindowMaximizedOrSnappedOnBarMonitor(
-      HWND* out_trigger_hwnd = nullptr) const;
+      HWND* out_trigger_hwnd = nullptr,
+      bool* out_deferred_for_drag = nullptr) const;
+  bool IsWindowBeingDraggedOrResized(HWND hwnd) const;
+  void ArmDockDragReleaseWatch();
   flutter::EncodableMap BuildDockStateMap(bool immediate = false) const;
   void EmitDockState(bool immediate = false);
   void UpdateDockState(bool immediate = false, bool force_emit = false);
@@ -559,6 +565,11 @@ class TaskbarShell {
   bool dock_check_pending_ = false;
   bool flyout_location_hook_wanted_ = false;
   HWND tracked_dock_trigger_hwnd_ = nullptr;
+  HWND active_movesize_hwnd_ = nullptr;
+  ULONGLONG active_movesize_since_ms_ = 0;
+  HWND last_location_change_hwnd_ = nullptr;
+  ULONGLONG last_location_change_ms_ = 0;
+  int drag_release_poll_ticks_ = 0;
   double monitor_width_logical_ = 1920.0;
   double docked_bar_height_logical_ = 48.0;
   int docked_bar_height_px_ = 48;

@@ -1710,10 +1710,12 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
       animatedPill = Opacity(opacity: entryOpacity, child: animatedPill);
     }
 
+    final compactT = ((48.0 - _barHeight) / 6.0).clamp(0.0, 1.0);
+    final pillBottomPad = ui.lerpDouble(5.5, 3.5, compactT) ?? 5.5;
     return Align(
       alignment: Alignment.bottomCenter,
       child: Padding(
-        padding: EdgeInsets.only(bottom: _barHeight < 46.0 ? 3.5 : 5.5),
+        padding: EdgeInsets.only(bottom: pillBottomPad),
         child: animatedPill,
       ),
     );
@@ -1734,12 +1736,14 @@ class _LiquidTaskbarTabStripState extends State<LiquidTaskbarTabStrip>
       case _SlotKind.app:
         final win = slot.window!;
         final isRunningApp = win.isRunning;
+        final compactT = ((48.0 - _barHeight) / 6.0).clamp(0.0, 1.0);
+        final iconBottomPad = ui.lerpDouble(4.0, 3.0, compactT) ?? 4.0;
         iconWidget = Center(
           child: AnimatedPadding(
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOutCubic,
             padding: EdgeInsets.only(
-              bottom: isRunningApp ? (_barHeight < 46.0 ? 3.0 : 4.0) : 0.0,
+              bottom: isRunningApp ? iconBottomPad : 0.0,
             ),
             child: _buildAppIcon(win, iconSize),
           ),

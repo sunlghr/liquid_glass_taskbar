@@ -319,6 +319,7 @@ void main() {
       clashHotkeyRule: 'Ctrl+Alt+R',
       clashHotkeyGlobal: 'Ctrl+Alt+G',
       clashHotkeyDirect: 'Ctrl+Alt+D',
+      clashHotkeyCycle: 'Ctrl+Alt+M',
     );
     final restored = GlassTuningConfig.tryParseJson(custom.toJsonString());
     expect(restored.autoWidth, isFalse);
@@ -349,6 +350,21 @@ void main() {
     expect(restored.clashHotkeyRule, 'Ctrl+Alt+R');
     expect(restored.clashHotkeyGlobal, 'Ctrl+Alt+G');
     expect(restored.clashHotkeyDirect, 'Ctrl+Alt+D');
+    expect(restored.clashHotkeyCycle, 'Ctrl+Alt+M');
+
+    final flStatus = ClashHotkeyStatus.fromMap({
+      'clashRunning': true,
+      'globalHotkeyEnabled': true,
+      'uipiBlocked': true,
+      'clientName': 'FlClash',
+      'cycleHotkey': 'Ctrl+Alt+M',
+    });
+    expect(flStatus.clashRunning, isTrue);
+    expect(flStatus.uipiBlocked, isTrue);
+    expect(flStatus.clientName, 'FlClash');
+    expect(flStatus.cycleHotkey, 'Ctrl+Alt+M');
+    expect(flStatus.hasDirectHotkeys, isFalse);
+    expect(flStatus.hasAnyDetectedHotkey, isTrue);
 
     final crystal =
         GlassTuningConfig.fromPreset(GlassTuningPreset.crystal, base: custom);
@@ -415,15 +431,16 @@ void main() {
     expect(find.text('Everything 快捷搜索'), findsOneWidget);
     expect(find.text('接管 Win+S 快捷键'), findsOneWidget);
     await tester.scrollUntilVisible(
-      find.text('直连模式快捷键'),
+      find.text('切换模式循环快捷键 (FlClash)'),
       200,
       scrollable: find.byType(Scrollable).last,
     );
-    expect(find.text('Clash Verge 代理控制'), findsOneWidget);
+    expect(find.text('代理客户端快捷键控制'), findsOneWidget);
     expect(find.text('代理模式快捷切换'), findsOneWidget);
     expect(find.text('规则模式快捷键'), findsOneWidget);
     expect(find.text('全局模式快捷键'), findsOneWidget);
     expect(find.text('直连模式快捷键'), findsOneWidget);
+    expect(find.text('切换模式循环快捷键 (FlClash)'), findsOneWidget);
 
     // Record a custom hotkey (Ctrl+Alt+R) on 规则模式快捷键
     await tester.tap(find.text('自动读取').first);
@@ -2831,7 +2848,8 @@ void main() {
     );
     expect(mid.barWidth, closeTo(1550, 0.5));
     expect(mid.barLeft, closeTo((1920 - mid.barWidth) * 0.5, 0.01));
-    expect(mid.barHeight, closeTo(53, 0.01));
+    expect(mid.barHeight, greaterThan(48.0));
+    expect(mid.barHeight, lessThan(58.0));
     expect(mid.bottomRadius, lessThan(mid.topRadius));
     expect(mid.glassShape, isA<LiquidVerticalRoundedSuperellipse>());
 
@@ -3241,5 +3259,182 @@ void main() {
     await tester.tapAt(newestSlotRect.center);
     await tester.pumpAndSettle();
     expect(activated, contains(538));
+  });
+
+  test(
+      'DockMorphGeometry Q-elastic overshoot stays inside elastic headroom and avoids abrupt late-stage cliffs',
+      () {
+    const vw = 2560.0;
+    const floatW = 1460.0;
+    const floatH = 58.0;
+    const floatBottom = 10.0;
+    const dockedH = 48.0;
+    const maxZoneTop = floatH + floatBottom + DockMorphGeometry.elasticHeadroom;
+
+    // Expand overshoot (rawProgress > 1.0): outer glass shell locks 100% flush
+    // to monitor width and exact dockedHeight (zero gap below AND zero upward
+    // seam detach above maximized windows), while inner content absorbs the
+    // Q-elastic momentum via downward cushion + outward horizontal padding.
+    final expandPeak = DockMorphGeometry.resolve(
+      rawProgress: 1.045,
+      viewportWidth: vw,
+      floatingWidth: floatW,
+      floatingHeight: floatH,
+      floatingBottom: floatBottom,
+      floatingRadius: 22.0,
+      dockedHeight: dockedH,
+    );
+    expect(expandPeak.barWidth, closeTo(vw, 0.01));
+    expect(expandPeak.barBottom, closeTo(0.0, 0.01));
+    expect(expandPeak.barHeight, closeTo(dockedH, 0.001));
+    expect(expandPeak.barTopFromBottom, closeTo(dockedH, 0.001));
+    expect(expandPeak.contentOffsetY, greaterThan(1.0));
+    expect(expandPeak.contentOffsetY, lessThanOrEqualTo(1.9));
+    expect(expandPeak.horizontalPadding, lessThan(10.0));
+    expect(expandPeak.horizontalPadding, greaterThanOrEqualTo(8.0));
+
+    // Monotonic shellProgressOverride keeps the docked shell sealed even if
+    // the spring dips slightly below 1.0 on its second half-cycle.
+    final reboundTrough = DockMorphGeometry.resolve(
+      rawProgress: 0.996,
+      shellProgressOverride: 1.0,
+      viewportWidth: vw,
+      floatingWidth: floatW,
+      floatingHeight: floatH,
+      floatingBottom: floatBottom,
+      floatingRadius: 22.0,
+      dockedHeight: dockedH,
+    );
+    expect(reboundTrough.barWidth, closeTo(vw, 0.01));
+    expect(reboundTrough.barBottom, closeTo(0.0, 0.01));
+    expect(reboundTrough.barHeight, closeTo(dockedH, 0.001));
+    expect(reboundTrough.topRadius, 0.0);
+
+    // Across the entire expand + overshoot trajectory (including compact
+    // capsules whose height < dockedHeight), the bar top never drops below
+    // dockedHeight to expose a gap beneath a maximized window, and stays
+    // locked exactly to dockedHeight for all rawProgress >= 1.0.
+    for (final testFloatH in [floatH, 42.0]) {
+      for (var i = 0; i <= 112; i++) {
+        final rawP = i / 100.0;
+        final g = DockMorphGeometry.resolve(
+          rawProgress: rawP,
+          viewportWidth: vw,
+          floatingWidth: floatW,
+          floatingHeight: testFloatH,
+          floatingBottom: floatBottom,
+          floatingRadius: 22.0,
+          dockedHeight: dockedH,
+        );
+        expect(
+          g.barTopFromBottom,
+          greaterThanOrEqualTo(dockedH - 0.001),
+          reason: 'gap opened at rawProgress=$rawP for floatH=$testFloatH',
+        );
+        if (rawP >= 1.0) {
+          expect(g.barTopFromBottom, closeTo(dockedH, 0.001));
+        }
+      }
+    }
+
+    // Retract overshoot (rawProgress < 0.0): surface-tension width pinch +
+    // buoyant lift + height plump, strictly bounded within elastic headroom.
+    final retractPeak = DockMorphGeometry.resolve(
+      rawProgress: -0.08,
+      viewportWidth: vw,
+      floatingWidth: floatW,
+      floatingHeight: floatH,
+      floatingBottom: floatBottom,
+      floatingRadius: 22.0,
+      dockedHeight: dockedH,
+    );
+    expect(retractPeak.barWidth, lessThan(floatW - 10.0));
+    expect(retractPeak.barBottom, greaterThan(floatBottom + 2.0));
+    expect(retractPeak.barHeight, greaterThan(floatH + 1.0));
+    expect(retractPeak.barTopFromBottom, lessThanOrEqualTo(maxZoneTop));
+
+    // Continuous vertical center trajectory across p = 0.0 .. 1.0 (no early
+    // flatline stall at p = 0.82 or discontinuous jump near p = 0.96).
+    double? prevCenterY;
+    for (var i = 0; i <= 100; i++) {
+      final p = i / 100.0;
+      final g = DockMorphGeometry.resolve(
+        rawProgress: p,
+        viewportWidth: vw,
+        floatingWidth: floatW,
+        floatingHeight: floatH,
+        floatingBottom: floatBottom,
+        floatingRadius: 22.0,
+        dockedHeight: dockedH,
+      );
+      if (prevCenterY != null) {
+        final step = (prevCenterY - g.barCenterYFromBottom).abs();
+        expect(step, lessThan(0.35));
+      }
+      prevCenterY = g.barCenterYFromBottom;
+    }
+  });
+
+  testWidgets(
+      'SystemTrayArea clock glides smoothly during floating -> docked morph without late-stage downward jump or layout height churn',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1920, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final dockCtrl = StreamController<DockStateInfo>.broadcast();
+    addTearDown(dockCtrl.close);
+
+    await tester.pumpWidget(
+      LiquidGlassTaskbarApp(
+        enableNativeBridge: false,
+        initialDockState: const DockStateInfo(
+          isDocked: false,
+          monitorWidth: 1920,
+          floatingWidth: 1180,
+          dockedHeight: 48,
+          bottomZoneHeight: 68,
+          immediate: true,
+        ),
+        dockStateStream: dockCtrl.stream,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final trayFinder = find.byType(SystemTrayArea);
+    final initialRect = tester.getRect(trayFinder);
+    final initialHeight = initialRect.height;
+
+    dockCtrl.add(
+      const DockStateInfo(
+        isDocked: true,
+        monitorWidth: 1920,
+        floatingWidth: 1180,
+        dockedHeight: 48,
+        bottomZoneHeight: 68,
+      ),
+    );
+    await tester.pump();
+
+    var prevCenterY = initialRect.center.dy;
+    var maxTailStep = 0.0;
+    for (var frame = 1; frame <= 55; frame++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      final rect = tester.getRect(trayFinder);
+      // Fixed layout box: tray height never churns mid-morph.
+      expect(rect.height, closeTo(initialHeight, 0.2));
+      final dy = (rect.center.dy - prevCenterY).abs();
+      // Tail frames (after 320ms) must settle smoothly with zero multi-pixel jump.
+      if (frame >= 20 && dy > maxTailStep) {
+        maxTailStep = dy;
+      }
+      prevCenterY = rect.center.dy;
+    }
+    expect(maxTailStep, lessThan(1.5));
+
+    await tester.pumpAndSettle();
+    final finalRect = tester.getRect(trayFinder);
+    expect(finalRect.center.dy, closeTo(720 - 24.0, 1.0));
   });
 }

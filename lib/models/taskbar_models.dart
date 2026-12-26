@@ -249,31 +249,43 @@ class ClashHotkeyStatus {
   const ClashHotkeyStatus({
     this.clashRunning = false,
     this.globalHotkeyEnabled = false,
+    this.uipiBlocked = false,
+    this.clientName = '',
     this.ruleHotkey = '',
     this.globalHotkey = '',
     this.directHotkey = '',
+    this.cycleHotkey = '',
   });
 
   factory ClashHotkeyStatus.fromMap(Map<Object?, Object?> map) {
     return ClashHotkeyStatus(
       clashRunning: (map['clashRunning'] as bool?) ?? false,
       globalHotkeyEnabled: (map['globalHotkeyEnabled'] as bool?) ?? false,
+      uipiBlocked: (map['uipiBlocked'] as bool?) ?? false,
+      clientName: (map['clientName'] as String?) ?? '',
       ruleHotkey: (map['ruleHotkey'] as String?) ?? '',
       globalHotkey: (map['globalHotkey'] as String?) ?? '',
       directHotkey: (map['directHotkey'] as String?) ?? '',
+      cycleHotkey: (map['cycleHotkey'] as String?) ?? '',
     );
   }
 
   final bool clashRunning;
   final bool globalHotkeyEnabled;
+  final bool uipiBlocked;
+  final String clientName;
   final String ruleHotkey;
   final String globalHotkey;
   final String directHotkey;
+  final String cycleHotkey;
 
-  bool get hasAnyDetectedHotkey =>
+  bool get hasDirectHotkeys =>
       ruleHotkey.isNotEmpty ||
       globalHotkey.isNotEmpty ||
       directHotkey.isNotEmpty;
+
+  bool get hasAnyDetectedHotkey =>
+      hasDirectHotkeys || cycleHotkey.isNotEmpty;
 }
 
 class StartupStatus {
@@ -959,6 +971,7 @@ class GlassTuningConfig {
     this.clashHotkeyRule = '',
     this.clashHotkeyGlobal = '',
     this.clashHotkeyDirect = '',
+    this.clashHotkeyCycle = '',
   });
 
   // Basic layout
@@ -1001,6 +1014,7 @@ class GlassTuningConfig {
   final String clashHotkeyRule;
   final String clashHotkeyGlobal;
   final String clashHotkeyDirect;
+  final String clashHotkeyCycle;
 
   double get slotWidth => (iconSize + 18.0 + iconSpacing).clamp(40.0, 72.0);
 
@@ -1038,6 +1052,7 @@ class GlassTuningConfig {
     String? clashHotkeyRule,
     String? clashHotkeyGlobal,
     String? clashHotkeyDirect,
+    String? clashHotkeyCycle,
   }) {
     return GlassTuningConfig(
       autoWidth: autoWidth ?? this.autoWidth,
@@ -1075,6 +1090,7 @@ class GlassTuningConfig {
       clashHotkeyRule: clashHotkeyRule ?? this.clashHotkeyRule,
       clashHotkeyGlobal: clashHotkeyGlobal ?? this.clashHotkeyGlobal,
       clashHotkeyDirect: clashHotkeyDirect ?? this.clashHotkeyDirect,
+      clashHotkeyCycle: clashHotkeyCycle ?? this.clashHotkeyCycle,
     );
   }
 
@@ -1169,6 +1185,7 @@ class GlassTuningConfig {
         'clashHotkeyRule': clashHotkeyRule,
         'clashHotkeyGlobal': clashHotkeyGlobal,
         'clashHotkeyDirect': clashHotkeyDirect,
+        'clashHotkeyCycle': clashHotkeyCycle,
       };
 
   String toJsonString() => jsonEncode(toJson());
@@ -1221,6 +1238,7 @@ class GlassTuningConfig {
       clashHotkeyRule: ((map['clashHotkeyRule'] as String?) ?? '').trim(),
       clashHotkeyGlobal: ((map['clashHotkeyGlobal'] as String?) ?? '').trim(),
       clashHotkeyDirect: ((map['clashHotkeyDirect'] as String?) ?? '').trim(),
+      clashHotkeyCycle: ((map['clashHotkeyCycle'] as String?) ?? '').trim(),
     );
   }
 

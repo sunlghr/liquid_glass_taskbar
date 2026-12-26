@@ -348,16 +348,20 @@ class _RenderAnalyticLens extends RenderBox {
       if (node is RenderOpacity && node.opacity < 0.999) {
         return (Offset.zero, true);
       }
-      if (!foundBackdrop && node is RenderBackdropFilter) {
-        final global = MatrixUtils.transformRect(
-          node.getTransformTo(null),
-          Offset.zero & node.size,
-        );
-        passOrigin = Offset(
-          (global.left * dpr).floorToDouble(),
-          (global.top * dpr).floorToDouble(),
-        );
-        foundBackdrop = true;
+      if (!foundBackdrop &&
+          (node is RenderBackdropFilter || node is RenderShaderMask)) {
+        final box = node as RenderBox;
+        if (box.hasSize) {
+          final global = MatrixUtils.transformRect(
+            box.getTransformTo(null),
+            Offset.zero & box.size,
+          );
+          passOrigin = Offset(
+            (global.left * dpr).floorToDouble(),
+            (global.top * dpr).floorToDouble(),
+          );
+          foundBackdrop = true;
+        }
       }
       node = node.parent;
     }

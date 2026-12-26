@@ -199,6 +199,9 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         clashHotkeyDirect: _clashHotkeys.directHotkey.isNotEmpty
             ? _clashHotkeys.directHotkey
             : _config.clashHotkeyDirect,
+        clashHotkeyCycle: _clashHotkeys.cycleHotkey.isNotEmpty
+            ? _clashHotkeys.cycleHotkey
+            : _config.clashHotkeyCycle,
       ),
       immediate: true,
     );
@@ -1255,7 +1258,7 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
         ],
       ),
       const SizedBox(height: 22),
-      _SectionTitle('Clash Verge 代理控制', subFg),
+      _SectionTitle('代理客户端快捷键控制', subFg),
       const SizedBox(height: 10),
       _GlassSurfaceCard(
         isDark: isDark,
@@ -1310,6 +1313,20 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
             subFg: subFg,
             onChanged: (v) => _updateConfig(
               _config.copyWith(clashHotkeyDirect: v),
+              immediate: true,
+            ),
+          ),
+          _CardDivider(isDark: isDark),
+          _HotkeyCaptureRow(
+            title: '切换模式循环快捷键 (FlClash)',
+            value: _config.clashHotkeyCycle,
+            detectedFallback: _clashHotkeys.cycleHotkey,
+            enabled: _config.enableClashHotkeyControl,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onChanged: (v) => _updateConfig(
+              _config.copyWith(clashHotkeyCycle: v),
               immediate: true,
             ),
           ),
@@ -2900,23 +2917,31 @@ class _ClashHotkeyStatusFooter extends StatelessWidget {
   Widget build(BuildContext context) {
     final Color dotColor;
     final String statusText;
+    final clientLabel =
+        status.clientName.isNotEmpty ? status.clientName : 'Clash / FlClash';
     if (!nativeBridgeEnabled) {
       dotColor = subFg.withValues(alpha: 0.55);
-      statusText = '留空时自动读取本地全局快捷键';
+      statusText = '留空时自动读取 Clash Verge / FlClash 本地快捷键';
+    } else if (status.clashRunning && status.uipiBlocked) {
+      dotColor = const Color(0xFFFF453A);
+      statusText = '$clientLabel 以管理员运行，需在「启动与管理」开启管理员权限才能发送快捷键';
     } else if (status.clashRunning && status.globalHotkeyEnabled) {
-      if (status.hasAnyDetectedHotkey) {
+      if (status.hasDirectHotkeys) {
         dotColor = const Color(0xFF22C55E);
-        statusText = '已读取本地全局快捷键';
+        statusText = '$clientLabel 运行中 · 已读取本地全局快捷键';
+      } else if (status.cycleHotkey.isNotEmpty) {
+        dotColor = const Color(0xFF22C55E);
+        statusText = '$clientLabel 运行中 · 已读取模式循环快捷键';
       } else {
         dotColor = const Color(0xFFF59E0B);
-        statusText = '运行中，未配置模式快捷键';
+        statusText = '$clientLabel 运行中 · 未配置模式快捷键';
       }
     } else if (status.clashRunning && !status.globalHotkeyEnabled) {
       dotColor = const Color(0xFFF59E0B);
-      statusText = '全局快捷键未开启';
+      statusText = '$clientLabel 全局快捷键未开启';
     } else {
       dotColor = subFg.withValues(alpha: 0.55);
-      statusText = 'Clash Verge 未运行';
+      statusText = '代理客户端未运行 (Clash Verge / FlClash)';
     }
 
     Widget miniButton(String label, VoidCallback? onTap) {

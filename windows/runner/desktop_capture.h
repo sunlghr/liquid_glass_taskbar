@@ -129,6 +129,11 @@ class DesktopCapture {
   // Resets adaptive static backoff immediately (e.g. on window focus/move).
   void NotifyActivity();
 
+  // Enables a brief ~30 FPS capture burst with immediate worker wake during
+  // floating <-> docked morph animations so pre-maximize overlapped window
+  // pixels clear out immediately without lingering ghost frames.
+  void SetMorphBurstActive(bool active);
+
   // Takes ONE tightly-cropped synchronous initial frame for the active overlay
   // into |overlay_texture_id_|. In Magnification mode with a dedicated
   // overlay Magnifier channel, both the bottom bar and the active overlay
@@ -410,6 +415,7 @@ class DesktopCapture {
   std::atomic<bool> overlay_active_{false};
   std::atomic<bool> overlay_trim_requested_{false};
   std::atomic<bool> activity_wake_{false};
+  std::atomic<bool> morph_burst_active_{false};
   std::atomic<bool> screenshot_frozen_{false};
   std::atomic<uint64_t> gdi_affinity_grace_until_ms_{0};
   std::atomic<int> bar_height_px_{96};

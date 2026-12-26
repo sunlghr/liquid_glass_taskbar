@@ -29,6 +29,7 @@ namespace {
 //     15 FPS active (66 ms) / 12 FPS ambient (83 ms)
 //   - Static backoff: 6.7 FPS (150 ms) -> 4 FPS (250 ms), pixel-diff skips uploads
 //   - Open spring grace window (240 ms) preserves full-FPS bloom before live ticks
+constexpr auto kMorphBurstCaptureInterval = std::chrono::milliseconds(33);
 constexpr auto kActiveCaptureInterval = std::chrono::milliseconds(50);
 constexpr auto kAmbientWallpaperInterval = std::chrono::milliseconds(80);
 constexpr auto kSmallOverlayAmbientInterval = std::chrono::milliseconds(66);
@@ -557,6 +558,7 @@ bool DesktopCapture::Start(FlutterDesktopTextureRegistrarRef registrar,
   overlay_active_.store(false, std::memory_order_release);
   overlay_trim_requested_.store(false, std::memory_order_release);
   activity_wake_.store(false, std::memory_order_release);
+  morph_burst_active_.store(false, std::memory_order_release);
   gdi_affinity_grace_until_ms_.store(0, std::memory_order_release);
   unchanged_streak_.store(0, std::memory_order_release);
   overlay_unchanged_streak_.store(0, std::memory_order_release);
@@ -875,6 +877,19 @@ void DesktopCapture::NotifyActivity() {
   if (prev_bar >= 8 || prev_ov >= 8) {
     activity_wake_.store(true, std::memory_order_release);
     wake_cv_.notify_one();
+  }
+}
+
+void DesktopCapture::SetMorphBurstActive(bool active) {
+  const bool prev =
+      morph_burst_active_.exchange(active, std::memory_order_acq_rel);
+  if (active) {
+    last_activity_ms_.store(GetTickCount64(), std::memory_order_release);
+    unchanged_streak_.store(0, std::memory_order_release);
+    activity_wake_.store(true, std::memory_order_release);
+    wake_cv_.notify_one();
+  } else if (prev) {
+    last_activity_ms_.store(GetTickCount64(), std::memory_order_release);
   }
 }
 
@@ -2722,7 +2737,9 @@ void DesktopCapture::WorkerLoop() {
         }
 
         auto target_interval = kActiveCaptureInterval;
-        if (streak >= 20) {
+        if (morph_burst_active_.load(std::memory_order_acquire)) {
+          target_interval = kMorphBurstCaptureInterval;
+        } else if (streak >= 20) {
           target_interval = kDeepIdleInterval;
         } else if (streak >= 8) {
           target_interval = kSlowStaticInterval;

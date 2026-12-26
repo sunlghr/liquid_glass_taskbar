@@ -37,17 +37,21 @@ struct ControlCenterSnapshot {
 
 struct ClashHotkeyConfig {
   bool enabled = true;
-  std::string rule_hotkey;    // Empty => auto-read clash_mode_rule from verge.yaml
-  std::string global_hotkey;  // Empty => auto-read clash_mode_global from verge.yaml
-  std::string direct_hotkey;  // Empty => auto-read clash_mode_direct from verge.yaml
+  std::string rule_hotkey;    // Empty => auto-read from Clash Verge / FlClash
+  std::string global_hotkey;  // Empty => auto-read from Clash Verge / FlClash
+  std::string direct_hotkey;  // Empty => auto-read from Clash Verge / FlClash
+  std::string cycle_hotkey;   // Empty => auto-read FlClash HotAction.mode
 };
 
 struct ClashVergeHotkeyInfo {
   bool clash_running = false;
   bool global_hotkey_enabled = false;
+  bool uipi_blocked = false;
+  std::string client_name;  // "Clash Verge", "FlClash", or ""
   std::string rule_hotkey;
   std::string global_hotkey;
   std::string direct_hotkey;
+  std::string cycle_hotkey;
 };
 
 struct StartMenuAppEntry {

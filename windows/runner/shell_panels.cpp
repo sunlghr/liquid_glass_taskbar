@@ -10,6 +10,7 @@
 
 #include "shell_panels.h"
 #include "json_value.h"
+#include "process_elevation.h"
 
 #include <mmdeviceapi.h>
 #include <propsys.h>
@@ -20,6 +21,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
 #include <wincodec.h>
 #include <windows.applicationmodel.h>
 #include <windows.devices.radios.h>
@@ -34,9 +36,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -1596,25 +1600,60 @@ ULONGLONG GetFileLastWriteTime64(const std::wstring& path) {
   return uli.QuadPart;
 }
 
+bool ReadTextFileWithShareRetry(const std::wstring& path,
+                                size_t max_bytes,
+                                std::string* out_content) {
+  if (path.empty() || !out_content) return false;
+  out_content->clear();
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    // Always include FILE_SHARE_DELETE so reading never interferes with
+    // atomic temp-file rename writes (e.g. FlClash AtomicFilePreferencesStore).
+    HANDLE f = CreateFileW(
+        path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+      const DWORD err = GetLastError();
+      if ((err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED ||
+           err == ERROR_FILE_NOT_FOUND) &&
+          attempt < 2) {
+        Sleep(10);
+        continue;
+      }
+      return false;
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 ||
+        static_cast<uint64_t>(sz.QuadPart) > max_bytes) {
+      CloseHandle(f);
+      return false;
+    }
+    std::string buf(static_cast<size_t>(sz.QuadPart), '\0');
+    DWORD read_bytes = 0;
+    const BOOL ok = ReadFile(f, buf.data(), static_cast<DWORD>(buf.size()),
+                             &read_bytes, nullptr);
+    CloseHandle(f);
+    if (!ok || read_bytes == 0) {
+      if (attempt < 2) {
+        Sleep(10);
+        continue;
+      }
+      return false;
+    }
+    buf.resize(read_bytes);
+    *out_content = std::move(buf);
+    return true;
+  }
+  return false;
+}
+
 bool ReadYamlModeFromFile(const std::wstring& yaml_path,
                           std::string* out_mode) {
   if (yaml_path.empty() || !out_mode) return false;
-  HANDLE f = CreateFileW(yaml_path.c_str(), GENERIC_READ,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return false;
-  LARGE_INTEGER sz{};
-  if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 1024 * 1024) {
-    CloseHandle(f);
+  std::string content;
+  if (!ReadTextFileWithShareRetry(yaml_path, 1024 * 1024, &content)) {
     return false;
   }
-  std::string content(static_cast<size_t>(sz.QuadPart), '\0');
-  DWORD read_bytes = 0;
-  BOOL ok = ReadFile(f, content.data(), static_cast<DWORD>(content.size()),
-                     &read_bytes, nullptr);
-  CloseHandle(f);
-  if (!ok || read_bytes == 0) return false;
-  content.resize(read_bytes);
 
   size_t pos = 0;
   while (pos < content.size()) {
@@ -1664,22 +1703,10 @@ void ReadClashVergeHotkeysFile(bool* out_global_enabled,
   const std::wstring path = GetVergeSettingsYamlPath();
   if (path.empty()) return;
 
-  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return;
-  LARGE_INTEGER sz{};
-  if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 512 * 1024) {
-    CloseHandle(f);
+  std::string content;
+  if (!ReadTextFileWithShareRetry(path, 512 * 1024, &content)) {
     return;
   }
-  std::string content(static_cast<size_t>(sz.QuadPart), '\0');
-  DWORD read_bytes = 0;
-  BOOL ok = ReadFile(f, content.data(), static_cast<DWORD>(content.size()),
-                     &read_bytes, nullptr);
-  CloseHandle(f);
-  if (!ok || read_bytes == 0) return;
-  content.resize(read_bytes);
 
   bool global_hotkey_enabled = true;
   bool in_hotkeys = false;
@@ -1876,7 +1903,34 @@ bool ParseHotkeyComboToVks(const std::string& combo,
   return *out_main_vk != 0;
 }
 
-bool IsClashVergeHotkeyHostRunning() {
+bool IsProcessPidElevated(DWORD pid) {
+  if (pid == 0) return false;
+  const bool self_elevated = process_elevation::IsCurrentProcessElevated();
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!proc) {
+    // Medium-IL callers get ERROR_ACCESS_DENIED when probing a High-IL/SYSTEM
+    // process owned by a privileged token.
+    return !self_elevated && GetLastError() == ERROR_ACCESS_DENIED;
+  }
+  HANDLE tok = nullptr;
+  bool elevated = false;
+  if (OpenProcessToken(proc, TOKEN_QUERY, &tok) && tok) {
+    TOKEN_ELEVATION te{};
+    DWORD ret_len = 0;
+    if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &ret_len)) {
+      elevated = (te.TokenIsElevated != 0);
+    }
+    CloseHandle(tok);
+  } else if (!self_elevated && GetLastError() == ERROR_ACCESS_DENIED) {
+    // Same-user High-IL process denies TOKEN_QUERY to a Medium-IL caller.
+    elevated = true;
+  }
+  CloseHandle(proc);
+  return elevated;
+}
+
+bool FindClashVergeHotkeyHost(DWORD* out_pid) {
+  if (out_pid) *out_pid = 0;
   HWND hwnd = nullptr;
   while ((hwnd = FindWindowExW(nullptr, hwnd, L"global_hotkey_app", nullptr)) !=
          nullptr) {
@@ -1896,60 +1950,423 @@ bool IsClashVergeHotkeyHostRunning() {
       }
     }
     CloseHandle(proc);
-    if (match) return true;
+    if (match) {
+      if (out_pid) *out_pid = pid;
+      return true;
+    }
   }
   return false;
 }
 
-bool TrySwitchModeViaClashVergeHotkey(const ClashHotkeyConfig& hotkey_cfg,
-                                      const std::string& mode) {
-  if (!hotkey_cfg.enabled) {
+bool FindFlClashProcess(DWORD* out_pid, std::wstring* out_exe_dir) {
+  if (out_pid) *out_pid = 0;
+  if (out_exe_dir) out_exe_dir->clear();
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  PROCESSENTRY32W pe{};
+  pe.dwSize = sizeof(pe);
+  bool found = false;
+  if (Process32FirstW(snap, &pe)) {
+    do {
+      const std::wstring exe = ToLowerW(std::wstring(pe.szExeFile));
+      if (exe == L"flclash.exe") {
+        found = true;
+        if (out_pid) *out_pid = pe.th32ProcessID;
+        if (out_exe_dir) {
+          HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                    pe.th32ProcessID);
+          if (proc) {
+            wchar_t path[MAX_PATH] = {};
+            DWORD len = ARRAYSIZE(path);
+            if (QueryFullProcessImageNameW(proc, 0, path, &len) && len > 0) {
+              std::wstring full(path, len);
+              const size_t slash = full.find_last_of(L"\\/");
+              if (slash != std::wstring::npos) {
+                *out_exe_dir = full.substr(0, slash);
+              }
+            }
+            CloseHandle(proc);
+          }
+        }
+        break;
+      }
+    } while (Process32NextW(snap, &pe));
+  }
+  CloseHandle(snap);
+  return found;
+}
+
+std::wstring ResolveFlClashPrefsPath(const std::wstring& exe_dir) {
+  PWSTR appdata = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr,
+                                     &appdata)) &&
+      appdata) {
+    std::wstring standard =
+        std::wstring(appdata) + L"\\com.follow\\clash\\shared_preferences.json";
+    CoTaskMemFree(appdata);
+    if (GetFileAttributesW(standard.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      return standard;
+    }
+    if (!exe_dir.empty()) {
+      const std::wstring portable1 = exe_dir + L"\\shared_preferences.json";
+      if (GetFileAttributesW(portable1.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return portable1;
+      }
+      const std::wstring portable2 =
+          exe_dir + L"\\data\\shared_preferences.json";
+      if (GetFileAttributesW(portable2.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return portable2;
+      }
+    }
+    return standard;
+  }
+  return {};
+}
+
+// Maps Flutter PhysicalKeyboardKey.usbHidUsage (USB HID Usage Page 0x07, as
+// serialized by FlClash HotKeyAction.key) to canonical key token strings
+// accepted by ParseHotkeyComboToVks(). Also handles legacy ASCII key IDs.
+std::string FlClashKeyCodeToToken(uint64_t code) {
+  if (code >= 0x00070004ULL && code <= 0x0007001DULL) {
+    return std::string(1, static_cast<char>('A' + (code - 0x00070004ULL)));
+  }
+  if (code >= 0x0007001EULL && code <= 0x00070026ULL) {
+    return std::string(1, static_cast<char>('1' + (code - 0x0007001EULL)));
+  }
+  if (code == 0x00070027ULL) return "0";
+  if (code >= 0x0007003AULL && code <= 0x00070045ULL) {
+    return "F" + std::to_string(1 + (code - 0x0007003AULL));
+  }
+  if (code >= 0x00070068ULL && code <= 0x00070073ULL) {
+    return "F" + std::to_string(13 + (code - 0x00070068ULL));
+  }
+  if (code >= 0x00070059ULL && code <= 0x00070061ULL) {
+    return "Numpad" + std::to_string(1 + (code - 0x00070059ULL));
+  }
+  switch (code) {
+    case 0x00070028ULL:
+      return "Enter";
+    case 0x0007002AULL:
+      return "Backspace";
+    case 0x0007002BULL:
+      return "Tab";
+    case 0x0007002CULL:
+      return "Space";
+    case 0x0007002DULL:
+      return "-";
+    case 0x0007002EULL:
+      return "=";
+    case 0x0007002FULL:
+      return "[";
+    case 0x00070030ULL:
+      return "]";
+    case 0x00070031ULL:
+      return "\\";
+    case 0x00070033ULL:
+      return ";";
+    case 0x00070034ULL:
+      return "'";
+    case 0x00070035ULL:
+      return "`";
+    case 0x00070036ULL:
+      return ",";
+    case 0x00070037ULL:
+      return ".";
+    case 0x00070038ULL:
+      return "/";
+    case 0x00070049ULL:
+      return "Insert";
+    case 0x0007004AULL:
+      return "Home";
+    case 0x0007004BULL:
+      return "PageUp";
+    case 0x0007004CULL:
+      return "Delete";
+    case 0x0007004DULL:
+      return "End";
+    case 0x0007004EULL:
+      return "PageDown";
+    case 0x0007004FULL:
+      return "Right";
+    case 0x00070050ULL:
+      return "Left";
+    case 0x00070051ULL:
+      return "Down";
+    case 0x00070052ULL:
+      return "Up";
+    case 0x00070062ULL:
+      return "Numpad0";
+    default:
+      break;
+  }
+  // Legacy LogicalKeyboardKey ASCII range fallback.
+  if (code >= 0x20ULL && code <= 0x7EULL) {
+    if (code == 0x20ULL) return "Space";
+    const char ch =
+        static_cast<char>(std::toupper(static_cast<unsigned char>(code)));
+    return std::string(1, ch);
+  }
+  return {};
+}
+
+struct FlClashPrefs {
+  bool loaded = false;
+  ULONGLONG mtime = 0;
+  std::string mode;  // "rule", "global", "direct"
+  std::string rule_hotkey;
+  std::string global_hotkey;
+  std::string direct_hotkey;
+  std::string cycle_hotkey;
+
+  bool has_any_mode_hotkey() const {
+    return !rule_hotkey.empty() || !global_hotkey.empty() ||
+           !direct_hotkey.empty() || !cycle_hotkey.empty();
+  }
+};
+
+std::string NormalizeProxyMode(std::string m) {
+  m = TrimAscii(std::move(m));
+  for (char& ch : m) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (m == "rule" || m == "global" || m == "direct") {
+    return m;
+  }
+  return {};
+}
+
+bool ReadFlClashPrefs(const std::wstring& exe_dir, FlClashPrefs* out) {
+  if (!out) return false;
+  *out = FlClashPrefs{};
+  const std::wstring path = ResolveFlClashPrefsPath(exe_dir);
+  if (path.empty()) return false;
+
+  out->mtime = GetFileLastWriteTime64(path);
+  std::string raw;
+  // FlClash shared_preferences.json embeds profiles/rules metadata and can
+  // exceed 1 MB on large subscriptions; cap safely at 8 MB.
+  if (!ReadTextFileWithShareRetry(path, 8 * 1024 * 1024, &raw)) {
     return false;
   }
 
-  std::string custom_combo;
-  if (mode == "rule") {
-    custom_combo = TrimAscii(hotkey_cfg.rule_hotkey);
-  } else if (mode == "global") {
-    custom_combo = TrimAscii(hotkey_cfg.global_hotkey);
-  } else if (mode == "direct") {
-    custom_combo = TrimAscii(hotkey_cfg.direct_hotkey);
-  } else {
+  lg_json::Value outer;
+  if (!lg_json::Parse(raw, &outer) || !outer.IsObject()) {
     return false;
   }
+  out->loaded = true;
 
-  const bool using_custom = !custom_combo.empty();
-  std::string combo = custom_combo;
-  if (!using_custom) {
+  std::string config_str;
+  if (outer.GetString("flutter.config", &config_str) && !config_str.empty()) {
+    lg_json::Value cfg;
+    if (lg_json::Parse(config_str, &cfg) && cfg.IsObject()) {
+      if (const lg_json::Value* patch = cfg.Find("patchClashConfig");
+          patch && patch->IsObject()) {
+        std::string mode_raw;
+        if (patch->GetString("mode", &mode_raw)) {
+          out->mode = NormalizeProxyMode(mode_raw);
+        }
+      }
+      if (const lg_json::Value* actions = cfg.Find("hotKeyActions");
+          actions && actions->IsArray()) {
+        for (const lg_json::Value& item : actions->AsArray()) {
+          if (!item.IsObject()) continue;
+          std::string action;
+          double key_num = 0.0;
+          if (!item.GetString("action", &action) ||
+              !item.GetNumber("key", &key_num) || key_num <= 0.0) {
+            continue;
+          }
+          const lg_json::Value* mods_val = item.Find("modifiers");
+          if (!mods_val || !mods_val->IsArray()) continue;
+
+          bool has_ctrl = false;
+          bool has_alt = false;
+          bool has_shift = false;
+          bool has_meta = false;
+          for (const lg_json::Value& m : mods_val->AsArray()) {
+            if (!m.IsString()) continue;
+            std::string ms = TrimAscii(m.AsString());
+            for (char& ch : ms) {
+              ch = static_cast<char>(
+                  std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if (ms == "control" || ms == "ctrl") has_ctrl = true;
+            if (ms == "alt" || ms == "option") has_alt = true;
+            if (ms == "shift") has_shift = true;
+            if (ms == "meta" || ms == "super" || ms == "win" ||
+                ms == "command") {
+              has_meta = true;
+            }
+          }
+          if (!has_ctrl && !has_alt && !has_shift && !has_meta) {
+            continue;
+          }
+
+          const uint64_t code = static_cast<uint64_t>(std::llround(key_num));
+          const std::string key_tok = FlClashKeyCodeToToken(code);
+          if (key_tok.empty()) continue;
+
+          std::string combo;
+          if (has_ctrl) combo += "Ctrl+";
+          if (has_alt) combo += "Alt+";
+          if (has_shift) combo += "Shift+";
+          if (has_meta) combo += "Super+";
+          combo += key_tok;
+
+          if (action == "ruleMode") {
+            out->rule_hotkey = std::move(combo);
+          } else if (action == "globalMode") {
+            out->global_hotkey = std::move(combo);
+          } else if (action == "directMode") {
+            out->direct_hotkey = std::move(combo);
+          } else if (action == "mode") {
+            out->cycle_hotkey = std::move(combo);
+          }
+        }
+      }
+    }
+  }
+
+  // Legacy FlClash fallback: mode stored under separate "flutter.clash_config".
+  if (out->mode.empty()) {
+    std::string clash_cfg_str;
+    if (outer.GetString("flutter.clash_config", &clash_cfg_str) &&
+        !clash_cfg_str.empty()) {
+      lg_json::Value clash_cfg;
+      if (lg_json::Parse(clash_cfg_str, &clash_cfg) && clash_cfg.IsObject()) {
+        std::string mode_raw;
+        if (clash_cfg.GetString("mode", &mode_raw)) {
+          out->mode = NormalizeProxyMode(mode_raw);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+enum class ProxyClientKind {
+  kNone,
+  kClashVerge,
+  kFlClash,
+};
+
+struct DetectedProxyClient {
+  ProxyClientKind kind = ProxyClientKind::kNone;
+  DWORD pid = 0;
+  bool uipi_blocked = false;
+  bool global_hotkey_enabled = false;
+  std::wstring flclash_exe_dir;
+  FlClashPrefs flclash_prefs{};
+  std::string rule_hotkey;
+  std::string global_hotkey;
+  std::string direct_hotkey;
+  std::string cycle_hotkey;
+};
+
+DetectedProxyClient DetectActiveProxyClient() {
+  DWORD verge_pid = 0;
+  const bool verge_running = FindClashVergeHotkeyHost(&verge_pid);
+
+  DWORD flclash_pid = 0;
+  std::wstring flclash_dir;
+  const bool flclash_running = FindFlClashProcess(&flclash_pid, &flclash_dir);
+
+  DetectedProxyClient out{};
+  const bool self_elevated = process_elevation::IsCurrentProcessElevated();
+
+  auto populate_verge = [&]() {
+    out.kind = ProxyClientKind::kClashVerge;
+    out.pid = verge_pid;
+    out.uipi_blocked = !self_elevated && IsProcessPidElevated(verge_pid);
+    ReadClashVergeHotkeysFile(&out.global_hotkey_enabled, &out.rule_hotkey,
+                              &out.global_hotkey, &out.direct_hotkey);
+  };
+
+  auto populate_flclash = [&]() {
+    out.kind = ProxyClientKind::kFlClash;
+    out.pid = flclash_pid;
+    out.flclash_exe_dir = flclash_dir;
+    out.uipi_blocked = !self_elevated && IsProcessPidElevated(flclash_pid);
+    out.global_hotkey_enabled = true;
+    ReadFlClashPrefs(flclash_dir, &out.flclash_prefs);
+    out.rule_hotkey = out.flclash_prefs.rule_hotkey;
+    out.global_hotkey = out.flclash_prefs.global_hotkey;
+    out.direct_hotkey = out.flclash_prefs.direct_hotkey;
+    out.cycle_hotkey = out.flclash_prefs.cycle_hotkey;
+  };
+
+  if (verge_running && !flclash_running) {
+    populate_verge();
+    return out;
+  }
+  if (flclash_running && !verge_running) {
+    populate_flclash();
+    return out;
+  }
+  if (verge_running && flclash_running) {
     bool verge_enabled = false;
-    std::string verge_rule;
-    std::string verge_global;
-    std::string verge_direct;
-    ReadClashVergeHotkeysFile(&verge_enabled, &verge_rule, &verge_global,
-                              &verge_direct);
-    if (!verge_enabled) {
-      return false;
-    }
-    if (mode == "rule") {
-      combo = std::move(verge_rule);
-    } else if (mode == "global") {
-      combo = std::move(verge_global);
+    std::string vr, vg, vd;
+    ReadClashVergeHotkeysFile(&verge_enabled, &vr, &vg, &vd);
+    const bool verge_has_keys =
+        verge_enabled && (!vr.empty() || !vg.empty() || !vd.empty());
+
+    FlClashPrefs fp{};
+    ReadFlClashPrefs(flclash_dir, &fp);
+    const bool fl_has_keys = fp.has_any_mode_hotkey();
+
+    if (fl_has_keys && !verge_has_keys) {
+      populate_flclash();
     } else {
-      combo = std::move(verge_direct);
+      populate_verge();
     }
-    if (combo.empty()) {
-      return false;
-    }
+    return out;
   }
 
+  // Neither process is running; probe saved configs for Settings preview.
+  FlClashPrefs fp{};
+  if (ReadFlClashPrefs(L"", &fp) && fp.has_any_mode_hotkey()) {
+    out.global_hotkey_enabled = true;
+    out.flclash_prefs = std::move(fp);
+    out.rule_hotkey = out.flclash_prefs.rule_hotkey;
+    out.global_hotkey = out.flclash_prefs.global_hotkey;
+    out.direct_hotkey = out.flclash_prefs.direct_hotkey;
+    out.cycle_hotkey = out.flclash_prefs.cycle_hotkey;
+    return out;
+  }
+  ReadClashVergeHotkeysFile(&out.global_hotkey_enabled, &out.rule_hotkey,
+                            &out.global_hotkey, &out.direct_hotkey);
+  return out;
+}
+
+bool IsExtendedVirtualKey(WORD vk) {
+  switch (vk) {
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_RMENU:
+    case VK_RCONTROL:
+    case VK_INSERT:
+    case VK_DELETE:
+    case VK_HOME:
+    case VK_END:
+    case VK_PRIOR:
+    case VK_NEXT:
+    case VK_LEFT:
+    case VK_UP:
+    case VK_RIGHT:
+    case VK_DOWN:
+    case VK_DIVIDE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool SendHotkeyCombo(const std::string& combo) {
   std::vector<WORD> mods;
   WORD main_vk = 0;
   if (!ParseHotkeyComboToVks(combo, &mods, &main_vk)) {
-    return false;
-  }
-
-  const bool clash_host_running = IsClashVergeHotkeyHostRunning();
-  if (!using_custom && !clash_host_running) {
     return false;
   }
 
@@ -1960,7 +2377,12 @@ bool TrySwitchModeViaClashVergeHotkey(const ClashHotkeyConfig& hotkey_cfg,
     INPUT in{};
     in.type = INPUT_KEYBOARD;
     in.ki.wVk = vk;
-    in.ki.dwFlags = key_up ? KEYEVENTF_KEYUP : 0;
+    in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    DWORD flags = key_up ? KEYEVENTF_KEYUP : 0;
+    if (IsExtendedVirtualKey(vk)) {
+      flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    in.ki.dwFlags = flags;
     in.ki.dwExtraInfo = kInjectedKeyTag;
     inputs.push_back(in);
   };
@@ -1972,20 +2394,143 @@ bool TrySwitchModeViaClashVergeHotkey(const ClashHotkeyConfig& hotkey_cfg,
     push_key(*it, true);
   }
 
-  if (SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
-                sizeof(INPUT)) != inputs.size()) {
+  return SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
+                   sizeof(INPUT)) == inputs.size();
+}
+
+int ProxyModeToCycleIndex(const std::string& mode) {
+  // Matches FlClash enum Mode { rule, global, direct } and updateMode().
+  if (mode == "rule") return 0;
+  if (mode == "global") return 1;
+  if (mode == "direct") return 2;
+  return -1;
+}
+
+std::mutex g_flclash_cycle_cache_mutex;
+std::string g_flclash_expected_mode;
+ULONGLONG g_flclash_expected_until_ms = 0;
+ULONGLONG g_flclash_expected_mtime = 0;
+
+bool TrySwitchModeViaProxyHotkey(const ClashHotkeyConfig& hotkey_cfg,
+                                 const std::string& mode) {
+  if (!hotkey_cfg.enabled) {
     return false;
   }
 
-  // Wait briefly for Clash Verge Rev's native feat::change_clash_mode() to
-  // persist the updated mode into config.yaml / clash-verge.yaml.
-  if (clash_host_running) {
-    for (int attempt = 0; attempt < 6; ++attempt) {
-      Sleep(50);
-      std::string live_mode;
-      if (ReadCurrentClashYamlMode(&live_mode) && live_mode == mode) {
-        return true;
+  std::string custom_direct;
+  if (mode == "rule") {
+    custom_direct = TrimAscii(hotkey_cfg.rule_hotkey);
+  } else if (mode == "global") {
+    custom_direct = TrimAscii(hotkey_cfg.global_hotkey);
+  } else if (mode == "direct") {
+    custom_direct = TrimAscii(hotkey_cfg.direct_hotkey);
+  } else {
+    return false;
+  }
+  const std::string custom_cycle = TrimAscii(hotkey_cfg.cycle_hotkey);
+
+  const DetectedProxyClient client = DetectActiveProxyClient();
+
+  // Priority 1: Direct target mode hotkey (user custom override, Clash Verge,
+  // or FlClash newer direct mode hotkeys ruleMode/globalMode/directMode).
+  std::string direct_combo = custom_direct;
+  if (direct_combo.empty() && client.kind != ProxyClientKind::kNone &&
+      client.global_hotkey_enabled) {
+    if (mode == "rule") {
+      direct_combo = client.rule_hotkey;
+    } else if (mode == "global") {
+      direct_combo = client.global_hotkey;
+    } else {
+      direct_combo = client.direct_hotkey;
+    }
+  }
+
+  if (!direct_combo.empty()) {
+    if (custom_direct.empty() && client.kind == ProxyClientKind::kNone) {
+      return false;
+    }
+    if (!SendHotkeyCombo(direct_combo)) {
+      return false;
+    }
+    if (client.kind == ProxyClientKind::kClashVerge) {
+      for (int attempt = 0; attempt < 6; ++attempt) {
+        Sleep(50);
+        std::string live_mode;
+        if (ReadCurrentClashYamlMode(&live_mode) && live_mode == mode) {
+          return true;
+        }
       }
+    } else if (client.kind == ProxyClientKind::kFlClash) {
+      {
+        std::lock_guard<std::mutex> lock(g_flclash_cycle_cache_mutex);
+        g_flclash_expected_mode = mode;
+        g_flclash_expected_until_ms = GetTickCount64() + 1200;
+        g_flclash_expected_mtime = client.flclash_prefs.mtime;
+      }
+      for (int attempt = 0; attempt < 8; ++attempt) {
+        Sleep(50);
+        FlClashPrefs live{};
+        if (ReadFlClashPrefs(client.flclash_exe_dir, &live) &&
+            live.mode == mode) {
+          return true;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Priority 2: FlClash single cycle-mode hotkey (HotAction.mode:
+  // rule -> global -> direct -> rule), required for FlClash v0.8.x and users
+  // who bind only the unified "Switch Mode" shortcut.
+  const std::string cycle_combo =
+      !custom_cycle.empty() ? custom_cycle : client.cycle_hotkey;
+  if (cycle_combo.empty() || client.kind != ProxyClientKind::kFlClash) {
+    return false;
+  }
+
+  std::string cur_mode = client.flclash_prefs.mode;
+  const ULONGLONG disk_mtime = client.flclash_prefs.mtime;
+  {
+    std::lock_guard<std::mutex> lock(g_flclash_cycle_cache_mutex);
+    const ULONGLONG now_ms = GetTickCount64();
+    if (now_ms < g_flclash_expected_until_ms &&
+        disk_mtime == g_flclash_expected_mtime &&
+        !g_flclash_expected_mode.empty()) {
+      cur_mode = g_flclash_expected_mode;
+    }
+  }
+
+  const int cur_idx = ProxyModeToCycleIndex(cur_mode);
+  const int target_idx = ProxyModeToCycleIndex(mode);
+  if (target_idx < 0) {
+    return false;
+  }
+  if (cur_idx == target_idx) {
+    return true;
+  }
+  // If current mode could not be read from disk yet, send 1 cycle press.
+  const int steps = (cur_idx >= 0) ? ((target_idx - cur_idx + 3) % 3) : 1;
+  for (int s = 0; s < steps; ++s) {
+    if (!SendHotkeyCombo(cycle_combo)) {
+      return false;
+    }
+    if (s + 1 < steps) {
+      Sleep(110);
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(g_flclash_cycle_cache_mutex);
+    g_flclash_expected_mode = mode;
+    g_flclash_expected_until_ms = GetTickCount64() + 1200;
+    g_flclash_expected_mtime = disk_mtime;
+  }
+
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    Sleep(50);
+    FlClashPrefs live{};
+    if (ReadFlClashPrefs(client.flclash_exe_dir, &live) && live.mode == mode) {
+      return true;
     }
   }
   return true;
@@ -2000,15 +2545,31 @@ void QueryClashProxyMode(const ClashHotkeyConfig& hotkey_cfg,
     return;
   }
 
-  const bool clash_running = IsClashVergeHotkeyHostRunning();
-  if (!clash_running) {
+  const DetectedProxyClient client = DetectActiveProxyClient();
+  if (client.kind == ProxyClientKind::kNone) {
     return;
   }
   if (out_connected) *out_connected = true;
 
-  std::string yaml_mode;
-  if (ReadCurrentClashYamlMode(&yaml_mode)) {
-    if (out_mode) *out_mode = std::move(yaml_mode);
+  if (client.kind == ProxyClientKind::kClashVerge) {
+    std::string yaml_mode;
+    if (ReadCurrentClashYamlMode(&yaml_mode)) {
+      if (out_mode) *out_mode = std::move(yaml_mode);
+    }
+  } else if (client.kind == ProxyClientKind::kFlClash) {
+    std::string mode = client.flclash_prefs.mode;
+    {
+      std::lock_guard<std::mutex> lock(g_flclash_cycle_cache_mutex);
+      const ULONGLONG now_ms = GetTickCount64();
+      if (now_ms < g_flclash_expected_until_ms &&
+          client.flclash_prefs.mtime == g_flclash_expected_mtime &&
+          !g_flclash_expected_mode.empty()) {
+        mode = g_flclash_expected_mode;
+      }
+    }
+    if (out_mode && !mode.empty()) {
+      *out_mode = std::move(mode);
+    }
   }
 }
 
@@ -2062,14 +2623,24 @@ bool SetClashProxyMode(const ClashHotkeyConfig& clash_hotkeys,
   if (mode != "rule" && mode != "global" && mode != "direct") {
     return false;
   }
-  return TrySwitchModeViaClashVergeHotkey(clash_hotkeys, mode);
+  return TrySwitchModeViaProxyHotkey(clash_hotkeys, mode);
 }
 
 ClashVergeHotkeyInfo QueryClashVergeHotkeyInfo() {
+  const DetectedProxyClient client = DetectActiveProxyClient();
   ClashVergeHotkeyInfo info{};
-  info.clash_running = IsClashVergeHotkeyHostRunning();
-  ReadClashVergeHotkeysFile(&info.global_hotkey_enabled, &info.rule_hotkey,
-                            &info.global_hotkey, &info.direct_hotkey);
+  info.clash_running = (client.kind != ProxyClientKind::kNone);
+  info.global_hotkey_enabled = client.global_hotkey_enabled;
+  info.uipi_blocked = client.uipi_blocked;
+  if (client.kind == ProxyClientKind::kClashVerge) {
+    info.client_name = "Clash Verge";
+  } else if (client.kind == ProxyClientKind::kFlClash) {
+    info.client_name = "FlClash";
+  }
+  info.rule_hotkey = client.rule_hotkey;
+  info.global_hotkey = client.global_hotkey;
+  info.direct_hotkey = client.direct_hotkey;
+  info.cycle_hotkey = client.cycle_hotkey;
   return info;
 }
 
