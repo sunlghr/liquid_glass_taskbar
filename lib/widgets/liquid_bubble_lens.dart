@@ -5,6 +5,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import '../motion/prism_motion.dart';
 import 'liquid_popup_surface.dart';
 import 'liquid_taskbar_lens_indicator.dart';
 
@@ -512,11 +513,7 @@ class _LiquidBubbleSurfaceState extends State<LiquidBubbleSurface>
   static final SpringDescription _leadSpring = GlassSpring.snappy(
     duration: const Duration(milliseconds: 320),
   );
-  static final SpringDescription _trailSpring =
-      SpringDescription.withDurationAndBounce(
-    duration: const Duration(milliseconds: 560),
-    bounce: 0.31,
-  );
+  static final SpringDescription _trailSpring = PrismMotion.dropletSpring;
   static final SpringDescription _stretchKickSpring =
       SpringDescription.withDurationAndBounce(
     duration: const Duration(milliseconds: 360),
@@ -533,9 +530,7 @@ class _LiquidBubbleSurfaceState extends State<LiquidBubbleSurface>
   static final SpringDescription _visSpring = GlassSpring.snappy(
     duration: const Duration(milliseconds: 230),
   );
-  static final SpringDescription _pressSpring = GlassSpring.snappy(
-    duration: const Duration(milliseconds: 150),
-  );
+  static final SpringDescription _pressSpring = PrismMotion.pressSpring;
 
   @override
   void initState() {
@@ -1112,6 +1107,8 @@ class LiquidBubbleItem extends StatefulWidget {
     this.onTapDown,
     this.onTapUp,
     this.onTapCancel,
+    this.elastic = true,
+    this.elasticMaxGrowth = 5.0,
     super.key,
   });
 
@@ -1132,6 +1129,8 @@ class LiquidBubbleItem extends StatefulWidget {
   final GestureTapDownCallback? onTapDown;
   final GestureTapUpCallback? onTapUp;
   final VoidCallback? onTapCancel;
+  final bool elastic;
+  final double elasticMaxGrowth;
 
   @override
   State<LiquidBubbleItem> createState() => _LiquidBubbleItemState();
@@ -1199,7 +1198,13 @@ class _LiquidBubbleItemState extends State<LiquidBubbleItem> {
       content = AnimatedScale(
         scale: _hovered ? widget.hoverScale : 1.0,
         duration: const Duration(milliseconds: 160),
-        curve: Curves.easeOutCubic,
+        curve: PrismMotion.hoverCurve,
+        child: content,
+      );
+    }
+    if (widget.elastic) {
+      content = PrismElastic(
+        maxGrowth: widget.elasticMaxGrowth,
         child: content,
       );
     }

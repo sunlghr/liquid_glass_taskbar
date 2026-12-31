@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import '../motion/prism_motion.dart';
 import 'liquid_bubble_lens.dart';
 
 class SystemTrayArea extends StatefulWidget {
@@ -18,6 +19,7 @@ class SystemTrayArea extends StatefulWidget {
     this.barHeight,
     this.volumeOverride,
     this.onTrayContextMenu,
+    this.onTraySecondaryTapGlobal,
     this.onVolumeScroll,
     this.onAdjustVolume,
     this.onHoverTooltip,
@@ -34,6 +36,7 @@ class SystemTrayArea extends StatefulWidget {
   final void Function(double anchorX) onOpenQuickSettings;
   final void Function(double anchorX) onOpenNotifications;
   final void Function(String area, double anchorX)? onTrayContextMenu;
+  final ValueChanged<Offset>? onTraySecondaryTapGlobal;
   final void Function(double delta, double anchorX)? onVolumeScroll;
   final ValueChanged<double>? onAdjustVolume;
   final void Function(String text, double anchorX)? onHoverTooltip;
@@ -170,7 +173,7 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
             child: AnimatedRotation(
               turns: _effectiveOverflowOpen ? 0.5 : 0.0,
               duration: const Duration(milliseconds: 220),
-              curve: Curves.easeOutCubic,
+              curve: PrismMotion.popCurve,
               child: Icon(
                 Icons.keyboard_arrow_up_rounded,
                 size: 16,
@@ -203,6 +206,7 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
                   ? null
                   : (anchorX) =>
                       widget.onTrayContextMenu!('audioNetwork', anchorX),
+              onSecondaryTapGlobal: widget.onTraySecondaryTapGlobal,
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -229,6 +233,7 @@ class _SystemTrayAreaState extends State<SystemTrayArea> {
             onSecondaryTap: widget.onTrayContextMenu == null
                 ? null
                 : (anchorX) => widget.onTrayContextMenu!('clock', anchorX),
+            onSecondaryTapGlobal: widget.onTraySecondaryTapGlobal,
             padding: EdgeInsets.symmetric(
               horizontal: 9,
               vertical: clockVerticalPad,
@@ -273,6 +278,7 @@ class _TrayChipButton extends StatefulWidget {
     required this.onTap,
     required this.child,
     this.onSecondaryTap,
+    this.onSecondaryTapGlobal,
     this.onHoverTooltip,
     this.onHideTooltip,
     this.padding = const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
@@ -282,6 +288,7 @@ class _TrayChipButton extends StatefulWidget {
   final String tooltip;
   final void Function(double anchorX) onTap;
   final void Function(double anchorX)? onSecondaryTap;
+  final ValueChanged<Offset>? onSecondaryTapGlobal;
   final void Function(String text, double anchorX)? onHoverTooltip;
   final VoidCallback? onHideTooltip;
   final Widget child;
@@ -322,10 +329,11 @@ class _TrayChipButtonState extends State<_TrayChipButton> {
         widget.onHideTooltip?.call();
         widget.onTap(_centerX());
       },
-      onSecondaryTap: widget.onSecondaryTap == null
+      onSecondaryTapUp: widget.onSecondaryTap == null
           ? null
-          : () {
+          : (details) {
               widget.onHideTooltip?.call();
+              widget.onSecondaryTapGlobal?.call(details.globalPosition);
               widget.onSecondaryTap!(_centerX());
             },
       child: Padding(

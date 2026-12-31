@@ -32,7 +32,7 @@ class WindowPreviewLayout {
   static const double headerHeight = 28.0;
   static const double headerThumbGap = 4.0;
   static const double thumbWellInset = 0.0;
-  static const double panelRadius = 18.0;
+  static const double panelRadius = 24.0;
 
   static const double singleCardWidth = 232.0;
   static const double defaultCardWidth = 216.0;
@@ -140,6 +140,7 @@ class LiquidWindowPreviewPanel extends StatefulWidget {
     required this.onClearThumbnails,
     this.onPointerEnterPanel,
     this.onPointerExitPanel,
+    this.onSecondaryTapWindowGlobal,
     this.glassSettings,
     super.key,
   });
@@ -160,6 +161,7 @@ class LiquidWindowPreviewPanel extends StatefulWidget {
   final ValueChanged<int> onCloseWindow;
   final void Function(AppWindowInstance window, double anchorX)
       onSecondaryTapWindow;
+  final ValueChanged<Offset>? onSecondaryTapWindowGlobal;
   final void Function(List<WindowThumbnailSlot> slots, double opacity)
       onSyncThumbnails;
   final VoidCallback onClearThumbnails;
@@ -410,8 +412,10 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
             placeholderIcon: _buildWindowIcon(windows[i].iconSlot, 32.0, fg),
             onActivate: () => widget.onActivateWindow(windows[i].hwnd),
             onClose: () => widget.onCloseWindow(windows[i].hwnd),
-            onSecondaryTap: (globalX) =>
-                widget.onSecondaryTapWindow(windows[i], globalX),
+            onSecondaryTap: (globalPosition) {
+              widget.onSecondaryTapWindowGlobal?.call(globalPosition);
+              widget.onSecondaryTapWindow(windows[i], globalPosition.dx);
+            },
           ),
         ],
       ],
@@ -459,8 +463,10 @@ class _LiquidWindowPreviewPanelState extends State<LiquidWindowPreviewPanel> {
                   smallIcon: _buildWindowIcon(windows[i].iconSlot, 16.0, fg),
                   onActivate: () => widget.onActivateWindow(windows[i].hwnd),
                   onClose: () => widget.onCloseWindow(windows[i].hwnd),
-                  onSecondaryTap: (globalX) =>
-                      widget.onSecondaryTapWindow(windows[i], globalX),
+                  onSecondaryTap: (globalPosition) {
+                    widget.onSecondaryTapWindowGlobal?.call(globalPosition);
+                    widget.onSecondaryTapWindow(windows[i], globalPosition.dx);
+                  },
                 ),
               ],
             ],
@@ -499,7 +505,7 @@ class _WindowPreviewCard extends StatefulWidget {
   final Widget placeholderIcon;
   final VoidCallback onActivate;
   final VoidCallback onClose;
-  final ValueChanged<double> onSecondaryTap;
+  final ValueChanged<Offset> onSecondaryTap;
 
   @override
   State<_WindowPreviewCard> createState() => _WindowPreviewCardState();
@@ -600,7 +606,7 @@ class _WindowPreviewCardState extends State<_WindowPreviewCard> {
         }),
         onTap: widget.onActivate,
         onSecondaryTapUp: (details) =>
-            widget.onSecondaryTap(details.globalPosition.dx),
+            widget.onSecondaryTap(details.globalPosition),
         child: cardContent,
       ),
     );
@@ -629,7 +635,7 @@ class _WindowPreviewListRow extends StatefulWidget {
   final Widget smallIcon;
   final VoidCallback onActivate;
   final VoidCallback onClose;
-  final ValueChanged<double> onSecondaryTap;
+  final ValueChanged<Offset> onSecondaryTap;
 
   @override
   State<_WindowPreviewListRow> createState() => _WindowPreviewListRowState();
@@ -670,7 +676,7 @@ class _WindowPreviewListRowState extends State<_WindowPreviewListRow> {
         }),
         onTap: widget.onActivate,
         onSecondaryTapUp: (details) =>
-            widget.onSecondaryTap(details.globalPosition.dx),
+            widget.onSecondaryTap(details.globalPosition),
         child: Container(
           height: widget.height,
           padding: const EdgeInsets.symmetric(horizontal: 8),

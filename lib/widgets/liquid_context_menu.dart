@@ -37,7 +37,7 @@ class LiquidTaskbarContextMenu extends StatefulWidget {
   static const double defaultWidth = 158.0;
   static const double compactWidth = 148.0;
   static const double wideWidth = 170.0;
-  static const double menuRadius = 15.0;
+  static const double menuRadius = 24.0;
   static const double inset = 4.0;
   static const double rowHeight = 31.0;
 

@@ -36,7 +36,7 @@ class LiquidTrayOverflowPanel extends StatefulWidget {
   static const double tileGap = 2.0;
   static const double padH = 7.0;
   static const double padV = 7.0;
-  static const double panelRadius = 15.0;
+  static const double panelRadius = 24.0;
 
   static int columnsForCount(int count) {
     if (count <= 0) return 4;

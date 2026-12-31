@@ -7,6 +7,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import '../motion/prism_motion.dart';
 import '../widgets/liquid_taskbar_tab_strip.dart';
 import '../widgets/system_tray_area.dart';
 
@@ -1125,7 +1126,7 @@ class _LiquidGlassInstallerAppState extends State<LiquidGlassInstallerApp>
               alignment: Alignment.centerLeft,
               child: AnimatedFractionallySizedBox(
                 duration: const Duration(milliseconds: 180),
-                curve: Curves.easeOutCubic,
+                curve: PrismMotion.decelerate,
                 widthFactor: _progress.clamp(0.03, 1.0),
                 child: Container(
                   decoration: BoxDecoration(

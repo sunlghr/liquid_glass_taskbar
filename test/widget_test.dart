@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -10,12 +12,14 @@ import 'package:liquid_glass_taskbar/installer/liquid_glass_installer_app.dart';
 import 'package:liquid_glass_taskbar/main.dart';
 import 'package:liquid_glass_taskbar/models/taskbar_models.dart';
 import 'package:liquid_glass_taskbar/settings/liquid_glass_settings_app.dart';
+import 'package:liquid_glass_taskbar/utils/pinyin_search.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_bubble_lens.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_context_menu.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_control_center.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_everything_search.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_popup_surface.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_start_menu.dart';
+import 'package:liquid_glass_taskbar/widgets/liquid_taskbar_lens_indicator.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_taskbar_tab_strip.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_tray_overflow.dart';
 import 'package:liquid_glass_taskbar/widgets/liquid_volume_popup.dart';
@@ -296,10 +300,242 @@ void main() {
     await tester.pump(const Duration(milliseconds: 800));
   });
 
+  testWidgets(
+    'LiquidTaskbarTabStrip parks the selection lens on the Start icon while the Start Menu is open and only moves when hovering another icon',
+    (WidgetTester tester) async {
+      final windows = <AppWindowItem>[
+        AppWindowItem(
+          hwnd: 101,
+          title: 'Edge Browser',
+          isActive: true,
+          isMinimized: false,
+          iconPng: Uint8List(0),
+        ),
+      ];
+      const config = GlassTuningConfig(iconSize: 24.0, iconSpacing: 6.0);
+      final slotW = config.slotWidth;
+
+      Widget buildStrip(bool startMenuOpen) {
+        return LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.light),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 600,
+                  height: 58,
+                  child: AdaptiveLiquidGlassLayer(
+                    quality: GlassQuality.premium,
+                    settings: config.toBarSettings(),
+                    child: LiquidTaskbarTabStrip(
+                      windows: windows,
+                      isDarkGlass: false,
+                      tuning: config,
+                      startMenuOpen: startMenuOpen,
+                      onSystemShortcut: (_, _) {},
+                      onActivateOrMinimizeWindow: (_) {},
+                      onLaunchNewInstance: (_) {},
+                      onShowWindowContextMenu: (_, _) {},
+                      onStartSecondaryTap: (_) {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      LiquidTaskbarLensIndicator readIndicator() =>
+          tester.widget<LiquidTaskbarLensIndicator>(
+            find.byType(LiquidTaskbarLensIndicator),
+          );
+
+      // Closed Start Menu at rest: the active-app pill is drawn by the resting
+      // selection layer and the hover lens itself stays hidden.
+      await tester.pumpWidget(buildStrip(false));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(readIndicator().visibility, lessThan(0.05));
+
+      // Open Start Menu without hovering: lens parks on the Start icon (slot 0)
+      // and stays clearly visible there.
+      await tester.pumpWidget(buildStrip(true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 900));
+      final parked = readIndicator();
+      expect(parked.visibility, greaterThan(0.3));
+      expect(parked.pillRect.center.dx, lessThan(slotW * 1.2));
+
+      // Hovering another taskbar icon moves the lens there...
+      final stripBox = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+      final trackLeft = stripBox.center.dx - ((3 * slotW + 8.0) / 2.0);
+      final appCenter = Offset(
+        trackLeft + 4.0 + 2 * slotW + slotW / 2.0,
+        stripBox.center.dy,
+      );
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(
+        location: Offset(stripBox.left - 30, stripBox.center.dy),
+      );
+      await tester.pump();
+      await mouse.moveTo(appCenter);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pump(const Duration(milliseconds: 700));
+      final hoveredAppCenter = readIndicator().pillRect.center.dx;
+      expect(hoveredAppCenter, greaterThan(parked.pillRect.center.dx + slotW));
+
+      // ...and leaving the strip returns it to the Start icon while the Start
+      // Menu is still open (not to the previously active app window).
+      await mouse.moveTo(Offset(stripBox.left - 30, stripBox.center.dy));
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pump(const Duration(milliseconds: 900));
+      final backOnStart = readIndicator();
+      expect(backOnStart.visibility, greaterThan(0.3));
+      expect(
+        backOnStart.pillRect.center.dx,
+        lessThan(hoveredAppCenter - slotW),
+      );
+      await mouse.removePointer();
+    },
+  );
+
+  testWidgets(
+    'Multi-window preview keeps the selection lens on the previewed app instead of the focused app',
+    (WidgetTester tester) async {
+      final focused = AppWindowItem(
+        hwnd: 101,
+        title: 'Focused Notes',
+        groupKey: 'focused-app',
+        isActive: true,
+        isMinimized: false,
+        isRunning: true,
+        iconPng: Uint8List(0),
+      );
+      final previewed = AppWindowItem(
+        hwnd: 201,
+        title: 'Browser',
+        groupKey: 'previewed-app',
+        isActive: false,
+        isMinimized: false,
+        isRunning: true,
+        iconPng: Uint8List(0),
+        subWindows: const [
+          AppWindowInstance(
+            hwnd: 201,
+            title: 'Browser - Window 1',
+            isActive: false,
+            isMinimized: false,
+          ),
+          AppWindowInstance(
+            hwnd: 202,
+            title: 'Browser - Window 2',
+            isActive: false,
+            isMinimized: false,
+          ),
+        ],
+      );
+      const config = GlassTuningConfig(iconSize: 24.0, iconSpacing: 6.0);
+      final slotW = config.slotWidth;
+
+      Widget buildStrip(String? previewGroupKey) {
+        return LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.light),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 600,
+                  height: 58,
+                  child: AdaptiveLiquidGlassLayer(
+                    quality: GlassQuality.premium,
+                    settings: config.toBarSettings(),
+                    child: LiquidTaskbarTabStrip(
+                      windows: [focused, previewed],
+                      isDarkGlass: false,
+                      tuning: config,
+                      windowPreviewGroupKey: previewGroupKey,
+                      onSystemShortcut: (_, _) {},
+                      onActivateOrMinimizeWindow: (_) {},
+                      onLaunchNewInstance: (_) {},
+                      onShowWindowContextMenu: (_, _) {},
+                      onStartSecondaryTap: (_) {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      LiquidTaskbarLensIndicator readIndicator() =>
+          tester.widget<LiquidTaskbarLensIndicator>(
+            find.byType(LiquidTaskbarLensIndicator),
+          );
+
+      // Resting state: lens hidden, active app owns the resting pill.
+      await tester.pumpWidget(buildStrip(null));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(readIndicator().visibility, lessThan(0.05));
+
+      // Window preview opens for "previewed-app" while "focused-app" owns the
+      // active window. The jelly lens must park on the previewed app's icon.
+      await tester.pumpWidget(buildStrip('previewed-app'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 900));
+
+      final stripBox = tester.getRect(find.byType(LiquidTaskbarTabStrip));
+      // LiquidTaskbarLensIndicator.pillRect is in track-local coordinates.
+      double slotCenterLocalX(int slot) => 4.0 + slot * slotW + slotW / 2.0;
+      final focusedCenterX = slotCenterLocalX(2);
+      final previewedCenterX = slotCenterLocalX(3);
+      final parked = readIndicator();
+      expect(parked.visibility, greaterThan(0.3));
+      expect(
+        (parked.pillRect.center.dx - previewedCenterX).abs(),
+        lessThan(slotW * 0.55),
+      );
+      expect(
+        (parked.pillRect.center.dx - focusedCenterX).abs(),
+        greaterThan(slotW * 0.9),
+      );
+
+      // Moving the pointer off the strip into the preview area (no taskbar
+      // hover) must not let the lens jump to the focused app either.
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: stripBox.center);
+      await tester.pump();
+      await mouse.moveTo(Offset(stripBox.center.dx, stripBox.top - 120));
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pump(const Duration(milliseconds: 700));
+      final afterLeave = readIndicator();
+      expect(
+        (afterLeave.pillRect.center.dx - previewedCenterX).abs(),
+        lessThan(slotW * 0.55),
+      );
+      expect(
+        (afterLeave.pillRect.center.dx - focusedCenterX).abs(),
+        greaterThan(slotW * 0.9),
+      );
+      await mouse.removePointer();
+    },
+  );
+
   test('GlassTuningConfig JSON round-trip and presets preserve values', () {
     const custom = GlassTuningConfig(
       autoWidth: false,
       dockOnMaximize: false,
+      lockTaskbar: true,
       capsuleWidth: 1240,
       capsuleHeight: 62,
       cornerRadius: 24,
@@ -313,6 +549,7 @@ void main() {
       alignSystemFlyouts: false,
       useLiquidTray: false,
       enableHoverTooltip: false,
+      enablePopupJellyAnimation: false,
       enableEverythingSearch: false,
       interceptWinS: false,
       enableClashHotkeyControl: false,
@@ -320,10 +557,13 @@ void main() {
       clashHotkeyGlobal: 'Ctrl+Alt+G',
       clashHotkeyDirect: 'Ctrl+Alt+D',
       clashHotkeyCycle: 'Ctrl+Alt+M',
+      hiddenRecentAppIds: <String>['recent-1', 'recent-2'],
     );
     final restored = GlassTuningConfig.tryParseJson(custom.toJsonString());
     expect(restored.autoWidth, isFalse);
     expect(restored.dockOnMaximize, isFalse);
+    expect(restored.lockTaskbar, isTrue);
+    expect(const GlassTuningConfig().lockTaskbar, isFalse);
     expect(restored.capsuleWidth, 1240);
     expect(restored.capsuleHeight, 62);
     expect(restored.cornerRadius, 24);
@@ -344,6 +584,8 @@ void main() {
     expect(forcedFromLegacy.alignSystemFlyouts, isTrue);
     expect(forcedFromLegacy.useLiquidTray, isTrue);
     expect(restored.enableHoverTooltip, isFalse);
+    expect(restored.enablePopupJellyAnimation, isFalse);
+    expect(const GlassTuningConfig().enablePopupJellyAnimation, isTrue);
     expect(restored.enableEverythingSearch, isFalse);
     expect(restored.interceptWinS, isFalse);
     expect(restored.enableClashHotkeyControl, isFalse);
@@ -351,6 +593,8 @@ void main() {
     expect(restored.clashHotkeyGlobal, 'Ctrl+Alt+G');
     expect(restored.clashHotkeyDirect, 'Ctrl+Alt+D');
     expect(restored.clashHotkeyCycle, 'Ctrl+Alt+M');
+    expect(restored.hiddenRecentAppIds, <String>['recent-1', 'recent-2']);
+    expect(const GlassTuningConfig().hiddenRecentAppIds, isEmpty);
 
     final flStatus = ClashHotkeyStatus.fromMap({
       'clashRunning': true,
@@ -406,6 +650,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('胶囊尺寸'), findsOneWidget);
     expect(find.text('最大化或分屏时自动平铺'), findsOneWidget);
+    expect(find.text('锁定任务栏'), findsOneWidget);
+    expect(find.text('防止误触拖动 Dock 栏'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('呼出菜单大小'),
       200,
@@ -469,6 +715,20 @@ void main() {
     expect(find.text('开机自动启动'), findsOneWidget);
     expect(find.text('使用计划任务启动'), findsOneWidget);
     expect(find.text('以管理员权限静默自启'), findsOneWidget);
+
+    // Start Menu size page uses the same preset cards + info card language
+    // as the other pages and drops redundant copy.
+    await tester.tap(find.text('开始菜单尺寸').first);
+    await tester.pumpAndSettle();
+    expect(find.text('面板尺寸与图标比例'), findsOneWidget);
+    expect(find.text('尺寸档位'), findsOneWidget);
+    expect(find.text('当前规格'), findsOneWidget);
+    expect(find.text('面板尺寸'), findsOneWidget);
+    expect(find.text('圆角'), findsOneWidget);
+    expect(find.text('图标与网格'), findsOneWidget);
+    expect(find.text('文件夹与索引'), findsOneWidget);
+    expect(find.text('紧凑 / 标准 / 大 / 特大'), findsNothing);
+    expect(find.text('不同尺寸会同步调整面板大小、图标尺寸、列数与间距'), findsNothing);
   });
 
   testWidgets(
@@ -1068,6 +1328,21 @@ void main() {
 
     expect(find.byType(LiquidEverythingSearch), findsOneWidget);
     expect(find.byType(LiquidStartMenu), findsNothing);
+    // Search panel shares the Start Menu's liquid selection-box unfold:
+    // its own taskbar selection lens spreads toward the upper-right and
+    // the panel content stays pinned instead of zooming from a dot.
+    final searchScope = tester.widget<LiquidPopupTransitionScope>(
+      find.ancestor(
+        of: find.byType(LiquidEverythingSearch),
+        matching: find.byType(LiquidPopupTransitionScope),
+      ),
+    );
+    expect(searchScope.liquidSelection, isTrue);
+    expect(searchScope.scaleContent, isFalse);
+    expect(searchScope.anchorWidth, greaterThan(40.0));
+    expect(searchScope.anchorHeight, greaterThan(40.0));
+    expect(searchScope.anchorPoint, isNotNull);
+    expect(searchScope.anchorRadius, greaterThan(10.0));
     expect(find.text('Everything 就绪'), findsNothing);
     expect(find.textContaining('↵ 打开'), findsNothing);
     expect(find.text('快速启动'), findsOneWidget);
@@ -2010,6 +2285,11 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    // Taskbar / pinned-icon right-click menus render the exact same
+    // LiquidPopupGlassPlate material (and optics) as the taskbar capsule and
+    // Control Center.
+    expect(find.byType(LiquidPopupGlassPlate), findsOneWidget);
+
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(
       location: tester.getCenter(find.text('Liquid Glass设置')),
@@ -2834,7 +3114,7 @@ void main() {
     expect(floating.topRadius, closeTo(22, 0.01));
     expect(floating.bottomRadius, closeTo(22, 0.01));
     expect(floating.edgeBleed, closeTo(0, 0.01));
-    expect(floating.glassShape, isA<LiquidRoundedSuperellipse>());
+    expect(floating.glassShape, isA<LiquidVerticalRoundedSuperellipse>());
 
     // 2. Mid-morph (p = 0.5): bottom corners flatten ahead of top corners
     final mid = DockMorphGeometry.resolve(
@@ -2875,7 +3155,23 @@ void main() {
       docked.glassBottom + docked.glassHeight,
       closeTo(docked.barTopFromBottom, 0.001),
     );
-    expect(docked.glassShape, isA<LiquidRoundedRectangle>());
+    expect(docked.glassShape, isA<LiquidVerticalRoundedSuperellipse>());
+    // Keep the exact same shape class across floating, mid-morph and settled
+    // frames so the shader geometry pipeline never swaps and flashes the
+    // taskbar edge after the dock morph completes.
+    expect(docked.glassShape.runtimeType, floating.glassShape.runtimeType);
+    expect(docked.glassShape.runtimeType, mid.glassShape.runtimeType);
+    final dockedLastFrame = DockMorphGeometry.resolve(
+      rawProgress: 0.999,
+      viewportWidth: 1920,
+      floatingWidth: 1180,
+      floatingHeight: 58,
+      floatingBottom: 10,
+      floatingRadius: 22,
+      dockedHeight: 48,
+      isSettled: false,
+    );
+    expect(docked.glassShape, dockedLastFrame.glassShape);
   });
 
   testWidgets(
@@ -3436,5 +3732,1239 @@ void main() {
     await tester.pumpAndSettle();
     final finalRect = tester.getRect(trayFinder);
     expect(finalRect.center.dy, closeTo(720 - 24.0, 1.0));
+  });
+
+  test(
+    'StartMenuData parses independent pinned layout, folders and avatar path',
+    () {
+      final data = StartMenuData.fromMap(<Object?, Object?>{
+        'userName': 'Test User',
+        'userAvatarPath':
+            r'C:\Users\Public\AccountPictures\S-1-5-21\avatar.jpg',
+        'revision': 3,
+        'apps': <Object?>[],
+        'pinnedLayout': <Object?>[
+          <Object?, Object?>{
+            'type': 'app',
+            'id': 'edge',
+            'name': 'Edge',
+            'targetPath': r'C:\Edge\msedge.exe',
+            'iconSlot': 4,
+          },
+          <Object?, Object?>{
+            'type': 'folder',
+            'id': 'folder-1',
+            'name': '工具',
+            'apps': <Object?>[
+              <Object?, Object?>{
+                'name': 'Terminal',
+                'targetPath': r'C:\wt.exe',
+                'iconSlot': 5,
+              },
+              <Object?, Object?>{
+                'name': 'Notepad',
+                'shortcutPath': r'C:\Start\Notepad.lnk',
+                'iconSlot': 6,
+              },
+            ],
+          },
+        ],
+      });
+      expect(data.userName, 'Test User');
+      expect(data.userAvatarPath, contains('AccountPictures'));
+      expect(data.pinnedLayout, isNotNull);
+      expect(data.pinnedLayout!.length, 2);
+      expect(data.pinnedLayout![0], isA<StartPinnedApp>());
+      final folder = data.pinnedLayout![1] as StartPinnedFolder;
+      expect(folder.name, '工具');
+      expect(folder.apps.map((a) => a.name), <String>['Terminal', 'Notepad']);
+      // Legacy payload without pinnedLayout stays null (falls back to legacy pins).
+      expect(
+        StartMenuData.fromMap(const <Object?, Object?>{}).pinnedLayout,
+        isNull,
+      );
+      // Layout JSON round-trip preserves folders + apps.
+      final encoded = jsonEncode([
+        for (final e in data.pinnedLayout!) e.toJson(),
+      ]);
+      final decoded = (jsonDecode(encoded) as List<Object?>)
+          .cast<Map<Object?, Object?>>()
+          .map(StartPinnedEntry.fromMap)
+          .toList();
+      expect(decoded.length, 2);
+      expect((decoded[1] as StartPinnedFolder).apps.length, 2);
+    },
+  );
+
+  testWidgets(
+    'Start Menu pinned layout renders folders, context menu actions, and rename flow',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final updatedLayouts = <List<StartPinnedEntry>>[];
+      final unpinned = <StartMenuAppItem>[];
+      final located = <StartMenuAppItem>[];
+      const appA = StartMenuAppItem(
+        name: 'Alpha',
+        targetPath: r'C:\Apps\alpha.exe',
+        iconSlot: 1,
+      );
+      const appB = StartMenuAppItem(
+        name: 'Beta',
+        targetPath: r'C:\Apps\beta.exe',
+        iconSlot: 2,
+      );
+      const appC = StartMenuAppItem(
+        name: 'Gamma',
+        targetPath: r'C:\Apps\gamma.exe',
+        iconSlot: 3,
+      );
+      final layout = <StartPinnedEntry>[
+        const StartPinnedApp(app: appA),
+        const StartPinnedFolder(
+          folderId: 'f1',
+          name: '工具',
+          apps: <StartMenuAppItem>[appB, appC],
+        ),
+      ];
+
+      await tester.pumpWidget(
+        LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: LiquidStartMenu(
+                  isDarkGlass: true,
+                  data: StartMenuData(
+                    userName: 'Test User',
+                    pinnedLayout: layout,
+                  ),
+                  pinnedWindows: const [],
+                  iconAtlasTextureId: 101,
+                  iconAtlasCols: 16,
+                  iconAtlasRows: 16,
+                  startMenuAtlasTextureId: 202,
+                  startMenuAtlasCols: 24,
+                  startMenuAtlasRows: 24,
+                  onLaunchPath: (_) {},
+                  onPinApp: (_, _) {},
+                  onPinStartApp: (_) {},
+                  onUnpinStartApp: unpinned.add,
+                  onOpenAppLocation: located.add,
+                  onUpdatePinnedLayout: updatedLayouts.add,
+                  onPowerAction: (_) {},
+                  onDismiss: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Alpha'), findsOneWidget);
+      expect(find.text('工具'), findsOneWidget);
+      expect(find.text('Beta'), findsNothing);
+
+      // Right-click pinned app tile: independent Start Menu / taskbar actions.
+      await tester.tapAt(
+        tester.getCenter(find.text('Alpha')),
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('从开始菜单取消固定'), findsOneWidget);
+      expect(find.text('打开文件位置'), findsOneWidget);
+      // In-panel context menu uses the same LiquidPopupGlassPlate liquid glass
+      // as the taskbar / Control Center.
+      expect(find.byType(LiquidPopupGlassPlate), findsWidgets);
+      await tester.tap(find.text('打开文件位置'));
+      await tester.pumpAndSettle();
+      expect(located.single.name, 'Alpha');
+
+      await tester.tapAt(
+        tester.getCenter(find.text('Alpha')),
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('从开始菜单取消固定'));
+      await tester.pumpAndSettle();
+      expect(unpinned.single.name, 'Alpha');
+
+      // Tap folder tile -> folder panel with children and header actions.
+      await tester.tap(find.text('工具'));
+      await tester.pumpAndSettle();
+      expect(find.text('Beta'), findsOneWidget);
+      expect(find.text('Gamma'), findsOneWidget);
+      expect(find.text('返回'), findsOneWidget);
+
+      // Rename the folder.
+      await tester.tap(find.text('重命名'));
+      await tester.pumpAndSettle();
+      expect(find.text('重命名文件夹'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).last, '常用工具');
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      final last = updatedLayouts.last;
+      expect(last.whereType<StartPinnedFolder>().single.name, '常用工具');
+
+      // Move an app out of the folder -> folder dissolves when one app remains,
+      // and the extracted app returns to the grid as a standalone pinned tile.
+      await tester.tapAt(
+        tester.getCenter(find.text('Gamma')),
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('移出文件夹'), findsOneWidget);
+      await tester.tap(find.text('移出文件夹'));
+      await tester.pumpAndSettle();
+      // One child left -> the folder auto-dissolves and both apps return to the grid.
+      expect(updatedLayouts.last.whereType<StartPinnedFolder>(), isEmpty);
+      expect(updatedLayouts.last.length, 3);
+      expect(
+        updatedLayouts.last.whereType<StartPinnedApp>().map((e) => e.app.name),
+        <String>['Alpha', 'Beta', 'Gamma'],
+      );
+      // The dissolved folder returns straight to the pinned grid.
+      expect(find.text('Alpha'), findsOneWidget);
+      expect(find.text('Beta'), findsOneWidget);
+      expect(find.text('Gamma'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Start Menu folder apps can be dragged out into standalone pinned tiles',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final updated = <List<StartPinnedEntry>>[];
+      const appA = StartMenuAppItem(
+        name: 'Alpha',
+        targetPath: r'C:\Apps\alpha.exe',
+        iconSlot: 1,
+      );
+      const appB = StartMenuAppItem(
+        name: 'Beta',
+        targetPath: r'C:\Apps\beta.exe',
+        iconSlot: 2,
+      );
+      const appC = StartMenuAppItem(
+        name: 'Gamma',
+        targetPath: r'C:\Apps\gamma.exe',
+        iconSlot: 3,
+      );
+      final layout = <StartPinnedEntry>[
+        const StartPinnedApp(app: appA),
+        const StartPinnedFolder(
+          folderId: 'f1',
+          name: '工具',
+          apps: <StartMenuAppItem>[appB, appC],
+        ),
+      ];
+
+      await tester.pumpWidget(
+        LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: LiquidStartMenu(
+                  isDarkGlass: true,
+                  data: StartMenuData(userName: 'Dev', pinnedLayout: layout),
+                  pinnedWindows: const [],
+                  iconAtlasTextureId: 101,
+                  iconAtlasCols: 16,
+                  iconAtlasRows: 16,
+                  startMenuAtlasTextureId: 202,
+                  startMenuAtlasCols: 24,
+                  startMenuAtlasRows: 24,
+                  onLaunchPath: (_) {},
+                  onPinApp: (_, _) {},
+                  onPinStartApp: (_) {},
+                  onUpdatePinnedLayout: updated.add,
+                  onPowerAction: (_) {},
+                  onDismiss: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Search placeholder is simplified to "搜索".
+      final searchField = tester.widget<TextField>(
+        find.byKey(const ValueKey('start_menu_search_text_field')),
+      );
+      expect(searchField.decoration?.hintText, '搜索');
+
+      await tester.tap(find.text('工具'));
+      await tester.pumpAndSettle();
+      expect(find.text('Beta'), findsOneWidget);
+      expect(find.text('Gamma'), findsOneWidget);
+
+      // Releasing while still inside the folder grid keeps the app in the folder.
+      final insideStart = tester.getCenter(find.text('Beta'));
+      final insideGesture = await tester.startGesture(
+        insideStart,
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      await insideGesture.moveBy(const Offset(30, 10));
+      await tester.pump();
+      await insideGesture.up();
+      await tester.pumpAndSettle();
+      expect(updated, isEmpty);
+      expect(find.text('Beta'), findsOneWidget);
+
+      // Drag Beta up to the folder header (outside the grid) and release.
+      final backCenter = tester.getCenter(find.text('返回'));
+      final from = tester.getCenter(find.text('Beta'));
+      final gesture = await tester.startGesture(
+        from,
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      await gesture.moveBy(const Offset(0, -24));
+      await tester.pump();
+      await gesture.moveTo(backCenter);
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(find.text('松手移出'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('start_folder_drag_ghost')),
+        findsOneWidget,
+      );
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(updated, isNotEmpty);
+      final entries = updated.last;
+      // Remaining Gamma flattens out of the dissolved folder, followed by the
+      // extracted Beta as an independent pinned app.
+      expect(entries.whereType<StartPinnedFolder>(), isEmpty);
+      expect(
+        entries.whereType<StartPinnedApp>().map((e) => e.app.name),
+        <String>['Alpha', 'Gamma', 'Beta'],
+      );
+      expect(find.text('Alpha'), findsOneWidget);
+      expect(find.text('Gamma'), findsOneWidget);
+      expect(find.text('Beta'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Start Menu pinned tiles drag onto each other to create an Android-style folder',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final updated = <List<StartPinnedEntry>>[];
+      const appA = StartMenuAppItem(
+        name: 'Alpha',
+        targetPath: r'C:\Apps\alpha.exe',
+        iconSlot: 1,
+      );
+      const appB = StartMenuAppItem(
+        name: 'Beta',
+        targetPath: r'C:\Apps\beta.exe',
+        iconSlot: 2,
+      );
+      final layout = <StartPinnedEntry>[
+        const StartPinnedApp(app: appA),
+        const StartPinnedApp(app: appB),
+      ];
+
+      await tester.pumpWidget(
+        LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: LiquidStartMenu(
+                  isDarkGlass: true,
+                  data: StartMenuData(userName: 'Dev', pinnedLayout: layout),
+                  pinnedWindows: const [],
+                  iconAtlasTextureId: 101,
+                  iconAtlasCols: 16,
+                  iconAtlasRows: 16,
+                  startMenuAtlasTextureId: 202,
+                  startMenuAtlasCols: 24,
+                  startMenuAtlasRows: 24,
+                  onLaunchPath: (_) {},
+                  onPinApp: (_, _) {},
+                  onPinStartApp: (_) {},
+                  onUpdatePinnedLayout: updated.add,
+                  onPowerAction: (_) {},
+                  onDismiss: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final from = tester.getCenter(find.text('Alpha'));
+      final to = tester.getCenter(find.text('Beta'));
+      final gesture = await tester.startGesture(
+        from,
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      await gesture.moveBy(const Offset(24, 0));
+      await tester.pump();
+      await gesture.moveTo(to);
+      await tester.pump(const Duration(milliseconds: 16));
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(updated, isNotEmpty);
+      final entries = updated.last;
+      expect(entries.length, 1);
+      expect(entries.single, isA<StartPinnedFolder>());
+      final folder = entries.single as StartPinnedFolder;
+      expect(folder.apps.map((a) => a.name).toSet(), <String>{'Alpha', 'Beta'});
+      // New folder tile appears in the grid.
+      expect(find.text('文件夹'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Background StartMenuData refresh during active tile drag defers layout overwrite until drag ends',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final updated = <List<StartPinnedEntry>>[];
+      const appA = StartMenuAppItem(
+        name: 'Alpha',
+        targetPath: r'C:\Apps\alpha.exe',
+        iconSlot: 1,
+      );
+      const appB = StartMenuAppItem(
+        name: 'Beta',
+        targetPath: r'C:\Apps\beta.exe',
+        iconSlot: 2,
+      );
+      const appC = StartMenuAppItem(
+        name: 'Gamma',
+        targetPath: r'C:\Apps\gamma.exe',
+        iconSlot: 3,
+      );
+      var currentLayout = <StartPinnedEntry>[
+        const StartPinnedApp(app: appA),
+        const StartPinnedApp(app: appB),
+      ];
+      late StateSetter setHostState;
+
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) {
+            setHostState = setState;
+            return LiquidGlassWidgets.wrap(
+              adaptiveQuality: false,
+              respectSystemAccessibility: false,
+              theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+              child: MaterialApp(
+                home: Scaffold(
+                  body: Center(
+                    child: LiquidStartMenu(
+                      isDarkGlass: true,
+                      data: StartMenuData(
+                        userName: 'Dev',
+                        pinnedLayout: currentLayout,
+                      ),
+                      pinnedWindows: const [],
+                      iconAtlasTextureId: 101,
+                      iconAtlasCols: 16,
+                      iconAtlasRows: 16,
+                      startMenuAtlasTextureId: 202,
+                      startMenuAtlasCols: 24,
+                      startMenuAtlasRows: 24,
+                      onLaunchPath: (_) {},
+                      onPinApp: (_, _) {},
+                      onPinStartApp: (_) {},
+                      onUpdatePinnedLayout: updated.add,
+                      onPowerAction: (_) {},
+                      onDismiss: () {},
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final from = tester.getCenter(find.text('Alpha'));
+      final to = tester.getCenter(find.text('Beta'));
+      final gesture = await tester.startGesture(
+        from,
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      await gesture.moveBy(const Offset(24, 0));
+      await tester.pump();
+
+      // Simulate a background refresh arriving while dragging Alpha.
+      setHostState(() {
+        currentLayout = const <StartPinnedEntry>[
+          StartPinnedApp(app: appC),
+          StartPinnedApp(app: appA),
+          StartPinnedApp(app: appB),
+        ];
+      });
+      await tester.pump();
+      // While dragging, Gamma must not jump in and clobber the active drag indices.
+      expect(find.text('Gamma'), findsNothing);
+
+      // Finish dropping Alpha onto Beta -> folder is created cleanly.
+      await gesture.moveTo(to);
+      await tester.pump(const Duration(milliseconds: 16));
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(updated, isNotEmpty);
+      expect(updated.last.single, isA<StartPinnedFolder>());
+    },
+  );
+
+  testWidgets(
+    'Start Menu footer renders the Windows avatar image and display name',
+    (WidgetTester tester) async {
+      final dir = Directory.systemTemp.createTempSync('lgt_avatar_test');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+      final avatarFile = File('${dir.path}${Platform.pathSeparator}avatar.png');
+      avatarFile.writeAsBytesSync(
+        base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+        ),
+      );
+
+      await tester.pumpWidget(
+        LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.light),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: LiquidStartMenu(
+                  isDarkGlass: false,
+                  data: StartMenuData(
+                    userName: 'Test User',
+                    userAvatarPath: avatarFile.path,
+                  ),
+                  pinnedWindows: const [],
+                  iconAtlasTextureId: 101,
+                  iconAtlasCols: 16,
+                  iconAtlasRows: 16,
+                  startMenuAtlasTextureId: 202,
+                  startMenuAtlasCols: 24,
+                  startMenuAtlasRows: 24,
+                  onLaunchPath: (_) {},
+                  onPinApp: (_, _) {},
+                  onPowerAction: (_) {},
+                  onDismiss: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(find.text('Test User'), findsOneWidget);
+      final image = tester.widget<Image>(find.byType(Image));
+      expect(image.image, isA<FileImage>());
+      expect((image.image as FileImage).file.path, avatarFile.path);
+    },
+  );
+
+  test('PinyinSearch indexes full Pinyin and initials for CJK names', () {
+    expect(PinyinSearch.score('微信', 'weixin'), 2);
+    expect(PinyinSearch.score('微信', 'wx'), 2);
+    expect(PinyinSearch.score('微信', 'wei'), 3);
+    expect(PinyinSearch.score('给梨加速器', 'geili'), isNotNull);
+    expect(PinyinSearch.score('给梨加速器', 'gljsq'), isNotNull);
+    expect(PinyinSearch.score('网易云音乐', 'wyy'), isNotNull);
+    // Plain ASCII names are matched via substring search, not Pinyin.
+    expect(PinyinSearch.score('Microsoft Edge', 'edge'), isNull);
+  });
+
+  testWidgets(
+    'Start Menu search matches apps by Pinyin full spelling, initials, IME composing, and hybrid multi-token queries',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const weixin = StartMenuAppItem(
+        name: '微信',
+        targetPath: r'C:\Apps\WeChat.exe',
+        iconSlot: 1,
+      );
+      const weixin2026 = StartMenuAppItem(
+        name: '微信 2026',
+        targetPath: r'C:\Apps\WeChat2026.exe',
+        iconSlot: 4,
+      );
+      const geili = StartMenuAppItem(
+        name: '给梨加速器',
+        targetPath: r'C:\Apps\glacc.exe',
+        iconSlot: 2,
+      );
+      const edge = StartMenuAppItem(
+        name: 'Microsoft Edge',
+        targetPath: r'C:\Apps\msedge.exe',
+        iconSlot: 3,
+      );
+
+      await tester.pumpWidget(
+        LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: LiquidStartMenu(
+                  isDarkGlass: true,
+                  data: StartMenuData(
+                    userName: 'Dev',
+                    revision: 1,
+                    apps: const <StartMenuAppItem>[
+                      weixin,
+                      weixin2026,
+                      geili,
+                      edge,
+                    ],
+                    recentApps: const <StartMenuAppItem>[],
+                  ),
+                  pinnedWindows: const [],
+                  iconAtlasTextureId: 101,
+                  iconAtlasCols: 16,
+                  iconAtlasRows: 16,
+                  startMenuAtlasTextureId: 202,
+                  startMenuAtlasCols: 24,
+                  startMenuAtlasRows: 24,
+                  onLaunchPath: (_) {},
+                  onPinApp: (_, _) {},
+                  onPowerAction: (_) {},
+                  onDismiss: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final searchField = find.byKey(
+        const ValueKey('start_menu_search_text_field'),
+      );
+
+      await tester.enterText(searchField, 'weixin');
+      await tester.pumpAndSettle();
+      expect(find.text('微信'), findsOneWidget);
+      expect(find.text('微信 2026'), findsOneWidget);
+      expect(find.text('给梨加速器'), findsNothing);
+      expect(find.text('Microsoft Edge'), findsNothing);
+      expect(find.text('搜索结果 (2)'), findsOneWidget);
+
+      // Hybrid Pinyin + ASCII multi-token query narrows to "微信 2026".
+      await tester.enterText(searchField, 'wx 2026');
+      await tester.pumpAndSettle();
+      expect(find.text('微信 2026'), findsOneWidget);
+      expect(find.text('微信'), findsNothing);
+      expect(find.text('搜索结果 (1)'), findsOneWidget);
+
+      await tester.enterText(searchField, 'gljsq');
+      await tester.pumpAndSettle();
+      expect(find.text('给梨加速器'), findsOneWidget);
+      expect(find.text('微信'), findsNothing);
+
+      await tester.enterText(searchField, 'wx');
+      await tester.pumpAndSettle();
+      expect(find.text('微信'), findsOneWidget);
+      expect(find.text('给梨加速器'), findsNothing);
+
+      await tester.enterText(searchField, 'edge');
+      await tester.pumpAndSettle();
+      expect(find.text('Microsoft Edge'), findsOneWidget);
+      expect(find.text('微信'), findsNothing);
+
+      // IME composing state (Microsoft Pinyin inserts apostrophes between
+      // syllables): search still responds live before the candidate is committed.
+      final controller = tester.widget<TextField>(searchField).controller!;
+      controller.value = const TextEditingValue(
+        text: "gei'li",
+        selection: TextSelection.collapsed(offset: 6),
+        composing: TextRange(start: 0, end: 6),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('给梨加速器'), findsOneWidget);
+      expect(find.text('微信'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Start Menu size presets drive panel size, grid columns and icon scale',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1400, 1000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const appA = StartMenuAppItem(
+        name: 'Alpha',
+        targetPath: r'C:\Apps\alpha.exe',
+        iconSlot: 1,
+      );
+      const appB = StartMenuAppItem(
+        name: 'Beta',
+        targetPath: r'C:\Apps\beta.exe',
+        iconSlot: 2,
+      );
+
+      Future<void> pumpMenu(StartMenuSize size) async {
+        await tester.pumpWidget(
+          LiquidGlassWidgets.wrap(
+            adaptiveQuality: false,
+            respectSystemAccessibility: false,
+            theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+            child: MaterialApp(
+              home: Scaffold(
+                body: Center(
+                  child: LiquidStartMenu(
+                    isDarkGlass: true,
+                    size: size,
+                    data: StartMenuData(
+                      userName: 'Dev',
+                      pinnedLayout: const <StartPinnedEntry>[
+                        StartPinnedApp(app: appA),
+                        StartPinnedApp(app: appB),
+                      ],
+                    ),
+                    pinnedWindows: const [],
+                    iconAtlasTextureId: -1,
+                    iconAtlasCols: 16,
+                    iconAtlasRows: 16,
+                    startMenuAtlasTextureId: -1,
+                    startMenuAtlasCols: 24,
+                    startMenuAtlasRows: 24,
+                    onLaunchPath: (_) {},
+                    onPinApp: (_, _) {},
+                    onPowerAction: (_) {},
+                    onDismiss: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      int columnsOfGrid() {
+        final grid = tester.widget<GridView>(find.byType(GridView).first);
+        final delegate =
+            grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+        return delegate.crossAxisCount;
+      }
+
+      // Default widget size stays the compact 548×496 5-column layout.
+      await pumpMenu(StartMenuSize.compact);
+      expect(
+        tester.getSize(find.byType(LiquidStartMenu)),
+        const Size(548, 496),
+      );
+      expect(columnsOfGrid(), 5);
+
+      await pumpMenu(StartMenuSize.standard);
+      expect(
+        tester.getSize(find.byType(LiquidStartMenu)),
+        const Size(668, 600),
+      );
+      expect(columnsOfGrid(), 6);
+
+      await pumpMenu(StartMenuSize.large);
+      expect(
+        tester.getSize(find.byType(LiquidStartMenu)),
+        const Size(820, 720),
+      );
+      expect(columnsOfGrid(), 7);
+
+      await pumpMenu(StartMenuSize.extraLarge);
+      expect(
+        tester.getSize(find.byType(LiquidStartMenu)),
+        const Size(900, 800),
+      );
+      expect(columnsOfGrid(), 8);
+
+      // Larger presets adapt density and layout instead of merely scaling a
+      // single fixed 5-column grid up to fill the bigger panel.
+      expect(StartMenuLayoutSpec.of(StartMenuSize.compact).recentColumns, 2);
+      expect(StartMenuLayoutSpec.of(StartMenuSize.large).recentColumns, 4);
+      expect(StartMenuLayoutSpec.of(StartMenuSize.extraLarge).scale, 1.30);
+
+      // Model defaults to the new larger standard size and persists round-trip.
+      expect(const GlassTuningConfig().startMenuSize, StartMenuSize.standard);
+      final json = const GlassTuningConfig(startMenuSize: StartMenuSize.large)
+          .toJsonString();
+      expect(
+        GlassTuningConfig.tryParseJson(json).startMenuSize,
+        StartMenuSize.large,
+      );
+      expect(StartMenuSize.fromWire('bogus'), StartMenuSize.standard);
+      expect(StartMenuLayoutSpec.of(StartMenuSize.standard).width, 668);
+      expect(StartMenuLayoutSpec.of(StartMenuSize.extraLarge).columns, 8);
+    },
+  );
+
+  testWidgets(
+    'LiquidPopupShell entrance springs from a tiny anchor dot, overshoots slightly and settles at full size',
+    (WidgetTester tester) async {
+      final samples = <({double dy, double sx, double sy, double opacity})>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: LiquidPopupShell(
+                motion: LiquidPopupMotion.bouncyPop,
+                width: 320,
+                height: 180,
+                radius: 20,
+                isDarkGlass: true,
+                glassSettings: const LiquidGlassSettings(),
+                onMotionFrame: (dy, sx, sy, opacity) =>
+                    samples.add((dy: dy, sx: sx, sy: sy, opacity: opacity)),
+                child: const SizedBox.expand(),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 72; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(samples.length, greaterThan(8));
+      // prism_ui _RenderPopupMorph unfold: starts as a 0.41 × 40 = 16.4px dot
+      // centered on the bottom anchor control, not the old near-full scale.
+      expect(samples.first.sx, closeTo(16.4 / 320.0, 0.01));
+      expect(samples.first.sy, closeTo(16.4 / 180.0, 0.01));
+      expect(samples.first.opacity, closeTo(0.0, 0.01));
+      expect(samples.any((s) => s.sx > 0.5), isTrue);
+      for (final s in samples) {
+        // Legacy motion callback clamps scale to 1 and never translates the
+        // bottom-anchored shell vertically (prism_ui's raw spring overshoot is
+        // covered by the PrismPopupUnfold frame tests).
+        expect(s.sx, lessThanOrEqualTo(1.0 + 1e-6));
+        expect(s.sy, lessThanOrEqualTo(1.0 + 1e-6));
+        expect(s.dy, 0.0);
+      }
+      final last = samples.last;
+      expect(last.sx, closeTo(1.0, 1e-6));
+      expect(last.sy, closeTo(1.0, 1e-6));
+      expect(last.dy, closeTo(0.0, 1e-6));
+      expect(last.opacity, closeTo(1.0, 1e-6));
+    },
+  );
+
+  testWidgets(
+    'Extra-large Start Menu fills constrained height without side margins and keeps context-menu glass aligned',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final app = StartMenuAppItem(
+        id: 'recent-align',
+        name: 'Align App',
+        shortcutPath: r'C:\Start\Align.lnk',
+        targetPath: r'C:\Apps\align.exe',
+        groupKey: 'A',
+        installedTime: nowSec - 3600,
+      );
+      const targetW = 900.0;
+      const targetH = 778.0;
+      const left = (1280.0 - targetW) / 2;
+      const top = (900.0 - targetH) / 2;
+
+      await tester.pumpWidget(
+        LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.light),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: targetW,
+                  height: targetH,
+                  child: LiquidPopupTransitionScope(
+                    visible: true,
+                    backdrop: const BackdropInfo(),
+                    popupLeft: left,
+                    popupTop: top,
+                    child: LiquidStartMenu(
+                      isDarkGlass: false,
+                      size: StartMenuSize.extraLarge,
+                      targetWidth: targetW,
+                      targetHeight: targetH,
+                      tuning: const GlassTuningConfig(),
+                      data: StartMenuData(
+                        userName: 'Dev',
+                        revision: 1,
+                        apps: const [],
+                        recentApps: [app],
+                      ),
+                      pinnedWindows: const [],
+                      iconAtlasTextureId: -1,
+                      iconAtlasCols: 16,
+                      iconAtlasRows: 16,
+                      onLaunchPath: (_) {},
+                      onPinApp: (_, _) {},
+                      onPowerAction: (_) {},
+                      onDismiss: () {},
+                      onPinStartApp: (_) {},
+                      onPinToTaskbar: (_) {},
+                      onOpenAppLocation: (_) {},
+                      onHideRecentApp: (_) {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // No FittedBox shrinking the whole panel: the root panel layout keeps the
+      // full 900-px overlay width even when height is constrained.
+      expect(find.byType(FittedBox), findsNothing);
+
+      await tester.tap(find.text('Align App'), buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+      final plateFinder = find.byType(LiquidPopupGlassPlate);
+      expect(plateFinder, findsNWidgets(2));
+      final plateWidget = tester.widget<LiquidPopupGlassPlate>(
+        plateFinder.last,
+      );
+      final plateTopLeft = tester.getTopLeft(plateFinder.last);
+      // The nested menu glass plate samples the captured backdrop with screen
+      // coordinates, so its popupLeft/popupTop must match its actual on-screen
+      // position 1:1 (the old FittedBox path broke this and clipped the glass).
+      expect(plateWidget.popupLeft, isNotNull);
+      expect(plateWidget.popupTop, isNotNull);
+      expect(plateWidget.popupLeft!, closeTo(plateTopLeft.dx, 1.0));
+      expect(plateWidget.popupTop!, closeTo(plateTopLeft.dy, 1.0));
+      expect(plateWidget.height, greaterThan(180.0));
+    },
+  );
+
+  testWidgets(
+    'Large Start Menu uses a 4-column Recent grid with up to 8 items',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final recents = <StartMenuAppItem>[
+        for (var i = 0; i < 8; i++)
+          StartMenuAppItem(
+            id: 'recent-$i',
+            name: 'Recent $i',
+            shortcutPath: 'C:\\Start\\Recent$i.lnk',
+            targetPath: 'C:\\Apps\\recent$i.exe',
+            groupKey: 'R',
+            installedTime: nowSec - i * 600,
+          ),
+      ];
+
+      await tester.pumpWidget(
+        LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: LiquidStartMenu(
+                  isDarkGlass: true,
+                  size: StartMenuSize.extraLarge,
+                  data: StartMenuData(
+                    userName: 'Dev',
+                    revision: 1,
+                    apps: const [],
+                    recentApps: recents,
+                  ),
+                  pinnedWindows: const [],
+                  iconAtlasTextureId: -1,
+                  iconAtlasCols: 16,
+                  iconAtlasRows: 16,
+                  onLaunchPath: (_) {},
+                  onPinApp: (_, _) {},
+                  onPowerAction: (_) {},
+                  onDismiss: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('最近安装'), findsOneWidget);
+      expect(find.text('Recent 0'), findsOneWidget);
+      expect(find.text('Recent 7'), findsOneWidget);
+      final firstRowY = tester.getCenter(find.text('Recent 0')).dy;
+      for (var i = 1; i < 4; i++) {
+        expect(
+          (tester.getCenter(find.text('Recent $i')).dy - firstRowY).abs(),
+          lessThan(1.0),
+        );
+      }
+      expect(
+        tester.getCenter(find.text('Recent 4')).dy,
+        greaterThan(firstRowY + 10),
+      );
+    },
+  );
+
+  test('Show-desktop toggle persists in GlassTuningConfig', () {
+    expect(const GlassTuningConfig().showDesktopButton, isTrue);
+    final json = const GlassTuningConfig(showDesktopButton: false)
+        .toJsonString();
+    expect(GlassTuningConfig.tryParseJson(json).showDesktopButton, isFalse);
+  });
+
+  test('Popup jelly animation toggle persists and defaults on', () {
+    expect(const GlassTuningConfig().enablePopupJellyAnimation, isTrue);
+    final json = const GlassTuningConfig(enablePopupJellyAnimation: false)
+        .toJsonString();
+    expect(
+      GlassTuningConfig.tryParseJson(json).enablePopupJellyAnimation,
+      isFalse,
+    );
+    expect(
+      const GlassTuningConfig()
+          .copyWith(enablePopupJellyAnimation: false)
+          .enablePopupJellyAnimation,
+      isFalse,
+    );
+  });
+
+  testWidgets(
+    'Start Menu unfolds from the Start icon while taskbar right-click menus open above the dock with the Start Menu radius',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        const LiquidGlassTaskbarApp(
+          enableNativeBridge: false,
+          initialWindows: <AppWindowItem>[],
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+
+      final startSlot = find.byKey(const ValueKey<String>('slot___start__'));
+      expect(startSlot, findsOneWidget);
+      final startCenter = tester.getCenter(startSlot);
+
+      await tester.tapAt(startCenter);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byType(LiquidStartMenu), findsOneWidget);
+      final startPanelRect = tester.getRect(find.byType(LiquidStartMenu));
+      final startScope = tester.widget<LiquidPopupTransitionScope>(
+        find.ancestor(
+          of: find.byType(LiquidStartMenu),
+          matching: find.byType(LiquidPopupTransitionScope),
+        ),
+      );
+      expect(startScope.anchorPoint, isNotNull);
+      expect(
+        startScope.anchorPoint!.dx,
+        closeTo(startCenter.dx - startPanelRect.left, 1.0),
+      );
+      expect(
+        startScope.anchorPoint!.dy,
+        closeTo(startCenter.dy - startPanelRect.top, 1.0),
+      );
+      // Origin is the Start icon below the panel instead of the panel center.
+      expect(startScope.anchorPoint!.dy, greaterThan(startPanelRect.height));
+      final startRadius = tester
+          .widget<LiquidPopupShell>(
+            find.descendant(
+              of: find.byType(LiquidStartMenu),
+              matching: find.byType(LiquidPopupShell),
+            ),
+          )
+          .radius;
+      // FlClash / prism_ui PopupMenu card radius: 16 + 8 = 24.
+      expect(startRadius, closeTo(24.0, 0.01));
+      // Start Menu starts as the Start button's liquid selection box and
+      // unfolds toward the upper-right (not a dot with giant corner overshoot).
+      expect(startScope.anchorWidth, greaterThan(40.0));
+      expect(startScope.anchorHeight, greaterThan(40.0));
+      expect(startScope.liquidSelection, isTrue);
+      expect(startScope.anchorRadius, closeTo(18.0, 0.01));
+      // Start Menu content stays pinned (no zoom/fold-in from the anchor dot).
+      expect(startScope.scaleContent, isFalse);
+
+      // Close Start Menu.
+      await tester.tapAt(startCenter);
+      await tester.pump(const Duration(milliseconds: 260));
+
+      // Right-click the clock at an off-center pointer position.
+      final clockCenter = tester.getCenter(
+        find.descendant(
+          of: find.byType(SystemTrayArea),
+          matching: find.byType(Column),
+        ),
+      );
+      final clickPoint = clockCenter + const Offset(9, -4);
+      await tester.tapAt(clickPoint, buttons: kSecondaryMouseButton);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byType(LiquidTaskbarContextMenu), findsOneWidget);
+      final menuRect = tester.getRect(find.byType(LiquidTaskbarContextMenu));
+      final menuScope = tester.widget<LiquidPopupTransitionScope>(
+        find.ancestor(
+          of: find.byType(LiquidTaskbarContextMenu),
+          matching: find.byType(LiquidPopupTransitionScope),
+        ),
+      );
+      // Taskbar context menus open from above the dock (not from a cursor point
+      // inside the taskbar), keeping the morph animation clear of the dock.
+      expect(menuScope.anchorPoint, isNull);
+      expect(menuScope.anchorWidth, 40.0);
+      expect(menuScope.anchorHeight, 40.0);
+      expect(menuScope.scaleContent, isTrue);
+      // The settled panel (and its morph box) sits above the taskbar strip.
+      final stripTop = tester.getRect(find.byType(LiquidTaskbarTabStrip)).top;
+      expect(menuRect.bottom, lessThanOrEqualTo(stripTop));
+      final menuShell = tester.widget<LiquidPopupShell>(
+        find.descendant(
+          of: find.byType(LiquidTaskbarContextMenu),
+          matching: find.byType(LiquidPopupShell),
+        ),
+      );
+      expect(menuShell.radius, closeTo(startRadius, 0.01));
+    },
+  );
+
+  testWidgets('Recently installed apps can be hidden from their context menu', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final recentA = StartMenuAppItem(
+      id: 'recent-a',
+      name: 'Recent Alpha',
+      shortcutPath: r'C:\Start\RecentAlpha.lnk',
+      targetPath: r'C:\Apps\alpha.exe',
+      groupKey: 'R',
+      installedTime: nowSec - 3600,
+    );
+    final recentB = StartMenuAppItem(
+      id: 'recent-b',
+      name: 'Recent Beta',
+      shortcutPath: r'C:\Start\RecentBeta.lnk',
+      targetPath: r'C:\Apps\beta.exe',
+      groupKey: 'R',
+      installedTime: nowSec - 7200,
+    );
+    final hidden = <String>{};
+
+    await tester.pumpWidget(
+      StatefulBuilder(
+        builder: (context, setLocal) => LiquidGlassWidgets.wrap(
+          adaptiveQuality: false,
+          respectSystemAccessibility: false,
+          theme: const GlassThemeData.ios27(brightness: Brightness.dark),
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: LiquidStartMenu(
+                  isDarkGlass: true,
+                  size: StartMenuSize.standard,
+                  data: StartMenuData(
+                    userName: 'Dev',
+                    revision: 1,
+                    apps: const [],
+                    recentApps: [recentA, recentB],
+                  ),
+                  pinnedWindows: const [],
+                  iconAtlasTextureId: -1,
+                  iconAtlasCols: 16,
+                  iconAtlasRows: 16,
+                  onLaunchPath: (_) {},
+                  onPinApp: (_, _) {},
+                  onPowerAction: (_) {},
+                  onDismiss: () {},
+                  hiddenRecentAppIds: hidden,
+                  onHideRecentApp: (app) =>
+                      setLocal(() => hidden.add(app.effectiveId)),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('最近安装'), findsOneWidget);
+    expect(find.text('Recent Alpha'), findsOneWidget);
+    expect(find.text('Recent Beta'), findsOneWidget);
+
+    await tester.tap(find.text('Recent Alpha'), buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+    expect(find.text('隐藏'), findsOneWidget);
+    await tester.tap(find.text('隐藏'));
+    await tester.pumpAndSettle();
+    expect(hidden, contains('recent-a'));
+    expect(find.text('Recent Alpha'), findsNothing);
+    expect(find.text('Recent Beta'), findsOneWidget);
+
+    await tester.tap(find.text('Recent Beta'), buttons: kSecondaryMouseButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('隐藏'));
+    await tester.pumpAndSettle();
+    expect(find.text('最近安装'), findsNothing);
   });
 }

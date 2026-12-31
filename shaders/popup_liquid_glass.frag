@@ -57,7 +57,10 @@ void main() {
   vec2 p = local - halfSize;
   float r = min(uGeom.z, min(halfSize.x, halfSize.y));
 
-  // Analytical rounded-rectangle SDF (<= 0 inside, > 0 outside)
+  // Analytical rounded-rectangle SDF (<= 0 inside, > 0 outside). Flutter's
+  // RSuperellipse used by the content clip is within ~0.5 px of this circle
+  // at card radii (FlClash / prism_ui card radius 24), so the glass bevel and
+  // refraction stay aligned with the continuous superellipse outline.
   vec2 q = abs(p) - (halfSize - vec2(r));
   vec2 maxQ = max(q, vec2(0.0));
   float maxQLen = length(maxQ);

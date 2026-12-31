@@ -5,6 +5,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import '../motion/prism_motion.dart';
 import 'app_tab_item.dart';
 import 'liquid_bubble_lens.dart';
 import 'liquid_popup_surface.dart';
@@ -561,7 +562,7 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
       _scrollCtrl.animateTo(
         targetTop.clamp(0.0, _scrollCtrl.position.maxScrollExtent),
         duration: const Duration(milliseconds: 110),
-        curve: Curves.easeOutCubic,
+        curve: PrismMotion.decelerate,
       );
     } else if (targetBottom > viewportBottom) {
       final next =
@@ -572,7 +573,7 @@ class _LiquidEverythingSearchState extends State<LiquidEverythingSearch> {
       _scrollCtrl.animateTo(
         next,
         duration: const Duration(milliseconds: 110),
-        curve: Curves.easeOutCubic,
+        curve: PrismMotion.decelerate,
       );
     }
   }

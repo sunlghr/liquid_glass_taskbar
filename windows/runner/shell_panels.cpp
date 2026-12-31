@@ -1,6 +1,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
 #include <winsock2.h>
 #include <ws2ipdef.h>
 #include <iphlpapi.h>
@@ -17,6 +20,8 @@
 #include <propvarutil.h>
 #include <reason.h>
 #include <roapi.h>
+#include <security.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -499,6 +504,183 @@ bool ExtractShellItemIconPrgba(IShellItem* item,
     if (!src || src->empty()) continue;
     SHFILEINFOW sfi{};
     if (SHGetFileInfoW(src->c_str(), 0, &sfi, sizeof(sfi),
+                       SHGFI_ICON | SHGFI_LARGEICON) &&
+        sfi.hIcon) {
+      std::vector<uint8_t> pixels;
+      const bool ok =
+          RasterizeIconOffThread(wic, sfi.hIcon, icon_size, &pixels);
+      DestroyIcon(sfi.hIcon);
+      if (ok && HasVisibleIconPixels(pixels)) {
+        *out_pixels = std::move(pixels);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool EndsWithLnk(const std::wstring& path) {
+  return path.size() >= 4 &&
+         ToLowerW(path.substr(path.size() - 4)) == L".lnk";
+}
+
+struct ResolvedShortcutIcon {
+  std::wstring path;
+  int icon_index = 0;
+  bool has_custom_icon = false;
+};
+
+// Resolves a .lnk to its best icon source file (custom icon location + index
+// if set, otherwise the shortcut target). Falls back to |lnk_path| on failure.
+ResolvedShortcutIcon ResolveShortcutIconSource(const std::wstring& lnk_path) {
+  ResolvedShortcutIcon out{lnk_path, 0, false};
+  if (!EndsWithLnk(lnk_path)) return out;
+  IShellLinkW* link = nullptr;
+  if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_IShellLinkW,
+                                 reinterpret_cast<void**>(&link))) &&
+      link) {
+    IPersistFile* pf = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_IPersistFile,
+                                       reinterpret_cast<void**>(&pf))) &&
+        pf) {
+      if (SUCCEEDED(pf->Load(lnk_path.c_str(), STGM_READ))) {
+        wchar_t icon_buf[MAX_PATH * 2] = {};
+        int icon_index = 0;
+        if (SUCCEEDED(link->GetIconLocation(icon_buf, ARRAYSIZE(icon_buf),
+                                            &icon_index)) &&
+            icon_buf[0] != L'\0') {
+          wchar_t expanded[MAX_PATH * 4] = {};
+          const DWORD n = ExpandEnvironmentStringsW(icon_buf, expanded,
+                                                    ARRAYSIZE(expanded));
+          const std::wstring icon_src =
+              (n > 0 && n < ARRAYSIZE(expanded)) ? std::wstring(expanded)
+                                                 : std::wstring(icon_buf);
+          if (GetFileAttributesW(icon_src.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            out.path = icon_src;
+            out.icon_index = icon_index;
+            out.has_custom_icon = true;
+          }
+        }
+        if (!out.has_custom_icon) {
+          wchar_t target_buf[MAX_PATH * 2] = {};
+          if (SUCCEEDED(link->GetPath(target_buf, ARRAYSIZE(target_buf), nullptr,
+                                      SLGP_RAWPATH)) &&
+              target_buf[0] != L'\0') {
+            wchar_t expanded[MAX_PATH * 4] = {};
+            const DWORD n = ExpandEnvironmentStringsW(target_buf, expanded,
+                                                      ARRAYSIZE(expanded));
+            const std::wstring target_src =
+                (n > 0 && n < ARRAYSIZE(expanded)) ? std::wstring(expanded)
+                                                   : std::wstring(target_buf);
+            if (GetFileAttributesW(target_src.c_str()) !=
+                INVALID_FILE_ATTRIBUTES) {
+              out.path = target_src;
+              out.icon_index = 0;
+            }
+          }
+        }
+      }
+      pf->Release();
+    }
+    link->Release();
+  }
+  return out;
+}
+
+bool ExtractShellItemIconOnlyPrgba(IShellItem* item,
+                                   int icon_size,
+                                   IWICImagingFactory* wic,
+                                   std::vector<uint8_t>* out_pixels) {
+  if (!item || !wic || !out_pixels || icon_size <= 0) return false;
+  Microsoft::WRL::ComPtr<IShellItemImageFactory> img_factory;
+  if (FAILED(item->QueryInterface(IID_PPV_ARGS(&img_factory))) || !img_factory) {
+    return false;
+  }
+  const SIZE req{icon_size, icon_size};
+  HBITMAP hbmp = nullptr;
+  if (SUCCEEDED(img_factory->GetImage(
+          req, static_cast<SIIGBF>(SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY),
+          &hbmp)) &&
+      hbmp) {
+    std::vector<uint8_t> pixels;
+    const bool ok = RasterizeHbitmapToPrgba(wic, hbmp, icon_size, &pixels);
+    DeleteObject(hbmp);
+    if (ok && HasVisibleIconPixels(pixels)) {
+      *out_pixels = std::move(pixels);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ExtractIconFileNoOverlayPrgba(const std::wstring& path,
+                                   int icon_index,
+                                   bool prefer_icon_index,
+                                   int icon_size,
+                                   IWICImagingFactory* wic,
+                                   std::vector<uint8_t>* out_pixels) {
+  if (path.empty() || !wic || !out_pixels || icon_size <= 0) return false;
+  if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+  out_pixels->clear();
+  const bool is_lnk = EndsWithLnk(path);
+
+  // 0) When a shortcut explicitly specifies a custom icon resource + index
+  // (e.g. shell32.dll,42), extract that exact index first.
+  if (prefer_icon_index && !is_lnk) {
+    HICON large_icon = nullptr;
+    if (ExtractIconExW(path.c_str(), icon_index, &large_icon, nullptr, 1) > 0 &&
+        large_icon) {
+      std::vector<uint8_t> pixels;
+      const bool ok =
+          RasterizeIconOffThread(wic, large_icon, icon_size, &pixels);
+      DestroyIcon(large_icon);
+      if (ok && HasVisibleIconPixels(pixels)) {
+        *out_pixels = std::move(pixels);
+        return true;
+      }
+    }
+  }
+
+  // 1) IShellItemImageFactory with SIIGBF_ICONONLY guarantees overlay-free
+  // icons and never paints the shortcut arrow badge (even for .lnk files).
+  Microsoft::WRL::ComPtr<IShellItem> shell_item;
+  if (SUCCEEDED(SHCreateItemFromParsingName(
+          path.c_str(), nullptr, IID_PPV_ARGS(&shell_item))) &&
+      shell_item) {
+    std::vector<uint8_t> pixels;
+    const bool ok = is_lnk
+                        ? ExtractShellItemIconOnlyPrgba(shell_item.Get(),
+                                                        icon_size, wic, &pixels)
+                        : ExtractShellItemIconPrgba(shell_item.Get(), icon_size,
+                                                    wic, L"", L"", &pixels);
+    if (ok && HasVisibleIconPixels(pixels)) {
+      *out_pixels = std::move(pixels);
+      return true;
+    }
+  }
+
+  // 2) ExtractIconExW resolves .exe/.dll/.ico resources directly (and follows
+  // .lnk targets to the target icon without overlays).
+  HICON large_icon = nullptr;
+  if (ExtractIconExW(path.c_str(), icon_index, &large_icon, nullptr, 1) > 0 &&
+      large_icon) {
+    std::vector<uint8_t> pixels;
+    const bool ok = RasterizeIconOffThread(wic, large_icon, icon_size, &pixels);
+    DestroyIcon(large_icon);
+    if (ok && HasVisibleIconPixels(pixels)) {
+      *out_pixels = std::move(pixels);
+      return true;
+    }
+  }
+
+  // 3) Last resort: SHGetFileInfoW only for real files (never .lnk files, so
+  // the link-arrow overlay can never sneak into a pinned icon).
+  if (!is_lnk) {
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi),
                        SHGFI_ICON | SHGFI_LARGEICON) &&
         sfi.hIcon) {
       std::vector<uint8_t> pixels;
@@ -2685,6 +2867,127 @@ bool DisconnectActiveWifi() {
   return disconnected;
 }
 
+namespace {
+
+std::wstring QueryCurrentUserSidString() {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token) {
+    return {};
+  }
+  DWORD size = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+  std::wstring sid_text;
+  if (size > 0) {
+    std::vector<uint8_t> buffer(size);
+    if (GetTokenInformation(token, TokenUser, buffer.data(), size, &size)) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+      LPWSTR raw = nullptr;
+      if (ConvertSidToStringSidW(user->User.Sid, &raw) && raw) {
+        sid_text = raw;
+        LocalFree(raw);
+      }
+    }
+  }
+  CloseHandle(token);
+  return sid_text;
+}
+
+bool IsRegularAccountPictureFile(const WIN32_FIND_DATAW& fd) {
+  if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+  const std::wstring low = ToLowerW(std::wstring(fd.cFileName));
+  if (low == L"desktop.ini") return false;
+  const size_t dot = low.rfind(L'.');
+  if (dot == std::wstring::npos) return false;
+  const std::wstring ext = low.substr(dot);
+  return ext == L".jpg" || ext == L".jpeg" || ext == L".png" ||
+         ext == L".bmp";
+}
+
+std::wstring NewestAccountPictureInDir(const std::wstring& dir) {
+  if (dir.empty()) return {};
+  WIN32_FIND_DATAW fd{};
+  HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+  if (find == INVALID_HANDLE_VALUE) return {};
+  std::wstring best;
+  ULONGLONG best_time = 0;
+  do {
+    if (!IsRegularAccountPictureFile(fd)) continue;
+    ULARGE_INTEGER stamp{};
+    stamp.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+    stamp.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+    if (best.empty() || stamp.QuadPart > best_time) {
+      best_time = stamp.QuadPart;
+      best = dir + L"\\" + fd.cFileName;
+    }
+  } while (FindNextFileW(find, &fd));
+  FindClose(find);
+  return best;
+}
+
+// Resolves the signed-in user's Windows account picture, preferring the
+// classic public AccountPictures folder registered by Windows Settings.
+std::wstring FindAccountPicturePathForSid(const std::wstring& sid) {
+  if (sid.empty()) return {};
+  const std::wstring reg_path =
+      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\" +
+      sid;
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, reg_path.c_str(), 0, KEY_READ, &key) ==
+          ERROR_SUCCESS &&
+      key) {
+    static const wchar_t* kValueNames[] = {L"Image448", L"Image240",
+                                           L"Image192", L"Image96",
+                                           L"Image64", L"Image48",
+                                           L"Image32"};
+    for (const wchar_t* value_name : kValueNames) {
+      wchar_t path_buf[1024] = {};
+      DWORD bytes = sizeof(path_buf) - sizeof(wchar_t);
+      DWORD type = 0;
+      if (RegQueryValueExW(key, value_name, nullptr, &type,
+                           reinterpret_cast<LPBYTE>(path_buf),
+                           &bytes) == ERROR_SUCCESS &&
+          (type == REG_SZ || type == REG_EXPAND_SZ) && path_buf[0] != L'\0') {
+        std::wstring candidate(path_buf);
+        if (type == REG_EXPAND_SZ) {
+          wchar_t expanded[1024] = {};
+          const DWORD n = ExpandEnvironmentStringsW(path_buf, expanded,
+                                                    ARRAYSIZE(expanded));
+          if (n > 0 && n < ARRAYSIZE(expanded)) candidate = expanded;
+        }
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+          RegCloseKey(key);
+          return candidate;
+        }
+      }
+    }
+    RegCloseKey(key);
+  }
+
+  PWSTR public_dir = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Public, 0, nullptr,
+                                     &public_dir)) &&
+      public_dir) {
+    const std::wstring found = NewestAccountPictureInDir(
+        std::wstring(public_dir) + L"\\AccountPictures\\" + sid);
+    CoTaskMemFree(public_dir);
+    if (!found.empty()) return found;
+  }
+
+  PWSTR appdata_dir = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr,
+                                     &appdata_dir)) &&
+      appdata_dir) {
+    const std::wstring found = NewestAccountPictureInDir(
+        std::wstring(appdata_dir) +
+        L"\\Microsoft\\Windows\\AccountPictures\\" + sid);
+    CoTaskMemFree(appdata_dir);
+    if (!found.empty()) return found;
+  }
+  return {};
+}
+
+}  // namespace
+
 std::wstring QueryCurrentUserName() {
   wchar_t buf[256] = {};
   DWORD len = ARRAYSIZE(buf);
@@ -2692,6 +2995,55 @@ std::wstring QueryCurrentUserName() {
     return std::wstring(buf, len - 1);
   }
   return L"Windows User";
+}
+
+UserDisplayInfo QueryCurrentUserDisplayInfo() {
+  UserDisplayInfo info{};
+  info.account_name = QueryCurrentUserName();
+  const std::wstring sid = QueryCurrentUserSidString();
+  info.avatar_path = FindAccountPicturePathForSid(sid);
+
+  // 1) Friendly account display name instead of the SAM / account alias
+  // returned by GetUserNameW.
+  std::wstring display;
+  wchar_t ex_buf[512] = {};
+  ULONG ex_len = ARRAYSIZE(ex_buf);
+  if (GetUserNameExW(NameDisplay, ex_buf, &ex_len) && ex_buf[0] != L'\0') {
+    display = TrimWideLocal(std::wstring(ex_buf));
+  }
+
+  // 2) LogonUI last-logon display name, only when it belongs to this SID.
+  if (display.empty() && !sid.empty()) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\"
+                      L"Authentication\\LogonUI",
+                      0, KEY_READ, &key) == ERROR_SUCCESS &&
+        key) {
+      wchar_t sid_buf[256] = {};
+      DWORD sid_bytes = sizeof(sid_buf) - sizeof(wchar_t);
+      wchar_t name_buf[512] = {};
+      DWORD name_bytes = sizeof(name_buf) - sizeof(wchar_t);
+      const bool sid_ok =
+          RegQueryValueExW(key, L"LastLoggedOnUserSID", nullptr, nullptr,
+                           reinterpret_cast<LPBYTE>(sid_buf),
+                           &sid_bytes) == ERROR_SUCCESS &&
+          _wcsicmp(sid_buf, sid.c_str()) == 0;
+      const bool name_ok =
+          RegQueryValueExW(key, L"LastLoggedOnDisplayName", nullptr, nullptr,
+                           reinterpret_cast<LPBYTE>(name_buf),
+                           &name_bytes) == ERROR_SUCCESS &&
+          name_buf[0] != L'\0';
+      if (sid_ok && name_ok) {
+        display = TrimWideLocal(std::wstring(name_buf));
+      }
+      RegCloseKey(key);
+    }
+  }
+
+  if (display.empty()) display = info.account_name;
+  info.display_name = display;
+  return info;
 }
 
 bool QueryWindowsUpdatePending() {
@@ -3198,6 +3550,80 @@ StartMenuScanResult EnumerateStartMenuAppsOnSta(int icon_size,
   }
 
   return scan;
+}
+
+bool ExtractPinnedIconPrgba(const std::wstring& exe_path,
+                            const std::wstring& aumid,
+                            const std::wstring& shortcut_path,
+                            int icon_size,
+                            IWICImagingFactory* wic,
+                            std::vector<uint8_t>* out_pixels) {
+  if (!wic || !out_pixels || icon_size <= 0) return false;
+  out_pixels->clear();
+
+  const bool aumid_has_package_id = aumid.find(L'!') != std::wstring::npos;
+  const bool prefer_apps_folder_icon =
+      !aumid.empty() &&
+      ((exe_path.empty() && shortcut_path.empty()) || aumid_has_package_id);
+
+  auto try_apps_folder = [&]() -> bool {
+    return !aumid.empty() && ExtractAppsFolderIconPrgba(aumid, icon_size, wic,
+                                                        out_pixels);
+  };
+
+  if (prefer_apps_folder_icon && try_apps_folder()) {
+    return true;
+  }
+
+  // Resolve shortcuts to their custom icon location (preserving icon index) or
+  // target first so the `.lnk` link-arrow overlay is never rasterized.
+  ResolvedShortcutIcon candidates[4];
+  int candidate_count = 0;
+  auto push_candidate = [&](const ResolvedShortcutIcon& c) {
+    if (c.path.empty() || candidate_count >= 4) return;
+    for (int i = 0; i < candidate_count; ++i) {
+      if (_wcsicmp(candidates[i].path.c_str(), c.path.c_str()) == 0 &&
+          candidates[i].icon_index == c.icon_index) {
+        return;
+      }
+    }
+    candidates[candidate_count++] = c;
+  };
+
+  if (!shortcut_path.empty()) {
+    const ResolvedShortcutIcon resolved_shortcut =
+        ResolveShortcutIconSource(shortcut_path);
+    if (resolved_shortcut.has_custom_icon ||
+        resolved_shortcut.path != shortcut_path) {
+      push_candidate(resolved_shortcut);
+    }
+  }
+  if (!exe_path.empty()) {
+    if (!EndsWithLnk(exe_path)) {
+      push_candidate(ResolvedShortcutIcon{exe_path, 0, false});
+    } else {
+      const ResolvedShortcutIcon resolved_exe =
+          ResolveShortcutIconSource(exe_path);
+      push_candidate(resolved_exe);
+    }
+  }
+  // Keep original shortcut path as an overlay-free SIIGBF_ICONONLY fallback
+  // (handles MSI advertised / targetless shortcuts).
+  if (!shortcut_path.empty()) {
+    push_candidate(ResolvedShortcutIcon{shortcut_path, 0, false});
+  }
+
+  for (int i = 0; i < candidate_count; ++i) {
+    if (ExtractIconFileNoOverlayPrgba(
+            candidates[i].path, candidates[i].icon_index,
+            candidates[i].has_custom_icon, icon_size, wic, out_pixels)) {
+      return true;
+    }
+  }
+  if (!prefer_apps_folder_icon && try_apps_folder()) {
+    return true;
+  }
+  return false;
 }
 
 }  // namespace shell_panels

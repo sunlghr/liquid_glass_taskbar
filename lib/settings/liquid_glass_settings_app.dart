@@ -6,6 +6,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import '../motion/prism_motion.dart';
 import '../services/native_bridge.dart';
 
 enum _SettingsSection {
@@ -13,6 +14,7 @@ enum _SettingsSection {
   optics,
   layout,
   motion,
+  startMenuSize,
   desktop,
   startup,
 }
@@ -67,6 +69,11 @@ const List<_SidebarGroup> _kSidebarGroups = [
         section: _SettingsSection.motion,
         title: '透镜动效',
         subtitle: '放大倍率与弹性反馈',
+      ),
+      _SidebarEntry(
+        section: _SettingsSection.startMenuSize,
+        title: '开始菜单尺寸',
+        subtitle: '面板尺寸与图标比例',
       ),
     ],
   ),
@@ -655,6 +662,11 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
       _SettingsSection.optics => _buildOpticsSection(isDark, fg, subFg),
       _SettingsSection.layout => _buildLayoutSection(isDark, fg, subFg),
       _SettingsSection.motion => _buildMotionSection(isDark, fg, subFg),
+      _SettingsSection.startMenuSize => _buildStartMenuSizeSection(
+        isDark,
+        fg,
+        subFg,
+      ),
       _SettingsSection.desktop => _buildDesktopSection(isDark, fg, subFg),
       _SettingsSection.startup => _buildStartupSection(isDark, fg, subFg),
     };
@@ -783,7 +795,18 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
                             ],
                           ),
                         ),
-                        ...sections,
+                        PrismFadeThroughSwitcher(
+                          duration: PrismMotion.common,
+                          expand: false,
+                          alignment: Alignment.topLeft,
+                          child: KeyedSubtree(
+                            key: ValueKey<_SettingsSection>(_selectedSection),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: sections,
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -1042,6 +1065,32 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
           ),
           _CardDivider(isDark: isDark),
           _SwitchRow(
+            title: '显示桌面按钮',
+            subtitle: '在任务栏最右侧显示一键最小化或恢复所有窗口的按钮',
+            value: _config.showDesktopButton,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onChanged: (v) => _updateConfig(
+              _config.copyWith(showDesktopButton: v),
+              immediate: true,
+            ),
+          ),
+          _CardDivider(isDark: isDark),
+          _SwitchRow(
+            title: '锁定任务栏',
+            subtitle: '防止误触拖动 Dock 栏',
+            value: _config.lockTaskbar,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onChanged: (v) => _updateConfig(
+              _config.copyWith(lockTaskbar: v),
+              immediate: true,
+            ),
+          ),
+          _CardDivider(isDark: isDark),
+          _SwitchRow(
             title: '自适应屏幕宽度',
             value: _config.autoWidth,
             isDark: isDark,
@@ -1148,6 +1197,98 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
     ];
   }
 
+  List<Widget> _buildStartMenuSizeSection(bool isDark, Color fg, Color subFg) {
+    final spec = StartMenuLayoutSpec.of(_config.startMenuSize);
+    return [
+      _SectionTitle('尺寸档位', subFg),
+      const SizedBox(height: 10),
+      LayoutBuilder(
+        builder: (context, constraints) {
+          final sizes = StartMenuSize.values;
+          Widget card(int index) => _StartMenuSizeCard(
+            spec: StartMenuLayoutSpec.of(sizes[index]),
+            selected: _config.startMenuSize == sizes[index],
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onTap: () => _updateConfig(
+              _config.copyWith(startMenuSize: sizes[index]),
+              immediate: true,
+            ),
+          );
+          if (constraints.maxWidth >= 520) {
+            return Row(
+              children: [
+                for (var i = 0; i < sizes.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 10),
+                  Expanded(child: card(i)),
+                ],
+              ],
+            );
+          }
+          return Column(
+            children: [
+              Row(
+                children: [
+                  Expanded(child: card(0)),
+                  const SizedBox(width: 10),
+                  Expanded(child: card(1)),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(child: card(2)),
+                  const SizedBox(width: 10),
+                  Expanded(child: card(3)),
+                ],
+              ),
+            ],
+          );
+        },
+      ),
+      const SizedBox(height: 22),
+      _SectionTitle('当前规格', subFg),
+      const SizedBox(height: 10),
+      _GlassSurfaceCard(
+        isDark: isDark,
+        children: [
+          _SpecRow(
+            title: '面板尺寸',
+            value: '${spec.width.round()} × ${spec.height.round()} px',
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+          ),
+          _CardDivider(isDark: isDark),
+          _SpecRow(
+            title: '圆角',
+            value: '${spec.radius.round()} px',
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+          ),
+          _CardDivider(isDark: isDark),
+          _SpecRow(
+            title: '图标与网格',
+            value: '图标 ×${spec.scale.toStringAsFixed(2)} · ${spec.columns} 列',
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+          ),
+          _CardDivider(isDark: isDark),
+          _SpecRow(
+            title: '文件夹与索引',
+            value: '文件夹 ${spec.folderColumns} 列 · 字母索引 ${spec.letterColumns} 列',
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+          ),
+        ],
+      ),
+    ];
+  }
+
   List<Widget> _buildMotionSection(bool isDark, Color fg, Color subFg) {
     return [
       _SectionTitle('液态透镜', subFg),
@@ -1208,6 +1349,19 @@ class _LiquidGlassSettingsAppState extends State<LiquidGlassSettingsApp> {
             subFg: subFg,
             onChanged: (v) => _updateConfig(
               _config.copyWith(enableHoverTooltip: v),
+              immediate: true,
+            ),
+          ),
+          _CardDivider(isDark: isDark),
+          _SwitchRow(
+            title: '弹出菜单圆角果冻动画',
+            subtitle: '从锚点展开并回弹圆角',
+            value: _config.enablePopupJellyAnimation,
+            isDark: isDark,
+            fg: fg,
+            subFg: subFg,
+            onChanged: (v) => _updateConfig(
+              _config.copyWith(enablePopupJellyAnimation: v),
               immediate: true,
             ),
           ),
@@ -1759,7 +1913,7 @@ class _SidebarIndexTileState extends State<_SidebarIndexTile> {
         onTap: widget.onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 140),
-          curve: Curves.easeOutCubic,
+          curve: PrismMotion.decelerate,
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
             color: bgColor,
@@ -1839,6 +1993,10 @@ class _IPadOsSettingIcon extends StatelessWidget {
       _SettingsSection.motion => const [
           Color(0xFFFBBF24),
           Color(0xFFF97316),
+        ],
+      _SettingsSection.startMenuSize => const [
+          Color(0xFF818CF8),
+          Color(0xFF4F46E5),
         ],
       _SettingsSection.desktop => const [
           Color(0xFF60A5FA),
@@ -1965,6 +2123,29 @@ class _IPadOsGlyphPainter extends CustomPainter {
           false,
           stroke,
         );
+
+      case _SettingsSection.startMenuSize:
+        // Start menu layout grid with a highlighted size-preset frame
+        final frame = RRect.fromRectAndRadius(
+          Rect.fromLTWH(s * 0.18, s * 0.18, s * 0.64, s * 0.64),
+          Radius.circular(s * 0.13),
+        );
+        canvas.drawRRect(frame, softFill);
+        canvas.drawRRect(frame, stroke);
+        for (var r = 0; r < 2; r++) {
+          for (var c = 0; c < 2; c++) {
+            final tile = RRect.fromRectAndRadius(
+              Rect.fromLTWH(
+                s * (0.29 + c * 0.24),
+                s * (0.29 + r * 0.24),
+                s * 0.15,
+                s * 0.15,
+              ),
+              Radius.circular(s * 0.045),
+            );
+            canvas.drawRRect(tile, r == 0 && c == 0 ? fill : stroke);
+          }
+        }
 
       case _SettingsSection.desktop:
         // Layered floating desktop window cards
@@ -2333,6 +2514,213 @@ class _SliderRow extends StatelessWidget {
   }
 }
 
+class _SpecRow extends StatelessWidget {
+  const _SpecRow({
+    required this.title,
+    required this.value,
+    required this.isDark,
+    required this.fg,
+    required this.subFg,
+  });
+
+  final String title;
+  final String value;
+  final bool isDark;
+  final Color fg;
+  final Color subFg;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              title,
+              style: TextStyle(
+                color: fg,
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(width: 14),
+          Text(
+            value,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              color: subFg,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StartMenuSizeCard extends StatefulWidget {
+  const _StartMenuSizeCard({
+    required this.spec,
+    required this.selected,
+    required this.isDark,
+    required this.fg,
+    required this.subFg,
+    required this.onTap,
+  });
+
+  final StartMenuLayoutSpec spec;
+  final bool selected;
+  final bool isDark;
+  final Color fg;
+  final Color subFg;
+  final VoidCallback onTap;
+
+  @override
+  State<_StartMenuSizeCard> createState() => _StartMenuSizeCardState();
+}
+
+class _StartMenuSizeCardState extends State<_StartMenuSizeCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    const accent = Color(0xFF0A84FF);
+    final selected = widget.selected;
+    final borderColor = selected
+        ? accent
+        : (widget.isDark
+              ? Colors.white.withValues(alpha: _hovered ? 0.24 : 0.12)
+              : Colors.white.withValues(alpha: _hovered ? 0.96 : 0.80));
+    final fillColor = widget.isDark
+        ? const Color(0xFF141B2B).withValues(alpha: _hovered ? 0.74 : 0.60)
+        : Colors.white.withValues(alpha: _hovered ? 0.84 : 0.68);
+    final dotSize = (2.2 + (widget.spec.scale - 1.0) * 2.6).clamp(2.2, 3.8);
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          curve: PrismMotion.emphasizedDecelerate,
+          height: 102,
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            color: fillColor,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: borderColor, width: selected ? 1.8 : 1.0),
+            boxShadow: [
+              BoxShadow(
+                color: selected
+                    ? accent.withValues(alpha: 0.18)
+                    : Colors.black.withValues(
+                        alpha: widget.isDark ? 0.20 : 0.04,
+                      ),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 42,
+                    height: 24,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: widget.isDark
+                          ? Colors.white.withValues(
+                              alpha: selected ? 0.10 : 0.06,
+                            )
+                          : Colors.white.withValues(
+                              alpha: selected ? 0.72 : 0.50,
+                            ),
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(
+                        color: selected
+                            ? accent.withValues(alpha: 0.55)
+                            : widget.subFg.withValues(alpha: 0.28),
+                        width: 0.9,
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        for (var r = 0; r < 2; r++)
+                          Expanded(
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                              children: [
+                                for (var c = 0; c < widget.spec.columns; c++)
+                                  Container(
+                                    width: dotSize,
+                                    height: dotSize,
+                                    decoration: BoxDecoration(
+                                      color: selected
+                                          ? accent
+                                          : widget.subFg.withValues(
+                                              alpha: 0.62,
+                                            ),
+                                      borderRadius: BorderRadius.circular(1),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const Spacer(),
+                  if (selected)
+                    const Icon(
+                      Icons.check_circle_rounded,
+                      size: 16,
+                      color: accent,
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                widget.spec.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: widget.fg,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Expanded(
+                child: Text(
+                  '${widget.spec.width.round()} × ${widget.spec.height.round()} · ${widget.spec.columns} 列',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: widget.subFg,
+                    fontSize: 12,
+                    height: 1.32,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _PresetGlassCard extends StatefulWidget {
   const _PresetGlassCard({
     required this.preset,
@@ -2385,7 +2773,7 @@ class _PresetGlassCardState extends State<_PresetGlassCard> {
         onTap: widget.onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
+          curve: PrismMotion.emphasizedDecelerate,
           height: 102,
           padding: const EdgeInsets.all(13),
           decoration: BoxDecoration(

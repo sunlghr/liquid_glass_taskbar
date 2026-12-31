@@ -5,6 +5,140 @@ import 'dart:ui';
 
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
+/// User-selectable Start Menu size presets. Each preset maps to a distinct
+/// panel size, icon scale, grid column count and layout density (defined by
+/// [StartMenuLayoutSpec]).
+enum StartMenuSize {
+  /// Compact 548 x 496 panel with 5 columns (the original Start Menu layout).
+  compact('compact'),
+
+  /// Standard 668 x 600 panel with a 6-column grid (default).
+  standard('standard'),
+
+  /// Large 820 x 720 panel with a 7-column grid and bigger icons.
+  large('large'),
+
+  /// Extra-large 900 x 800 panel with an 8-column grid and the largest icons.
+  extraLarge('extraLarge');
+
+  const StartMenuSize(this.wire);
+
+  /// Stable identifier persisted in `config.json`.
+  final String wire;
+
+  static StartMenuSize fromWire(Object? raw) {
+    final value = raw is String ? raw.trim().toLowerCase() : '';
+    for (final size in StartMenuSize.values) {
+      if (size.wire.toLowerCase() == value) return size;
+    }
+    return StartMenuSize.standard;
+  }
+}
+
+/// Layout + visual metrics for one [StartMenuSize]. Shared by the Start Menu
+/// widget (panel size, columns, icon/typography scale) and the settings app.
+class StartMenuLayoutSpec {
+  const StartMenuLayoutSpec({
+    required this.size,
+    required this.label,
+    required this.width,
+    required this.height,
+    required this.radius,
+    required this.scale,
+    required this.columns,
+    required this.folderColumns,
+    required this.letterColumns,
+    required this.recentColumns,
+    required this.gridAspect,
+    required this.folderAspect,
+  });
+
+  final StartMenuSize size;
+  final String label;
+  final double width;
+  final double height;
+  final double radius;
+
+  /// Uniform multiplier applied to icons, typography, paddings and spacing.
+  final double scale;
+  final int columns;
+  final int folderColumns;
+  final int letterColumns;
+  final int recentColumns;
+  final double gridAspect;
+  final double folderAspect;
+
+  String get summary =>
+      '$label · ${width.round()} × ${height.round()} · $columns 列 · 图标 ×${scale.toStringAsFixed(2)}';
+
+  static const StartMenuLayoutSpec compact = StartMenuLayoutSpec(
+    size: StartMenuSize.compact,
+    label: '紧凑',
+    width: 548,
+    height: 496,
+    radius: 24,
+    scale: 1.0,
+    columns: 5,
+    folderColumns: 4,
+    letterColumns: 7,
+    recentColumns: 2,
+    gridAspect: 1.04,
+    folderAspect: 0.92,
+  );
+
+  static const StartMenuLayoutSpec standard = StartMenuLayoutSpec(
+    size: StartMenuSize.standard,
+    label: '标准',
+    width: 668,
+    height: 600,
+    radius: 24,
+    scale: 1.10,
+    columns: 6,
+    folderColumns: 5,
+    letterColumns: 8,
+    recentColumns: 2,
+    gridAspect: 1.0,
+    folderAspect: 0.95,
+  );
+
+  static const StartMenuLayoutSpec large = StartMenuLayoutSpec(
+    size: StartMenuSize.large,
+    label: '大',
+    width: 820,
+    height: 720,
+    radius: 24,
+    scale: 1.20,
+    columns: 7,
+    folderColumns: 6,
+    letterColumns: 10,
+    recentColumns: 4,
+    gridAspect: 0.94,
+    folderAspect: 0.98,
+  );
+
+  static const StartMenuLayoutSpec extraLarge = StartMenuLayoutSpec(
+    size: StartMenuSize.extraLarge,
+    label: '超大',
+    width: 900,
+    height: 800,
+    radius: 24,
+    scale: 1.30,
+    columns: 8,
+    folderColumns: 7,
+    letterColumns: 12,
+    recentColumns: 4,
+    gridAspect: 0.86,
+    folderAspect: 1.0,
+  );
+
+  static StartMenuLayoutSpec of(StartMenuSize size) => switch (size) {
+    StartMenuSize.compact => compact,
+    StartMenuSize.standard => standard,
+    StartMenuSize.large => large,
+    StartMenuSize.extraLarge => extraLarge,
+  };
+}
+
 class AppWindowInstance {
   const AppWindowInstance({
     required this.hwnd,
@@ -657,13 +791,120 @@ class StartMenuAppItem {
   }
 }
 
+/// One top-level entry in the Start Menu pinned layout: either a single
+/// pinned app or an Android-style folder containing one or more apps.
+sealed class StartPinnedEntry {
+  const StartPinnedEntry();
+
+  String get key;
+
+  Map<String, Object?> toJson();
+
+  factory StartPinnedEntry.fromMap(Map<Object?, Object?> map) {
+    final type = ((map['type'] as String?) ?? '').trim().toLowerCase();
+    if (type == 'folder') {
+      return StartPinnedFolder.fromMap(map);
+    }
+    return StartPinnedApp.fromMap(map);
+  }
+}
+
+class StartPinnedApp extends StartPinnedEntry {
+  const StartPinnedApp({required this.app});
+
+  factory StartPinnedApp.fromMap(Map<Object?, Object?> map) {
+    return StartPinnedApp(app: StartMenuAppItem.fromMap(map));
+  }
+
+  final StartMenuAppItem app;
+
+  @override
+  String get key => app.effectiveId;
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'type': 'app',
+    'id': app.effectiveId,
+    'name': app.name,
+    'aumid': app.aumid,
+    'shortcutPath': app.shortcutPath,
+    'targetPath': app.targetPath,
+    'launchType': app.launchType,
+    'iconSlot': app.iconSlot,
+  };
+}
+
+class StartPinnedFolder extends StartPinnedEntry {
+  const StartPinnedFolder({
+    required this.folderId,
+    required this.name,
+    required this.apps,
+  });
+
+  factory StartPinnedFolder.fromMap(Map<Object?, Object?> map) {
+    final rawApps = map['apps'];
+    final apps = rawApps is List<Object?>
+        ? rawApps
+              .whereType<Map<Object?, Object?>>()
+              .map(StartMenuAppItem.fromMap)
+              .where((a) => a.name.isNotEmpty && a.hasLaunchTarget)
+              .toList(growable: false)
+        : const <StartMenuAppItem>[];
+    final id = ((map['id'] as String?) ?? '').trim();
+    final rawName = ((map['name'] as String?) ?? '').trim();
+    return StartPinnedFolder(
+      folderId: id.isNotEmpty
+          ? id
+          : 'folder:${apps.map((a) => a.effectiveId).join('|').hashCode}',
+      name: rawName.isNotEmpty ? rawName : '文件夹',
+      apps: apps,
+    );
+  }
+
+  final String folderId;
+  final String name;
+  final List<StartMenuAppItem> apps;
+
+  @override
+  String get key => folderId;
+
+  StartPinnedFolder copyWith({String? name, List<StartMenuAppItem>? apps}) {
+    return StartPinnedFolder(
+      folderId: folderId,
+      name: name ?? this.name,
+      apps: apps ?? this.apps,
+    );
+  }
+
+  @override
+  Map<String, Object?> toJson() => <String, Object?>{
+    'type': 'folder',
+    'id': folderId,
+    'name': name,
+    'apps': [
+      for (final app in apps)
+        <String, Object?>{
+          'id': app.effectiveId,
+          'name': app.name,
+          'aumid': app.aumid,
+          'shortcutPath': app.shortcutPath,
+          'targetPath': app.targetPath,
+          'launchType': app.launchType,
+          'iconSlot': app.iconSlot,
+        },
+    ],
+  };
+}
+
 class StartMenuData {
   const StartMenuData({
     this.userName = 'Windows',
+    this.userAvatarPath = '',
     this.revision = 0,
     this.isScanning = false,
     this.apps = const [],
     this.recentApps = const [],
+    this.pinnedLayout,
   });
 
   factory StartMenuData.fromMap(Map<Object?, Object?> map) {
@@ -676,22 +917,45 @@ class StartMenuData {
           .toList(growable: false);
     }
 
+    List<StartPinnedEntry>? parseLayout(Object? raw) {
+      if (raw is! List<Object?>) return null;
+      final entries = <StartPinnedEntry>[];
+      for (final item in raw.whereType<Map<Object?, Object?>>()) {
+        final entry = StartPinnedEntry.fromMap(item);
+        if (entry is StartPinnedApp) {
+          if (entry.app.name.isEmpty || !entry.app.hasLaunchTarget) continue;
+          entries.add(entry);
+        } else if (entry is StartPinnedFolder) {
+          if (entry.apps.isNotEmpty) entries.add(entry);
+        }
+      }
+      return entries;
+    }
+
     return StartMenuData(
       userName: ((map['userName'] as String?) ?? 'Windows').trim().isNotEmpty
           ? ((map['userName'] as String?) ?? 'Windows').trim()
           : 'Windows',
+      userAvatarPath: ((map['userAvatarPath'] as String?) ?? '').trim(),
       revision: (map['revision'] as num?)?.toInt() ?? 0,
       isScanning: (map['isScanning'] as bool?) ?? false,
       apps: parseList(map['apps']),
       recentApps: parseList(map['recentApps']),
+      pinnedLayout: parseLayout(map['pinnedLayout']),
     );
   }
 
   final String userName;
+  final String userAvatarPath;
   final int revision;
   final bool isScanning;
   final List<StartMenuAppItem> apps;
   final List<StartMenuAppItem> recentApps;
+
+  /// Ordered Start Menu pinned layout (apps + folders) owned by the native
+  /// start-pin store. `null` means the payload did not carry one (legacy
+  /// callers / tests), in which case the widget falls back to [pinnedWindows].
+  final List<StartPinnedEntry>? pinnedLayout;
 }
 
 class EverythingStatus {
@@ -810,6 +1074,7 @@ class BackdropInfo {
     this.floatingWidth = 0.0,
     this.dockedHeight = 48.0,
     this.bottomZoneHeight = 68.0,
+    this.headroomHeight = 640.0,
   });
 
   factory BackdropInfo.fromMap(Map<Object?, Object?> map) {
@@ -844,6 +1109,7 @@ class BackdropInfo {
       floatingWidth: (map['floatingWidth'] as num?)?.toDouble() ?? 0.0,
       dockedHeight: (map['dockedHeight'] as num?)?.toDouble() ?? 48.0,
       bottomZoneHeight: (map['bottomZoneHeight'] as num?)?.toDouble() ?? 68.0,
+      headroomHeight: (map['headroomHeight'] as num?)?.toDouble() ?? 640.0,
     );
   }
 
@@ -875,6 +1141,7 @@ class BackdropInfo {
   final double floatingWidth;
   final double dockedHeight;
   final double bottomZoneHeight;
+  final double headroomHeight;
 }
 
 class DockStateInfo {
@@ -937,6 +1204,8 @@ class GlassTuningConfig {
     // Basic layout parameters
     this.autoWidth = true,
     this.dockOnMaximize = true,
+    this.showDesktopButton = true,
+    this.lockTaskbar = false,
     this.capsuleWidth = 1180.0,
     this.capsuleHeight = 58.0,
     this.cornerRadius = 22.0,
@@ -944,6 +1213,8 @@ class GlassTuningConfig {
     this.iconSize = 24.0,
     this.iconSpacing = 6.0,
     this.popupScale = 1.0,
+    this.startMenuSize = StartMenuSize.standard,
+    this.hiddenRecentAppIds = const <String>[],
     // Liquid glass optical parameters
     this.blur = 1.6,
     this.frost = 7.0,
@@ -959,6 +1230,7 @@ class GlassTuningConfig {
     this.hoverMagnification = 1.16,
     this.lensPinchStrength = 0.45,
     this.enableJellyPhysics = true,
+    this.enablePopupJellyAnimation = true,
     // System & window behavior
     this.hideNativeTaskbar = true,
     this.excludeFromCapture = true,
@@ -977,6 +1249,8 @@ class GlassTuningConfig {
   // Basic layout
   final bool autoWidth;
   final bool dockOnMaximize;
+  final bool showDesktopButton;
+  final bool lockTaskbar;
   final double capsuleWidth;
   final double capsuleHeight;
   final double cornerRadius;
@@ -984,6 +1258,8 @@ class GlassTuningConfig {
   final double iconSize;
   final double iconSpacing;
   final double popupScale;
+  final StartMenuSize startMenuSize;
+  final List<String> hiddenRecentAppIds;
 
   // Optics
   final double blur;
@@ -1001,6 +1277,7 @@ class GlassTuningConfig {
   final double hoverMagnification;
   final double lensPinchStrength;
   final bool enableJellyPhysics;
+  final bool enablePopupJellyAnimation;
 
   // System & behavior
   final bool hideNativeTaskbar;
@@ -1021,6 +1298,8 @@ class GlassTuningConfig {
   GlassTuningConfig copyWith({
     bool? autoWidth,
     bool? dockOnMaximize,
+    bool? showDesktopButton,
+    bool? lockTaskbar,
     double? capsuleWidth,
     double? capsuleHeight,
     double? cornerRadius,
@@ -1028,6 +1307,8 @@ class GlassTuningConfig {
     double? iconSize,
     double? iconSpacing,
     double? popupScale,
+    StartMenuSize? startMenuSize,
+    List<String>? hiddenRecentAppIds,
     double? blur,
     double? frost,
     double? frostOpacity,
@@ -1041,6 +1322,7 @@ class GlassTuningConfig {
     double? hoverMagnification,
     double? lensPinchStrength,
     bool? enableJellyPhysics,
+    bool? enablePopupJellyAnimation,
     bool? hideNativeTaskbar,
     bool? excludeFromCapture,
     bool? alignSystemFlyouts,
@@ -1057,6 +1339,8 @@ class GlassTuningConfig {
     return GlassTuningConfig(
       autoWidth: autoWidth ?? this.autoWidth,
       dockOnMaximize: dockOnMaximize ?? this.dockOnMaximize,
+      showDesktopButton: showDesktopButton ?? this.showDesktopButton,
+      lockTaskbar: lockTaskbar ?? this.lockTaskbar,
       capsuleWidth: capsuleWidth ?? this.capsuleWidth,
       capsuleHeight: capsuleHeight ?? this.capsuleHeight,
       cornerRadius: cornerRadius ?? this.cornerRadius,
@@ -1064,6 +1348,8 @@ class GlassTuningConfig {
       iconSize: iconSize ?? this.iconSize,
       iconSpacing: iconSpacing ?? this.iconSpacing,
       popupScale: popupScale ?? this.popupScale,
+      startMenuSize: startMenuSize ?? this.startMenuSize,
+      hiddenRecentAppIds: hiddenRecentAppIds ?? this.hiddenRecentAppIds,
       blur: blur ?? this.blur,
       frost: frost ?? this.frost,
       frostOpacity: frostOpacity ?? this.frostOpacity,
@@ -1077,6 +1363,8 @@ class GlassTuningConfig {
       hoverMagnification: hoverMagnification ?? this.hoverMagnification,
       lensPinchStrength: lensPinchStrength ?? this.lensPinchStrength,
       enableJellyPhysics: enableJellyPhysics ?? this.enableJellyPhysics,
+      enablePopupJellyAnimation:
+          enablePopupJellyAnimation ?? this.enablePopupJellyAnimation,
       hideNativeTaskbar: hideNativeTaskbar ?? this.hideNativeTaskbar,
       excludeFromCapture: excludeFromCapture ?? this.excludeFromCapture,
       alignSystemFlyouts: alignSystemFlyouts ?? this.alignSystemFlyouts,
@@ -1154,6 +1442,8 @@ class GlassTuningConfig {
   Map<String, dynamic> toJson() => {
         'autoWidth': autoWidth,
         'dockOnMaximize': dockOnMaximize,
+        'showDesktopButton': showDesktopButton,
+        'lockTaskbar': lockTaskbar,
         'capsuleWidth': capsuleWidth,
         'capsuleHeight': capsuleHeight,
         'cornerRadius': cornerRadius,
@@ -1161,6 +1451,8 @@ class GlassTuningConfig {
         'iconSize': iconSize,
         'iconSpacing': iconSpacing,
         'popupScale': popupScale,
+        'startMenuSize': startMenuSize.wire,
+        'hiddenRecentAppIds': hiddenRecentAppIds,
         'blur': blur,
         'frost': frost,
         'frostOpacity': frostOpacity,
@@ -1174,6 +1466,7 @@ class GlassTuningConfig {
         'hoverMagnification': hoverMagnification,
         'lensPinchStrength': lensPinchStrength,
         'enableJellyPhysics': enableJellyPhysics,
+        'enablePopupJellyAnimation': enablePopupJellyAnimation,
         'hideNativeTaskbar': true,
         'excludeFromCapture': excludeFromCapture,
         'alignSystemFlyouts': true,
@@ -1204,9 +1497,26 @@ class GlassTuningConfig {
       return fallback;
     }
 
+    List<String> readStringList(String key) {
+      final raw = map[key];
+      if (raw is! List) return const <String>[];
+      final seen = <String>{};
+      final out = <String>[];
+      for (final item in raw) {
+        if (item is! String) continue;
+        final trimmed = item.trim();
+        if (trimmed.isNotEmpty && seen.add(trimmed)) {
+          out.add(trimmed);
+        }
+      }
+      return List<String>.unmodifiable(out);
+    }
+
     return GlassTuningConfig(
       autoWidth: readBool('autoWidth', true),
       dockOnMaximize: readBool('dockOnMaximize', true),
+      showDesktopButton: readBool('showDesktopButton', true),
+      lockTaskbar: readBool('lockTaskbar', false),
       capsuleWidth: readDouble('capsuleWidth', 1180.0, 680.0, 2400.0),
       capsuleHeight: readDouble('capsuleHeight', 58.0, 48.0, 74.0),
       cornerRadius: readDouble('cornerRadius', 22.0, 12.0, 32.0),
@@ -1214,6 +1524,8 @@ class GlassTuningConfig {
       iconSize: readDouble('iconSize', 24.0, 18.0, 32.0),
       iconSpacing: readDouble('iconSpacing', 6.0, 0.0, 24.0),
       popupScale: readDouble('popupScale', 1.0, 0.75, 1.25),
+      startMenuSize: StartMenuSize.fromWire(map['startMenuSize']),
+      hiddenRecentAppIds: readStringList('hiddenRecentAppIds'),
       blur: readDouble('blur', 1.6, 0.0, 10.0),
       frost: readDouble('frost', 7.0, 0.0, 24.0),
       frostOpacity: readDouble('frostOpacity', 0.28, 0.0, 0.90),
@@ -1227,6 +1539,7 @@ class GlassTuningConfig {
       hoverMagnification: readDouble('hoverMagnification', 1.16, 1.0, 1.35),
       lensPinchStrength: readDouble('lensPinchStrength', 0.45, 0.0, 1.0),
       enableJellyPhysics: readBool('enableJellyPhysics', true),
+      enablePopupJellyAnimation: readBool('enablePopupJellyAnimation', true),
       hideNativeTaskbar: true,
       excludeFromCapture: readBool('excludeFromCapture', true),
       alignSystemFlyouts: true,

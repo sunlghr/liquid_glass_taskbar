@@ -1,13 +1,13 @@
 import 'package:flutter/gestures.dart';
-import 'package:flutter/physics.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import '../motion/prism_popup_unfold.dart';
 import 'liquid_popup_surface.dart';
 
-/// Floating Liquid Glass volume HUD with lively elastic spring bloom
-/// (`GlassSpring.bouncy`) and zero-lag single-pass [LiquidPopupGlassPlate].
+/// Floating Liquid Glass volume HUD with prism_ui popup unfold spring and
+/// zero-lag single-pass [LiquidPopupGlassPlate].
 class LiquidVolumePopup extends StatefulWidget {
   const LiquidVolumePopup({
     required this.visible,
@@ -25,12 +25,13 @@ class LiquidVolumePopup extends StatefulWidget {
     this.popupLeft,
     this.popupTop,
     this.scale = 1.0,
+    this.enablePopupJellyAnimation = true,
     super.key,
   });
 
   static const double popupWidth = 204.0;
   static const double popupHeight = 50.0;
-  static const double popupRadius = 22.0;
+  static const double popupRadius = 24.0;
 
   final bool visible;
   final double volume;
@@ -42,6 +43,7 @@ class LiquidVolumePopup extends StatefulWidget {
   final double? popupLeft;
   final double? popupTop;
   final double scale;
+  final bool enablePopupJellyAnimation;
   final ValueChanged<double> onScrollDelta;
   final VoidCallback onDragStart;
   final ValueChanged<double> onSliderChanged;
@@ -52,62 +54,7 @@ class LiquidVolumePopup extends StatefulWidget {
   State<LiquidVolumePopup> createState() => _LiquidVolumePopupState();
 }
 
-class _LiquidVolumePopupState extends State<LiquidVolumePopup>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl = AnimationController.unbounded(
-    vsync: this,
-    value: 0.0,
-  );
-
-  static final SpringDescription _openSpring = GlassSpring.bouncy(
-    duration: const Duration(milliseconds: 340),
-  );
-  static final SpringDescription _closeSpring = GlassSpring.smooth(
-    duration: const Duration(milliseconds: 200),
-  );
-
-  @override
-  void initState() {
-    super.initState();
-    _ctrl.addStatusListener(_handleAnimationStatus);
-    if (widget.visible) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && widget.visible) {
-          _ctrl.animateWith(SpringSimulation(_openSpring, 0.0, 1.0, 0.0));
-        }
-      });
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant LiquidVolumePopup oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.visible && !oldWidget.visible) {
-      _ctrl.animateWith(
-        SpringSimulation(_openSpring, _ctrl.value, 1.0, _ctrl.velocity),
-      );
-    } else if (!widget.visible && oldWidget.visible) {
-      _ctrl.animateWith(
-        SpringSimulation(_closeSpring, _ctrl.value, 0.0, _ctrl.velocity),
-      );
-    }
-  }
-
-  void _handleAnimationStatus(AnimationStatus status) {
-    if (!widget.visible &&
-        (status == AnimationStatus.completed ||
-            status == AnimationStatus.dismissed) &&
-        _ctrl.value <= 0.02) {
-      widget.onDismissed();
-    }
-  }
-
-  @override
-  void dispose() {
-    _ctrl.removeStatusListener(_handleAnimationStatus);
-    _ctrl.dispose();
-    super.dispose();
-  }
+class _LiquidVolumePopupState extends State<LiquidVolumePopup> {
 
   IconData _volumeIcon(double volume, bool muted) {
     if (muted || volume <= 0.005) {
@@ -193,37 +140,12 @@ class _LiquidVolumePopupState extends State<LiquidVolumePopup>
       ),
     );
 
-    final popupSurface = RepaintBoundary(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          RepaintBoundary(
-            child: LiquidPopupGlassPlate(
-              width: resolvedWidth,
-              height: resolvedHeight,
-              radius: resolvedRadius,
-              isDarkGlass: widget.isDarkGlass,
-              glassSettings: layerSettings,
-              backdrop: widget.backdrop,
-              popupLeft: widget.popupLeft,
-              popupTop: widget.popupTop,
-              rimAlphaLight: 0.46,
-              rimAlphaDark: 0.20,
-              rimWidth: 0.9,
-            ),
-          ),
-          ClipPath(
-            clipper: ShapeBorderClipper(
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(resolvedRadius),
-              ),
-            ),
-            child: needsScale
-                ? FittedBox(fit: BoxFit.contain, child: popupBody)
-                : popupBody,
-          ),
-        ],
-      ),
+    final content = SizedBox(
+      width: resolvedWidth,
+      height: resolvedHeight,
+      child: needsScale
+          ? FittedBox(fit: BoxFit.contain, child: popupBody)
+          : popupBody,
     );
 
     return Listener(
@@ -233,34 +155,33 @@ class _LiquidVolumePopupState extends State<LiquidVolumePopup>
           widget.onScrollDelta(event.scrollDelta.dy < 0 ? 0.04 : -0.04);
         }
       },
-      child: SizedBox(
+      child: PrismPopupUnfold(
         width: resolvedWidth,
         height: resolvedHeight,
-        child: AnimatedBuilder(
-          animation: _ctrl,
-          builder: (context, child) {
-            final v = _ctrl.value;
-            final dy = ((1.0 - v) * 14.0).clamp(0.0, 20.0);
-            final sx = (0.92 + 0.08 * v).clamp(0.86, 1.002);
-            final sy = (0.84 + 0.16 * v).clamp(0.80, 1.002);
-            final opacity = widget.visible
-                ? Curves.easeOut.transform((v * 1.45).clamp(0.0, 1.0))
-                : Curves.easeIn.transform(v.clamp(0.0, 1.0));
-            return Opacity(
-              opacity: opacity,
-              child: Transform.translate(
-                offset: Offset(0, dy),
-                child: Transform.scale(
-                  scaleX: sx,
-                  scaleY: sy,
-                  alignment: Alignment.bottomCenter,
-                  child: child,
-                ),
-              ),
-            );
-          },
-          child: popupSurface,
-        ),
+        radius: resolvedRadius,
+        visible: widget.visible,
+        jelly: widget.enablePopupJellyAnimation,
+        onDismissed: widget.onDismissed,
+        surfaceBuilder: (PrismPopupMorphFrame frame) {
+          return LiquidPopupGlassPlate(
+            width: frame.rect.width,
+            height: frame.rect.height,
+            radius: frame.radius,
+            isDarkGlass: widget.isDarkGlass,
+            glassSettings: layerSettings,
+            backdrop: widget.backdrop,
+            popupLeft: widget.popupLeft == null
+                ? null
+                : widget.popupLeft! + frame.rect.left,
+            popupTop: widget.popupTop == null
+                ? null
+                : widget.popupTop! + frame.rect.top,
+            rimAlphaLight: 0.46,
+            rimAlphaDark: 0.20,
+            rimWidth: 0.9,
+          );
+        },
+        child: content,
       ),
     );
   }

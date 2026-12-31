@@ -60,7 +60,7 @@ class LiquidWinXMenu extends StatefulWidget {
 
   static const double panelWidth = 368.0;
   static const double panelHeight = 334.0;
-  static const double panelRadius = 20.0;
+  static const double panelRadius = 24.0;
 
   final bool isDarkGlass;
   final LiquidGlassSettings? glassSettings;

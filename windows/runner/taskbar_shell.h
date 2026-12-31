@@ -24,6 +24,7 @@
 
 #include "desktop_capture.h"
 #include "everything_search.h"
+#include "json_value.h"
 #include "shell_panels.h"
 #include "taskbar_tooltip.h"
 #include "tray_proxy.h"
@@ -67,11 +68,12 @@ class TaskbarShell {
   static constexpr WPARAM kHotkeySearch = 4;
   static constexpr WPARAM kHotkeyLockWorkstation = 5;
 
-  // Fixed full headroom (accommodates Start Menu scaled up to 125%) so opening
-  // ANY menu NEVER resizes the Win32 HWND or recreates the ANGLE/D3D11
-  // SwapChain (zero taskbar flicker/stutter). Idle GDI capture stays restricted
-  // to the bottom capsule strip via DesktopCapture::SetActiveBottomHeight().
+  // Full headroom is sized per monitor in LayoutFloatingWindow so big Start
+  // Menu presets (up to 900x800) fit without scaling down or side margins.
+  // It stays fixed for the monitor lifetime, so opening ANY menu never resizes
+  // the Win32 HWND or recreates the ANGLE/D3D11 SwapChain (zero flicker).
   static constexpr int kMenuHeadroomLogical = 640;
+  static constexpr int kMenuHeadroomMaxLogical = 840;
 
   static constexpr ULONG_PTR kCopyDataConfig = 1;
   static constexpr ULONG_PTR kCopyDataCommand = 2;
@@ -223,6 +225,17 @@ class TaskbarShell {
     int icon_slot = -1;
   };
 
+  // Start Menu pins are fully independent from taskbar pins: an ordered list
+  // of top-level entries that are either a single app or an Android-style
+  // folder holding one or more apps.
+  struct StartPinnedEntry {
+    bool is_folder = false;
+    PinnedAppEntry app;                    // valid when !is_folder
+    std::wstring folder_id;                // valid when is_folder
+    std::wstring folder_name;              // valid when is_folder
+    std::vector<PinnedAppEntry> children;  // valid when is_folder
+  };
+
   struct StartMenuAtlasSlotInfo {
     int slot = -1;
     uint64_t thumb_id = 0;
@@ -285,6 +298,7 @@ class TaskbarShell {
   void ScheduleNextFrameReveal(uint64_t target_generation);
   void CommitPendingReveals();
   void ClearContextMenuRegion(bool restore_fullscreen_focus = false);
+  void PrepareOverlayDismissForAction();
   void ResetWinKeyTracking();
   void SetVolumePopupRegion(double left_logical,
                             double bottom_offset_logical,
@@ -401,9 +415,32 @@ class TaskbarShell {
   int AllocateStartMenuAtlasSlot(const std::wstring& key);
   int EnsureWindowIconSlot(HWND target_hwnd);
   int EnsurePinnedAppIconSlot(PinnedAppEntry* entry);
+  int EnsureStartPinnedIconSlot(const PinnedAppEntry& entry);
+  static std::wstring StartPinIdentityKey(const PinnedAppEntry& pin);
+  static std::wstring StartPinSlotKey(const PinnedAppEntry& pin);
+  static bool PinnedAppMatchesIdentity(const PinnedAppEntry& pin,
+                                       const std::wstring& exe_lower,
+                                       const std::wstring& aumid_lower);
+  static bool ParseStartPinnedAppJson(const lg_json::Value& value,
+                                      PinnedAppEntry* out);
+  static lg_json::Value MakeStartPinnedAppJson(const PinnedAppEntry& pin);
+  void ReleaseStartPinnedIconSlot(const PinnedAppEntry& entry);
+  void LoadStartPinnedEntries();
+  void SaveStartPinnedEntries() const;
+  bool IsStartPinned(const std::wstring& exe_lower,
+                     const std::wstring& aumid_lower) const;
+  bool StartPinApp(const PinnedAppEntry& entry);
+  bool StartUnpinApp(const std::wstring& exe_lower,
+                     const std::wstring& aumid_lower,
+                     const std::wstring& shortcut_lower);
+  bool ApplyStartPinnedLayoutJson(const std::string& json);
+  flutter::EncodableMap BuildStartPinnedAppMap(PinnedAppEntry* entry);
+  flutter::EncodableList BuildStartPinnedLayoutList();
+  void PushStartMenuPayload();
+  void ToggleShowDesktop();
   flutter::EncodableMap QueryControlCenterState();
   flutter::EncodableMap QueryStartMenuApps(bool force_refresh = false);
-  flutter::EncodableMap BuildStartMenuPayload() const;
+  flutter::EncodableMap BuildStartMenuPayload();
   void LoadPinnedApps();
   void SavePinnedApps() const;
   bool IsExePinned(const std::wstring& exe_lower) const;
@@ -510,6 +547,8 @@ class TaskbarShell {
   bool context_menu_open_ = false;
   bool overlay_use_bottom_offset_ = false;
   bool overlay_allows_focus_ = false;
+  std::vector<HWND> show_desktop_minimized_;
+  HWND show_desktop_foreground_ = nullptr;
   double context_menu_left_logical_ = 0.0;
   double context_menu_top_logical_ = 0.0;
   double overlay_bottom_offset_logical_ = 0.0;
@@ -548,6 +587,9 @@ class TaskbarShell {
   std::unordered_map<std::wstring, HWND> group_last_active_hwnds_;
   std::unordered_map<HWND, HTHUMBNAIL> dwm_thumbnails_;
   std::vector<PinnedAppEntry> pinned_apps_;
+  std::vector<StartPinnedEntry> start_pinned_entries_;
+  std::unordered_map<std::wstring, int> start_pin_icon_slots_;
+  int64_t next_start_folder_seq_ = 0;
   int64_t next_pinned_slot_key_ = 1000;
   HWND winx_locked_hwnd_ = nullptr;
   int winx_anchor_screen_x_ = 0;
@@ -634,6 +676,7 @@ class TaskbarShell {
   ULONG sh_notify_id_ = 0;
   int64_t start_menu_revision_ = 0;
   std::string cached_user_name_;
+  std::string cached_avatar_path_;
   std::vector<flutter::EncodableMap> cached_start_apps_cache_;
   std::vector<flutter::EncodableMap> cached_recent_apps_cache_;
   ULONGLONG last_start_scan_ms_ = 0;

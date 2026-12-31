@@ -36,6 +36,10 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   liquid_glass_widgets: ^1.21.0
+  # iOS-style motion primitives & elastic press/hover animations.
+  prism_ui: ^0.1.3
+  # Offline Hanzi -> Pinyin conversion for Start Menu pinyin search.
+  lpinyin: ^2.0.3
 
 dev_dependencies:
   flutter_test:

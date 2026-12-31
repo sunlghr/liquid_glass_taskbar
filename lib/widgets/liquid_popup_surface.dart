@@ -1,10 +1,10 @@
 import 'dart:ui' as ui;
 
-import 'package:flutter/physics.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import '../motion/prism_popup_unfold.dart';
 
 /// Purpose-matched popup entrance presets.
 enum LiquidPopupMotion {
@@ -32,6 +32,14 @@ class LiquidPopupTransitionScope extends InheritedWidget {
     this.backdrop,
     this.popupLeft,
     this.popupTop,
+    this.anchorX,
+    this.anchorPoint,
+    this.anchorWidth = 40.0,
+    this.anchorHeight = 40.0,
+    this.jelly = true,
+    this.scaleContent = true,
+    this.liquidSelection = false,
+    this.anchorRadius = 18.0,
     super.key,
   });
 
@@ -40,6 +48,14 @@ class LiquidPopupTransitionScope extends InheritedWidget {
   final BackdropInfo? backdrop;
   final double? popupLeft;
   final double? popupTop;
+  final double? anchorX;
+  final Offset? anchorPoint;
+  final double anchorWidth;
+  final double anchorHeight;
+  final bool jelly;
+  final bool scaleContent;
+  final bool liquidSelection;
+  final double anchorRadius;
 
   static LiquidPopupTransitionScope? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<LiquidPopupTransitionScope>();
@@ -50,7 +66,15 @@ class LiquidPopupTransitionScope extends InheritedWidget {
       onDismissed != oldWidget.onDismissed ||
       backdrop != oldWidget.backdrop ||
       popupLeft != oldWidget.popupLeft ||
-      popupTop != oldWidget.popupTop;
+      popupTop != oldWidget.popupTop ||
+      anchorX != oldWidget.anchorX ||
+      anchorPoint != oldWidget.anchorPoint ||
+      anchorWidth != oldWidget.anchorWidth ||
+      anchorHeight != oldWidget.anchorHeight ||
+      jelly != oldWidget.jelly ||
+      scaleContent != oldWidget.scaleContent ||
+      liquidSelection != oldWidget.liquidSelection ||
+      anchorRadius != oldWidget.anchorRadius;
 }
 
 /// Converts bar glass settings into popup-safe optical settings, folding
@@ -361,201 +385,61 @@ class LiquidPopupShell extends StatefulWidget {
   State<LiquidPopupShell> createState() => _LiquidPopupShellState();
 }
 
-class _LiquidPopupShellState extends State<LiquidPopupShell>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl = AnimationController.unbounded(
-    vsync: this,
-    value: 0.0,
-  );
-
-  bool _visible = true;
-  bool _hasStartedInitial = false;
-  bool _dismissNotified = false;
-  VoidCallback? _onDismissed;
-  BackdropInfo? _backdrop;
-  double? _popupLeft;
-  double? _popupTop;
-
-  // Unified dynamic volume-bar-style elastic spring bloom on open, paired with
-  // a crisp smooth retract on close.
-  static final SpringDescription _openSpring = GlassSpring.bouncy(
-    duration: const Duration(milliseconds: 340),
-  );
-  static final SpringDescription _closeSpring = GlassSpring.smooth(
-    duration: const Duration(milliseconds: 200),
-  );
-
-  ({double dy, double sx, double sy, double opacity}) _currentMotion() {
-    final v = _ctrl.value;
-    final dy = ((1.0 - v) * 14.0).clamp(0.0, 20.0);
-    final sx = (0.92 + 0.08 * v).clamp(0.86, 1.002);
-    final sy = (0.84 + 0.16 * v).clamp(0.80, 1.002);
-    final opacity = _visible
-        ? Curves.easeOut.transform((v * 1.45).clamp(0.0, 1.0))
-        : Curves.easeIn.transform(v.clamp(0.0, 1.0));
-    return (dy: dy, sx: sx, sy: sy, opacity: opacity);
-  }
-
-  void _emitMotionFrame() {
-    final cb = widget.onMotionFrame;
-    if (cb == null) return;
-    final m = _currentMotion();
-    cb(m.dy, m.sx, m.sy, m.opacity);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _ctrl.addListener(_emitMotionFrame);
-    _ctrl.addStatusListener(_handleAnimationStatus);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _hasStartedInitial = true;
-      _emitMotionFrame();
-      if (_visible) {
-        _ctrl.animateWith(SpringSimulation(_openSpring, 0.0, 1.0, 0.0));
-      } else {
-        _notifyDismissedOnce();
-      }
-    });
-  }
-
-  @override
-  void didUpdateWidget(covariant LiquidPopupShell oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.onMotionFrame != null &&
-        (oldWidget.width != widget.width ||
-            oldWidget.height != widget.height ||
-            oldWidget.onMotionFrame != widget.onMotionFrame)) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _emitMotionFrame();
-      });
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final scope = LiquidPopupTransitionScope.maybeOf(context);
-    final nextVisible = scope?.visible ?? true;
-    _onDismissed = scope?.onDismissed;
-    _backdrop = scope?.backdrop;
-    _popupLeft = scope?.popupLeft;
-    _popupTop = scope?.popupTop;
-
-    if (nextVisible == _visible) return;
-    _visible = nextVisible;
-
-    if (!_hasStartedInitial) {
-      if (!_visible) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && !_visible) _notifyDismissedOnce();
-        });
-      }
-      return;
-    }
-
-    if (_visible) {
-      _dismissNotified = false;
-      _ctrl.animateWith(
-        SpringSimulation(_openSpring, _ctrl.value, 1.0, _ctrl.velocity),
-      );
-    } else {
-      if (_ctrl.value <= 0.02) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && !_visible) _notifyDismissedOnce();
-        });
-      } else {
-        _ctrl.animateWith(
-          SpringSimulation(_closeSpring, _ctrl.value, 0.0, _ctrl.velocity),
-        );
-      }
-    }
-  }
-
-  void _handleAnimationStatus(AnimationStatus status) {
-    if (!_visible &&
-        (status == AnimationStatus.completed ||
-            status == AnimationStatus.dismissed) &&
-        _ctrl.value <= 0.02) {
-      _notifyDismissedOnce();
-    }
-  }
-
-  void _notifyDismissedOnce() {
-    if (_dismissNotified) return;
-    _dismissNotified = true;
-    _onDismissed?.call();
-  }
-
-  @override
-  void dispose() {
-    _ctrl.removeListener(_emitMotionFrame);
-    _ctrl.removeStatusListener(_handleAnimationStatus);
-    _ctrl.dispose();
-    super.dispose();
-  }
-
+class _LiquidPopupShellState extends State<LiquidPopupShell> {
   @override
   Widget build(BuildContext context) {
-    // Separate static Liquid Glass plate from interactive foreground content:
-    // - Hovering buttons, typing, or dragging sliders never repaints the glass.
-    // - Both live inside one unified hardware Transform + Opacity animation so
-    //   refraction, rim, and content move in 0-frame lockstep at 60-144+ FPS.
-    final staticPopupTree = RepaintBoundary(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          RepaintBoundary(
-            child: LiquidPopupGlassPlate(
-              width: widget.width,
-              height: widget.height,
-              radius: widget.radius,
-              isDarkGlass: widget.isDarkGlass,
-              glassSettings: widget.glassSettings,
-              backdrop: _backdrop,
-              popupLeft: _popupLeft,
-              popupTop: _popupTop,
-              surfaceTint: widget.surfaceTint,
-              rimAlphaLight: widget.rimAlphaLight,
-              rimAlphaDark: widget.rimAlphaDark,
-              rimWidth: widget.rimWidth,
-            ),
-          ),
-          ClipPath(
-            clipper: ShapeBorderClipper(
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(widget.radius),
-              ),
-            ),
-            child: widget.child,
-          ),
-        ],
-      ),
-    );
+    final scope = LiquidPopupTransitionScope.maybeOf(context);
+    final visible = scope?.visible ?? true;
+    final backdrop = scope?.backdrop;
+    final popupLeft = scope?.popupLeft;
+    final popupTop = scope?.popupTop;
+    final anchorX = scope?.anchorX;
+    final anchorPoint = scope?.anchorPoint;
+    final anchorWidth = scope?.anchorWidth ?? 40.0;
+    final anchorHeight = scope?.anchorHeight ?? 40.0;
+    final jelly = scope?.jelly ?? true;
+    final scaleContent = scope?.scaleContent ?? true;
+    final liquidSelection = scope?.liquidSelection ?? false;
+    final anchorRadius = scope?.anchorRadius ?? 18.0;
 
-    return SizedBox(
+    final contentTree = RepaintBoundary(child: widget.child);
+
+    return PrismPopupUnfold(
       width: widget.width,
       height: widget.height,
-      child: AnimatedBuilder(
-        animation: _ctrl,
-        builder: (context, child) {
-          final m = _currentMotion();
-          return Opacity(
-            opacity: m.opacity,
-            child: Transform.translate(
-              offset: Offset(0, m.dy),
-              child: Transform.scale(
-                scaleX: m.sx,
-                scaleY: m.sy,
-                alignment: widget.alignment,
-                child: child,
-              ),
-            ),
-          );
-        },
-        child: staticPopupTree,
-      ),
+      radius: widget.radius,
+      visible: visible,
+      anchorX: anchorX ?? widget.width * 0.5,
+      anchorPoint: anchorPoint,
+      anchorWidth: anchorWidth,
+      anchorHeight: anchorHeight,
+      jelly: jelly,
+      scaleContent: scaleContent,
+      liquidSelection: liquidSelection,
+      anchorRadius: anchorRadius,
+      onFrame: widget.onMotionFrame,
+      onDismissed: scope?.onDismissed,
+      surfaceBuilder: (PrismPopupMorphFrame frame) {
+        final backdropLeft =
+            popupLeft == null ? null : popupLeft + frame.rect.left;
+        final backdropTop =
+            popupTop == null ? null : popupTop + frame.rect.top;
+        return LiquidPopupGlassPlate(
+          width: frame.rect.width,
+          height: frame.rect.height,
+          radius: frame.radius,
+          isDarkGlass: widget.isDarkGlass,
+          glassSettings: widget.glassSettings,
+          backdrop: backdrop,
+          popupLeft: backdropLeft,
+          popupTop: backdropTop,
+          surfaceTint: widget.surfaceTint,
+          rimAlphaLight: widget.rimAlphaLight,
+          rimAlphaDark: widget.rimAlphaDark,
+          rimWidth: widget.rimWidth,
+        );
+      },
+      child: contentTree,
     );
   }
 }

@@ -105,6 +105,34 @@ std::wstring GetPinnedAppsFilePath() {
   return GetAppDataDir() + L"\\pinned_apps.json";
 }
 
+std::wstring GetStartPinnedFilePath() {
+  return GetAppDataDir() + L"\\start_pinned_apps.json";
+}
+
+std::wstring TrimWideStartPin(std::wstring s) {
+  while (!s.empty() && std::iswspace(s.front())) {
+    s.erase(s.begin());
+  }
+  while (!s.empty() && std::iswspace(s.back())) {
+    s.pop_back();
+  }
+  return s;
+}
+
+// Truncates a UTF-16 wide string without splitting a surrogate pair.
+std::wstring TruncateWideSafe(std::wstring s, size_t max_units) {
+  if (s.size() <= max_units) return s;
+  size_t cut = max_units;
+  if (cut > 0) {
+    const wchar_t last = s[cut - 1];
+    if (last >= 0xD800 && last <= 0xDBFF) {
+      --cut;
+    }
+  }
+  s.resize(cut);
+  return s;
+}
+
 std::wstring ResolveFriendlyAppName(const std::wstring& exe_path,
                                     const std::wstring& fallback_title) {
   if (!exe_path.empty()) {
@@ -1342,6 +1370,15 @@ bool TaskbarShell::Initialize(flutter::FlutterEngine* engine,
   InitIconAtlas();
   InitStartMenuAtlas();
   LoadPinnedApps();
+  LoadStartPinnedEntries();
+  {
+    const shell_panels::UserDisplayInfo user_info =
+        shell_panels::QueryCurrentUserDisplayInfo();
+    cached_user_name_ = WideToUtf8(
+        user_info.display_name.empty() ? user_info.account_name
+                                       : user_info.display_name);
+    cached_avatar_path_ = WideToUtf8(user_info.avatar_path);
+  }
   tooltip_.Initialize();
 
   if (capture_) {
@@ -1473,6 +1510,8 @@ void TaskbarShell::Shutdown() {
   ordered_windows_.clear();
   group_last_active_hwnds_.clear();
   pinned_apps_.clear();
+  start_pinned_entries_.clear();
+  start_pin_icon_slots_.clear();
   icon_cache_.clear();
   window_meta_cache_.clear();
   start_menu_icon_slots_.clear();
@@ -2050,7 +2089,7 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "openWindowLocation") {
     tooltip_.Hide();
-    ClearContextMenuRegion();
+    PrepareOverlayDismissForAction();
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     int64_t target = 0;
     std::string exe_path;
@@ -2076,6 +2115,7 @@ void TaskbarShell::HandleMethodCall(
     std::string title;
     std::string aumid;
     std::string shortcut_path;
+    std::string pin_target = "taskbar";
     bool keep_overlay_open = false;
     ExtractInt64Arg(args, "hwnd", &target);
     if (args) {
@@ -2109,13 +2149,56 @@ void TaskbarShell::HandleMethodCall(
           keep_overlay_open = *b;
         }
       }
+      auto it_target = args->find(flutter::EncodableValue("target"));
+      if (it_target != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_target->second)) {
+          pin_target = *s;
+        }
+      }
     }
     if (!keep_overlay_open) {
-      ClearContextMenuRegion();
+      PrepareOverlayDismissForAction();
     }
-    bool ok = PinApp(target, exe_path, title, aumid, shortcut_path);
-    if (ok && channel_) {
-      channel_->InvokeMethod("onWindowsChanged", nullptr);
+    bool ok = false;
+    if (pin_target == "start") {
+      PinnedAppEntry entry{};
+      entry.exe_path = Utf8ToWide(exe_path);
+      if (entry.exe_path.empty() && target != 0) {
+        HWND hwnd_target = reinterpret_cast<HWND>(static_cast<intptr_t>(target));
+        if (hwnd_target && IsWindow(hwnd_target)) {
+          entry.exe_path = GetWindowExecutablePath(hwnd_target);
+          if (aumid.empty()) {
+            const std::wstring raw_aumid = GetWindowAppUserModelId(hwnd_target);
+            if (!raw_aumid.empty()) aumid = WideToUtf8(raw_aumid);
+          }
+          if (title.empty()) title = WideToUtf8(GetWindowTitleStr(hwnd_target));
+        }
+      }
+      entry.aumid = Utf8ToWide(aumid);
+      entry.shortcut_path = Utf8ToWide(shortcut_path);
+      if (IsPackagedOrHostPinExe(ToLowerStr(entry.exe_path), entry.aumid)) {
+        entry.exe_path.clear();
+      }
+      if (entry.exe_path.empty() && entry.aumid.empty() &&
+          !entry.shortcut_path.empty()) {
+        entry.exe_path = entry.shortcut_path;
+      }
+      entry.exe_lower = ToLowerStr(entry.exe_path);
+      entry.aumid_lower = ToLowerStr(entry.aumid);
+      if (!entry.exe_path.empty() || !entry.aumid.empty()) {
+        entry.display_name =
+            !title.empty() ? Utf8ToWide(title)
+                           : ResolveFriendlyAppName(entry.exe_path, entry.aumid);
+        ok = StartPinApp(entry);
+        if (ok) {
+          PushStartMenuPayload();
+        }
+      }
+    } else {
+      ok = PinApp(target, exe_path, title, aumid, shortcut_path);
+      if (ok && channel_) {
+        channel_->InvokeMethod("onWindowsChanged", nullptr);
+      }
     }
     result->Success(flutter::EncodableValue(ok));
     return;
@@ -2123,11 +2206,13 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "unpinApp") {
     tooltip_.Hide();
-    ClearContextMenuRegion();
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     int64_t target = 0;
     std::string exe_path;
     std::string aumid;
+    std::string shortcut_path;
+    std::string unpin_target = "taskbar";
+    bool keep_overlay_open = false;
     ExtractInt64Arg(args, "hwnd", &target);
     if (args) {
       auto it_exe = args->find(flutter::EncodableValue("exePath"));
@@ -2142,6 +2227,54 @@ void TaskbarShell::HandleMethodCall(
           aumid = *s;
         }
       }
+      auto it_shortcut = args->find(flutter::EncodableValue("shortcutPath"));
+      if (it_shortcut != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_shortcut->second)) {
+          shortcut_path = *s;
+        }
+      }
+      auto it_target = args->find(flutter::EncodableValue("target"));
+      if (it_target != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it_target->second)) {
+          unpin_target = *s;
+        }
+      }
+      auto it_keep = args->find(flutter::EncodableValue("keepOverlayOpen"));
+      if (it_keep != args->end()) {
+        if (const auto* b = std::get_if<bool>(&it_keep->second)) {
+          keep_overlay_open = *b;
+        }
+      }
+    }
+    if (unpin_target == "start") {
+      std::wstring exe_w = Utf8ToWide(exe_path);
+      std::wstring aumid_w = Utf8ToWide(aumid);
+      std::wstring shortcut_w = Utf8ToWide(shortcut_path);
+      if (exe_w.empty() && target != 0) {
+        HWND hwnd_target = reinterpret_cast<HWND>(static_cast<intptr_t>(target));
+        if (hwnd_target && IsWindow(hwnd_target)) {
+          exe_w = GetWindowExecutablePath(hwnd_target);
+          if (aumid_w.empty()) {
+            const std::wstring raw_aumid = GetWindowAppUserModelId(hwnd_target);
+            if (!raw_aumid.empty()) aumid_w = raw_aumid;
+          }
+        }
+      }
+      if (IsPackagedOrHostPinExe(ToLowerStr(exe_w), aumid_w)) {
+        exe_w.clear();
+      }
+      const std::wstring shortcut_low =
+          !shortcut_w.empty() ? ToLowerStr(shortcut_w) : ToLowerStr(exe_w);
+      const bool ok =
+          StartUnpinApp(ToLowerStr(exe_w), ToLowerStr(aumid_w), shortcut_low);
+      if (ok) {
+        PushStartMenuPayload();
+      }
+      result->Success(flutter::EncodableValue(ok));
+      return;
+    }
+    if (!keep_overlay_open) {
+      PrepareOverlayDismissForAction();
     }
     bool ok = UnpinApp(target, exe_path, aumid);
     if (ok && channel_) {
@@ -2151,9 +2284,28 @@ void TaskbarShell::HandleMethodCall(
     return;
   }
 
+  if (method == "setStartPinnedLayout") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    std::string layout_json;
+    if (args) {
+      auto it = args->find(flutter::EncodableValue("json"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          layout_json = *s;
+        }
+      }
+    }
+    const bool ok = ApplyStartPinnedLayoutJson(layout_json);
+    if (ok) {
+      PushStartMenuPayload();
+    }
+    result->Success(flutter::EncodableValue(ok));
+    return;
+  }
+
   if (method == "launchAppPath") {
     tooltip_.Hide();
-    ClearContextMenuRegion();
+    PrepareOverlayDismissForAction();
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     std::string exe_path;
     if (args) {
@@ -2171,7 +2323,7 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "launchStartApp") {
     tooltip_.Hide();
-    ClearContextMenuRegion();
+    PrepareOverlayDismissForAction();
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     std::string aumid;
     std::string shortcut_path;
@@ -2198,7 +2350,7 @@ void TaskbarShell::HandleMethodCall(
 
   if (method == "openSystemUri") {
     tooltip_.Hide();
-    ClearContextMenuRegion();
+    PrepareOverlayDismissForAction();
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     std::string uri;
     if (args) {
@@ -2347,9 +2499,15 @@ void TaskbarShell::HandleMethodCall(
     return;
   }
 
+  if (method == "toggleShowDesktop") {
+    ToggleShowDesktop();
+    result->Success();
+    return;
+  }
+
   if (method == "executeWinXAction") {
     tooltip_.Hide();
-    ClearContextMenuRegion();
+    PrepareOverlayDismissForAction();
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     std::string action;
     if (args) {
@@ -3042,6 +3200,8 @@ flutter::EncodableMap TaskbarShell::BuildBackdropMetricsMap() const {
       flutter::EncodableValue(docked_bar_height_logical_);
   map[flutter::EncodableValue("bottomZoneHeight")] =
       flutter::EncodableValue(CurrentBottomZoneLogical());
+  map[flutter::EncodableValue("headroomHeight")] =
+      flutter::EncodableValue(static_cast<double>(active_headroom_logical_));
   return map;
 }
 
@@ -3118,14 +3278,23 @@ void TaskbarShell::LayoutFloatingWindow(bool /*animate_or_repaint*/) {
 
   const int bottom_zone_px =
       static_cast<int>(std::ceil(CurrentBottomZoneLogical() * dpr));
-  const int headroom_px = static_cast<int>(active_headroom_logical_ * dpr + 0.5);
-  const int total_height_px = bottom_zone_px + headroom_px;
 
   int bottom_anchor_px =
       native_taskbar_hidden_ ? mi.rcMonitor.bottom : mi.rcWork.bottom;
   if (!native_taskbar_hidden_ && mi.rcWork.bottom == mi.rcMonitor.bottom) {
     bottom_anchor_px = mi.rcMonitor.bottom;
   }
+
+  // Reserve enough upward headroom for the largest Start Menu preset while
+  // never exceeding the current monitor's available height.
+  const int max_headroom_px =
+      std::max<int>(0, bottom_anchor_px - mi.rcMonitor.top - bottom_zone_px);
+  const int desired_headroom_px =
+      static_cast<int>(std::lround(kMenuHeadroomMaxLogical * dpr));
+  const int headroom_px = std::min(desired_headroom_px, max_headroom_px);
+  active_headroom_logical_ =
+      std::max(0, static_cast<int>(std::floor(headroom_px / dpr)));
+  const int total_height_px = bottom_zone_px + headroom_px;
 
   const int x_px = mi.rcMonitor.left;
   int y_px = bottom_anchor_px - total_height_px;
@@ -3213,13 +3382,28 @@ void TaskbarShell::ApplyWindowRegion(int width_px,
     const int union_top_px = std::max(0, total_height_px - bottom_zone_px);
     rgn = CreateRectRgn(0, union_top_px, width_px, total_height_px);
   } else if (is_docked_) {
-    rgn = CreateRectRgn(visible_bar_rc.left, visible_bar_rc.top,
+    // Keep 1 logical px of anti-aliased top-rim headroom in the HRGN so the
+    // settled docked region does not chop Flutter's bright top rim pixel row
+    // when the morph ends.
+    const int aa_pad_px = std::max(1, static_cast<int>(std::ceil(dpr)));
+    const int rgn_top_px =
+        std::max(0, static_cast<int>(visible_bar_rc.top) - aa_pad_px);
+    rgn = CreateRectRgn(visible_bar_rc.left, rgn_top_px,
                         visible_bar_rc.right, visible_bar_rc.bottom);
   } else {
     const int bar_diam = gdi_diam_for_superellipse(bar_corner_radius_logical_);
-    rgn = CreateRoundRectRgn(visible_bar_rc.left, visible_bar_rc.top,
-                             visible_bar_rc.right + 1,
-                             visible_bar_rc.bottom + 1, bar_diam, bar_diam);
+    const int aa_pad_px = std::max(1, static_cast<int>(std::ceil(dpr)));
+    const int rgn_left_px =
+        std::max(0, static_cast<int>(visible_bar_rc.left) - aa_pad_px);
+    const int rgn_top_px =
+        std::max(0, static_cast<int>(visible_bar_rc.top) - aa_pad_px);
+    const int rgn_right_px = std::min(
+        width_px + 1, static_cast<int>(visible_bar_rc.right) + 1 + aa_pad_px);
+    const int rgn_bottom_px =
+        std::min(total_height_px + 1,
+                 static_cast<int>(visible_bar_rc.bottom) + 1 + aa_pad_px);
+    rgn = CreateRoundRectRgn(rgn_left_px, rgn_top_px, rgn_right_px,
+                             rgn_bottom_px, bar_diam, bar_diam);
   }
   if (!rgn) {
     return;
@@ -3675,6 +3859,124 @@ void TaskbarShell::SetOverlayPanelRegion(
   }
 }
 
+void TaskbarShell::ToggleShowDesktop() {
+  if (shutting_down_.load(std::memory_order_acquire)) return;
+  // Close transient overlays first so the desktop toggle is shown cleanly.
+  if (context_menu_open_ || volume_popup_open_) {
+    PrepareOverlayDismissForAction();
+    if (channel_) {
+      channel_->InvokeMethod("onDismissContextMenu", nullptr);
+    }
+  }
+  // Prefer Explorer's own "Show desktop" toggle: it minimizes all app windows
+  // and restores them on the next call with native Windows semantics.
+  IShellDispatch* shell = nullptr;
+  HRESULT hr = CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(&shell));
+  if (SUCCEEDED(hr) && shell) {
+    IShellDispatch4* shell4 = nullptr;
+    hr = shell->QueryInterface(__uuidof(IShellDispatch4),
+                               reinterpret_cast<void**>(&shell4));
+    shell->Release();
+    if (SUCCEEDED(hr) && shell4) {
+      hr = shell4->ToggleDesktop();
+      shell4->Release();
+      if (SUCCEEDED(hr)) {
+        return;
+      }
+    }
+  }
+
+  // Fallback: enumerate top-level app windows and minimize / restore them.
+  std::vector<HWND> still_minimized;
+  for (HWND h : show_desktop_minimized_) {
+    if (h && IsWindow(h) && IsIconic(h)) {
+      still_minimized.push_back(h);
+    }
+  }
+  if (!still_minimized.empty()) {
+    for (HWND h : still_minimized) {
+      if (IsWindow(h)) {
+        ShowWindowAsync(h, SW_RESTORE);
+      }
+    }
+    if (show_desktop_foreground_ && IsWindow(show_desktop_foreground_)) {
+      SetForegroundWindow(show_desktop_foreground_);
+    }
+    show_desktop_minimized_.clear();
+    show_desktop_foreground_ = nullptr;
+    return;
+  }
+
+  show_desktop_minimized_.clear();
+  show_desktop_foreground_ = nullptr;
+  const DWORD self_pid = GetCurrentProcessId();
+  HWND fg = GetForegroundWindow();
+  struct EnumCtx {
+    DWORD self_pid;
+    std::vector<HWND>* out;
+  } ctx{self_pid, &show_desktop_minimized_};
+  EnumWindows(
+      [](HWND hwnd, LPARAM lparam) -> BOOL {
+        auto* c = reinterpret_cast<EnumCtx*>(lparam);
+        if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == 0 || pid == c->self_pid) return TRUE;
+        if (hwnd == GetShellWindow() || hwnd == GetDesktopWindow()) {
+          return TRUE;
+        }
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((ex & WS_EX_TOOLWINDOW) != 0) return TRUE;
+        HWND owner = GetWindow(hwnd, GW_OWNER);
+        if (owner != nullptr && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
+        if (IsWindowCloaked(hwnd)) return TRUE;
+        wchar_t cls[128] = {};
+        GetClassNameW(hwnd, cls, 128);
+        if (wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            wcscmp(cls, L"WorkerW") == 0 ||
+            wcscmp(cls, L"Progman") == 0) {
+          return TRUE;
+        }
+        RECT rc{};
+        if (!GetWindowRect(hwnd, &rc)) return TRUE;
+        if (rc.right - rc.left < 80 || rc.bottom - rc.top < 50) {
+          return TRUE;
+        }
+        c->out->push_back(hwnd);
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+
+  if (show_desktop_minimized_.empty()) return;
+  if (fg && fg != self_hwnd_ && fg != GetDesktopWindow() &&
+      fg != GetShellWindow()) {
+    show_desktop_foreground_ = fg;
+  }
+  for (HWND h : show_desktop_minimized_) {
+    ShowWindowAsync(h, SW_MINIMIZE);
+  }
+}
+
+void TaskbarShell::PrepareOverlayDismissForAction() {
+  UninstallContextMenuDismissHooks();
+  tray_rightclick_menu_active_ = false;
+  tray_rightclick_pid_ = 0;
+  fullscreen_hotkey_return_hwnd_ = nullptr;
+  if (self_hwnd_ && overlay_allows_focus_) {
+    overlay_allows_focus_ = false;
+    LONG_PTR ex = GetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE);
+    if ((ex & WS_EX_NOACTIVATE) == 0) {
+      SetWindowLongPtrW(self_hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+    }
+  }
+  if (context_menu_open_ && self_hwnd_) {
+    KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
+    SetTimer(self_hwnd_, kOverlayCloseFallbackTimerId, 520, nullptr);
+  }
+}
+
 void TaskbarShell::ClearContextMenuRegion(bool restore_fullscreen_focus) {
   ClearWindowThumbnails();
   UninstallContextMenuDismissHooks();
@@ -3988,7 +4290,7 @@ void TaskbarShell::OnDismissContextMenuMessage() {
   if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
     if (self_hwnd_) {
       KillTimer(self_hwnd_, kOverlayCloseFallbackTimerId);
-      SetTimer(self_hwnd_, kOverlayCloseFallbackTimerId, 450, nullptr);
+      SetTimer(self_hwnd_, kOverlayCloseFallbackTimerId, 520, nullptr);
     }
     channel_->InvokeMethod("onDismissContextMenu", nullptr);
   } else {
@@ -6834,6 +7136,7 @@ bool TaskbarShell::InitStartMenuAtlas() {
     key.clear();
   }
   start_menu_icon_slots_.clear();
+  start_pin_icon_slots_.clear();
   start_menu_atlas_dirty_ = false;
 
   start_menu_atlas_state_ = std::make_shared<IconAtlasSharedState>();
@@ -6890,6 +7193,7 @@ void TaskbarShell::ShutdownStartMenuAtlas() {
     key.clear();
   }
   start_menu_icon_slots_.clear();
+  start_pin_icon_slots_.clear();
   start_menu_atlas_dirty_ = false;
 }
 
@@ -7815,46 +8119,15 @@ int TaskbarShell::EnsurePinnedAppIconSlot(PinnedAppEntry* entry) {
   }
 
   std::vector<uint8_t> cell_rgba;
-  bool rasterized = false;
-
-  // Prefer AppsFolder icon extraction for packaged UWP/MSIX/shell AUMID pins
-  // (or when no direct filesystem target exists).
-  const bool prefer_apps_folder_icon =
-      !entry->aumid.empty() &&
-      (entry->exe_path.empty() ||
-       entry->aumid.find(L'!') != std::wstring::npos);
-  if (prefer_apps_folder_icon && wic_factory_) {
-    rasterized = shell_panels::ExtractAppsFolderIconPrgba(
-        entry->aumid, kIconInnerSize, wic_factory_.Get(), &cell_rgba);
-  }
-
-  if (!rasterized) {
-    const std::wstring* file_sources[2] = {&entry->shortcut_path,
-                                           &entry->exe_path};
-    for (const std::wstring* src : file_sources) {
-      if (!src || src->empty()) continue;
-      const DWORD attrs = GetFileAttributesW(src->c_str());
-      if (attrs == INVALID_FILE_ATTRIBUTES ||
-          (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        continue;
-      }
-      SHFILEINFOW sfi{};
-      if (SHGetFileInfoW(src->c_str(), 0, &sfi, sizeof(sfi),
-                         SHGFI_ICON | SHGFI_LARGEICON) &&
-          sfi.hIcon) {
-        rasterized =
-            RasterizeHiconToPrgba(sfi.hIcon, kIconInnerSize, &cell_rgba);
-        DestroyIcon(sfi.hIcon);
-        if (rasterized) break;
-      }
-    }
-  }
-
-  if (!rasterized && !prefer_apps_folder_icon && !entry->aumid.empty() &&
-      wic_factory_) {
-    rasterized = shell_panels::ExtractAppsFolderIconPrgba(
-        entry->aumid, kIconInnerSize, wic_factory_.Get(), &cell_rgba);
-  }
+  // Overlay-free extraction: resolves .lnk targets / custom icon locations
+  // (preserving icon indices) and uses ExtractIconExW /
+  // IShellItemImageFactory(SIIGBF_ICONONLY) so pinned shortcuts never show the
+  // link-arrow overlay badge.
+  const bool rasterized =
+      wic_factory_ &&
+      shell_panels::ExtractPinnedIconPrgba(
+          entry->exe_path, entry->aumid, entry->shortcut_path, kIconInnerSize,
+          wic_factory_.Get(), &cell_rgba);
 
   if (!rasterized ||
       cell_rgba.size() !=
@@ -8175,6 +8448,506 @@ bool TaskbarShell::UnpinApp(int64_t hwnd_val,
     SavePinnedApps();
   }
   return removed;
+}
+
+std::wstring TaskbarShell::StartPinIdentityKey(const PinnedAppEntry& pin) {
+  if (!pin.aumid_lower.empty()) return L"a:" + pin.aumid_lower;
+  if (!pin.exe_lower.empty()) return L"e:" + pin.exe_lower;
+  const std::wstring shortcut_low = ToLowerStr(pin.shortcut_path);
+  if (!shortcut_low.empty()) return L"s:" + shortcut_low;
+  return {};
+}
+
+std::wstring TaskbarShell::StartPinSlotKey(const PinnedAppEntry& pin) {
+  const std::wstring id = StartPinIdentityKey(pin);
+  return id.empty() ? std::wstring{} : (L"pin:" + id);
+}
+
+bool TaskbarShell::PinnedAppMatchesIdentity(const PinnedAppEntry& pin,
+                                            const std::wstring& exe_lower,
+                                            const std::wstring& aumid_lower) {
+  if (!aumid_lower.empty() && !pin.aumid_lower.empty() &&
+      pin.aumid_lower == aumid_lower) {
+    return true;
+  }
+  if (!exe_lower.empty() && !pin.exe_lower.empty() &&
+      pin.exe_lower == exe_lower) {
+    return true;
+  }
+  return false;
+}
+
+bool TaskbarShell::ParseStartPinnedAppJson(const lg_json::Value& value,
+                                           PinnedAppEntry* out) {
+  if (!out || !value.IsObject()) return false;
+  std::string exe_utf8;
+  std::string name_utf8;
+  std::string aumid_utf8;
+  std::string shortcut_utf8;
+  if (!value.GetString("exe", &exe_utf8)) {
+    value.GetString("targetPath", &exe_utf8);
+  }
+  value.GetString("name", &name_utf8);
+  value.GetString("aumid", &aumid_utf8);
+  value.GetString("shortcutPath", &shortcut_utf8);
+
+  PinnedAppEntry entry{};
+  entry.exe_path = Utf8ToWide(exe_utf8);
+  entry.aumid = Utf8ToWide(aumid_utf8);
+  entry.shortcut_path = Utf8ToWide(shortcut_utf8);
+  if (IsPackagedOrHostPinExe(ToLowerStr(entry.exe_path), entry.aumid)) {
+    entry.exe_path.clear();
+  }
+  if (entry.exe_path.empty() && entry.aumid.empty() &&
+      !entry.shortcut_path.empty()) {
+    entry.exe_path = entry.shortcut_path;
+  }
+  entry.exe_lower = ToLowerStr(entry.exe_path);
+  entry.aumid_lower = ToLowerStr(entry.aumid);
+  if (entry.exe_lower.empty() && entry.aumid_lower.empty()) {
+    return false;
+  }
+  entry.display_name = TrimWideStartPin(Utf8ToWide(name_utf8));
+  if (entry.display_name.empty()) {
+    entry.display_name = ResolveFriendlyAppName(entry.exe_path, entry.aumid);
+  }
+  entry.icon_slot = -1;
+  *out = std::move(entry);
+  return true;
+}
+
+lg_json::Value TaskbarShell::MakeStartPinnedAppJson(
+    const PinnedAppEntry& pin) {
+  lg_json::Value obj = lg_json::Value::Object();
+  obj.Set("exe", lg_json::Value::String(WideToUtf8(pin.exe_path)));
+  obj.Set("name", lg_json::Value::String(WideToUtf8(pin.display_name)));
+  if (!pin.aumid.empty()) {
+    obj.Set("aumid", lg_json::Value::String(WideToUtf8(pin.aumid)));
+  }
+  if (!pin.shortcut_path.empty()) {
+    obj.Set("shortcutPath",
+            lg_json::Value::String(WideToUtf8(pin.shortcut_path)));
+  }
+  return obj;
+}
+
+void TaskbarShell::LoadStartPinnedEntries() {
+  start_pinned_entries_.clear();
+  const std::wstring path = GetStartPinnedFilePath();
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    // First run after upgrading: seed the independent Start Menu pin list from
+    // the existing taskbar pins so users keep their pinned shortcuts.
+    for (const auto& pin : pinned_apps_) {
+      StartPinnedEntry entry{};
+      entry.is_folder = false;
+      entry.app = pin;
+      entry.app.icon_slot = -1;
+      entry.app.slot_key = 0;
+      start_pinned_entries_.push_back(std::move(entry));
+    }
+    if (!start_pinned_entries_.empty()) {
+      SaveStartPinnedEntries();
+    }
+    return;
+  }
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
+      size.QuadPart > 1024 * 1024) {
+    CloseHandle(file);
+    return;
+  }
+  std::string content(static_cast<size_t>(size.QuadPart), '\0');
+  DWORD read_bytes = 0;
+  const BOOL ok = ReadFile(file, content.data(),
+                           static_cast<DWORD>(content.size()), &read_bytes,
+                           nullptr);
+  CloseHandle(file);
+  if (!ok) return;
+  content.resize(read_bytes);
+  lg_json::Value root;
+  if (!lg_json::Parse(content, &root) || !root.IsArray()) return;
+
+  std::unordered_set<std::wstring> seen_folder_ids;
+  for (const lg_json::Value& item : root.AsArray()) {
+    if (!item.IsObject()) continue;
+    std::string type;
+    item.GetString("type", &type);
+    if (type == "folder") {
+      StartPinnedEntry entry{};
+      entry.is_folder = true;
+      std::string id_utf8;
+      std::string name_utf8;
+      item.GetString("id", &id_utf8);
+      item.GetString("name", &name_utf8);
+      entry.folder_id = TrimWideStartPin(Utf8ToWide(id_utf8));
+      while (entry.folder_id.empty() ||
+             !seen_folder_ids.insert(entry.folder_id).second) {
+        entry.folder_id =
+            L"folder-" + std::to_wstring(++next_start_folder_seq_);
+      }
+      entry.folder_name =
+          TruncateWideSafe(TrimWideStartPin(Utf8ToWide(name_utf8)), 24);
+      if (entry.folder_name.empty()) entry.folder_name = L"文件夹";
+      const lg_json::Value* apps = item.Find("apps");
+      if (apps && apps->IsArray()) {
+        for (const lg_json::Value& app_val : apps->AsArray()) {
+          PinnedAppEntry app{};
+          if (!ParseStartPinnedAppJson(app_val, &app)) continue;
+          if (IsStartPinned(app.exe_lower, app.aumid_lower)) continue;
+          entry.children.push_back(std::move(app));
+        }
+      }
+      if (!entry.children.empty()) {
+        start_pinned_entries_.push_back(std::move(entry));
+      }
+      continue;
+    }
+    PinnedAppEntry app{};
+    if (!ParseStartPinnedAppJson(item, &app)) continue;
+    if (IsStartPinned(app.exe_lower, app.aumid_lower)) continue;
+    StartPinnedEntry entry{};
+    entry.is_folder = false;
+    entry.app = std::move(app);
+    start_pinned_entries_.push_back(std::move(entry));
+  }
+}
+
+void TaskbarShell::SaveStartPinnedEntries() const {
+  lg_json::Value arr = lg_json::Value::Array();
+  for (const auto& entry : start_pinned_entries_) {
+    if (entry.is_folder) {
+      lg_json::Value obj = lg_json::Value::Object();
+      obj.Set("type", lg_json::Value::String("folder"));
+      obj.Set("id", lg_json::Value::String(WideToUtf8(entry.folder_id)));
+      obj.Set("name", lg_json::Value::String(WideToUtf8(entry.folder_name)));
+      lg_json::Value apps = lg_json::Value::Array();
+      for (const auto& child : entry.children) {
+        apps.PushBack(MakeStartPinnedAppJson(child));
+      }
+      obj.Set("apps", std::move(apps));
+      arr.PushBack(std::move(obj));
+    } else {
+      lg_json::Value obj = MakeStartPinnedAppJson(entry.app);
+      obj.Set("type", lg_json::Value::String("app"));
+      arr.PushBack(std::move(obj));
+    }
+  }
+  const std::string out = lg_json::Serialize(arr, true) + "\n";
+  const std::wstring path = GetStartPinnedFilePath();
+  const std::wstring tmp_path = path + L".tmp";
+  HANDLE file = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  const BOOL ok = WriteFile(file, out.data(), static_cast<DWORD>(out.size()),
+                            &written, nullptr);
+  CloseHandle(file);
+  if (!ok || written != out.size()) {
+    DeleteFileW(tmp_path.c_str());
+    return;
+  }
+  MoveFileExW(tmp_path.c_str(), path.c_str(),
+              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+bool TaskbarShell::IsStartPinned(const std::wstring& exe_lower,
+                                 const std::wstring& aumid_lower) const {
+  if (exe_lower.empty() && aumid_lower.empty()) return false;
+  for (const auto& entry : start_pinned_entries_) {
+    if (!entry.is_folder) {
+      if (PinnedAppMatchesIdentity(entry.app, exe_lower, aumid_lower)) {
+        return true;
+      }
+    } else {
+      for (const auto& child : entry.children) {
+        if (PinnedAppMatchesIdentity(child, exe_lower, aumid_lower)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool TaskbarShell::StartPinApp(const PinnedAppEntry& entry) {
+  if (entry.exe_lower.empty() && entry.aumid_lower.empty()) return false;
+  if (IsStartPinned(entry.exe_lower, entry.aumid_lower)) return true;
+  StartPinnedEntry start_entry{};
+  start_entry.is_folder = false;
+  start_entry.app = entry;
+  start_entry.app.icon_slot = -1;
+  start_entry.app.slot_key = 0;
+  start_pinned_entries_.push_back(std::move(start_entry));
+  SaveStartPinnedEntries();
+  return true;
+}
+
+bool TaskbarShell::StartUnpinApp(const std::wstring& exe_lower,
+                                 const std::wstring& aumid_lower,
+                                 const std::wstring& shortcut_lower) {
+  auto matches = [&](const PinnedAppEntry& pin) -> bool {
+    if (!aumid_lower.empty() && !pin.aumid_lower.empty() &&
+        pin.aumid_lower == aumid_lower) {
+      return true;
+    }
+    const std::wstring pin_shortcut_low = ToLowerStr(pin.shortcut_path);
+    if (!exe_lower.empty()) {
+      if (pin.exe_lower == exe_lower) return true;
+      if (!pin_shortcut_low.empty() && pin_shortcut_low == exe_lower) {
+        return true;
+      }
+    }
+    if (!shortcut_lower.empty()) {
+      if (!pin_shortcut_low.empty() && pin_shortcut_low == shortcut_lower) {
+        return true;
+      }
+      if (!pin.exe_lower.empty() && pin.exe_lower == shortcut_lower) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  bool removed = false;
+  for (auto it = start_pinned_entries_.begin();
+       it != start_pinned_entries_.end();) {
+    if (!it->is_folder) {
+      if (matches(it->app)) {
+        ReleaseStartPinnedIconSlot(it->app);
+        it = start_pinned_entries_.erase(it);
+        removed = true;
+        continue;
+      }
+      ++it;
+    } else {
+      for (auto cit = it->children.begin(); cit != it->children.end();) {
+        if (matches(*cit)) {
+          ReleaseStartPinnedIconSlot(*cit);
+          cit = it->children.erase(cit);
+          removed = true;
+        } else {
+          ++cit;
+        }
+      }
+      if (it->children.empty()) {
+        it = start_pinned_entries_.erase(it);
+        continue;
+      }
+      ++it;
+    }
+  }
+  if (removed) {
+    SaveStartPinnedEntries();
+  }
+  return removed;
+}
+
+bool TaskbarShell::ApplyStartPinnedLayoutJson(const std::string& json) {
+  lg_json::Value root;
+  if (!lg_json::Parse(json, &root) || !root.IsArray()) return false;
+
+  std::vector<StartPinnedEntry> next_entries;
+  std::unordered_set<std::wstring> seen_ids;
+  std::unordered_set<std::wstring> seen_folder_ids;
+  auto accept_app = [&](PinnedAppEntry* app) -> bool {
+    const std::wstring id_key = StartPinIdentityKey(*app);
+    if (id_key.empty() || !seen_ids.insert(id_key).second) return false;
+    return true;
+  };
+
+  for (const lg_json::Value& item : root.AsArray()) {
+    if (!item.IsObject()) continue;
+    std::string type;
+    item.GetString("type", &type);
+    if (type == "folder") {
+      StartPinnedEntry entry{};
+      entry.is_folder = true;
+      std::string id_utf8;
+      std::string name_utf8;
+      item.GetString("id", &id_utf8);
+      item.GetString("name", &name_utf8);
+      entry.folder_id = TrimWideStartPin(Utf8ToWide(id_utf8));
+      while (entry.folder_id.empty() ||
+             !seen_folder_ids.insert(entry.folder_id).second) {
+        entry.folder_id =
+            L"folder-" + std::to_wstring(GetTickCount64()) + L"-" +
+            std::to_wstring(++next_start_folder_seq_);
+      }
+      entry.folder_name =
+          TruncateWideSafe(TrimWideStartPin(Utf8ToWide(name_utf8)), 24);
+      if (entry.folder_name.empty()) entry.folder_name = L"文件夹";
+      const lg_json::Value* apps = item.Find("apps");
+      if (apps && apps->IsArray()) {
+        for (const lg_json::Value& app_val : apps->AsArray()) {
+          PinnedAppEntry app{};
+          if (!ParseStartPinnedAppJson(app_val, &app)) continue;
+          if (!accept_app(&app)) continue;
+          entry.children.push_back(std::move(app));
+        }
+      }
+      if (!entry.children.empty()) {
+        next_entries.push_back(std::move(entry));
+      }
+      continue;
+    }
+    PinnedAppEntry app{};
+    if (!ParseStartPinnedAppJson(item, &app)) continue;
+    if (!accept_app(&app)) continue;
+    StartPinnedEntry entry{};
+    entry.is_folder = false;
+    entry.app = std::move(app);
+    next_entries.push_back(std::move(entry));
+  }
+
+  // Reclaim icon slots of removed apps.
+  std::unordered_set<std::wstring> alive_slot_keys;
+  auto collect_keys = [&alive_slot_keys](const PinnedAppEntry& pin) {
+    const std::wstring slot_key = StartPinSlotKey(pin);
+    if (!slot_key.empty()) alive_slot_keys.insert(slot_key);
+  };
+  for (const auto& entry : next_entries) {
+    if (entry.is_folder) {
+      for (const auto& child : entry.children) collect_keys(child);
+    } else {
+      collect_keys(entry.app);
+    }
+  }
+  for (auto it = start_pin_icon_slots_.begin();
+       it != start_pin_icon_slots_.end();) {
+    if (alive_slot_keys.find(it->first) == alive_slot_keys.end()) {
+      const int slot = it->second;
+      if (slot >= 0 && slot < kStartMenuAtlasMaxSlots &&
+          start_menu_atlas_slot_key_[static_cast<size_t>(slot)] == it->first) {
+        start_menu_atlas_slot_key_[static_cast<size_t>(slot)].clear();
+        ClearStartMenuAtlasSlot(slot);
+      }
+      it = start_pin_icon_slots_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  start_pinned_entries_ = std::move(next_entries);
+  SaveStartPinnedEntries();
+  return true;
+}
+
+void TaskbarShell::ReleaseStartPinnedIconSlot(const PinnedAppEntry& entry) {
+  const std::wstring slot_key = StartPinSlotKey(entry);
+  if (slot_key.empty()) return;
+  auto it = start_pin_icon_slots_.find(slot_key);
+  if (it == start_pin_icon_slots_.end()) return;
+  const int slot = it->second;
+  if (slot >= 0 && slot < kStartMenuAtlasMaxSlots &&
+      start_menu_atlas_slot_key_[static_cast<size_t>(slot)] == slot_key) {
+    start_menu_atlas_slot_key_[static_cast<size_t>(slot)].clear();
+    ClearStartMenuAtlasSlot(slot);
+  }
+  start_pin_icon_slots_.erase(it);
+}
+
+int TaskbarShell::EnsureStartPinnedIconSlot(const PinnedAppEntry& entry) {
+  if (start_menu_atlas_texture_id_ < 0 ||
+      start_menu_atlas_pixels_.empty()) {
+    return -1;
+  }
+  const std::wstring slot_key = StartPinSlotKey(entry);
+  if (slot_key.empty()) return -1;
+  auto existing = start_pin_icon_slots_.find(slot_key);
+  if (existing != start_pin_icon_slots_.end()) {
+    const int slot = existing->second;
+    if (slot >= 0 && slot < kStartMenuAtlasMaxSlots &&
+        start_menu_atlas_slot_key_[static_cast<size_t>(slot)] == slot_key) {
+      return slot;
+    }
+  }
+  std::vector<uint8_t> cell_rgba;
+  const bool rasterized =
+      wic_factory_ &&
+      shell_panels::ExtractPinnedIconPrgba(
+          entry.exe_path, entry.aumid, entry.shortcut_path, kIconInnerSize,
+          wic_factory_.Get(), &cell_rgba);
+  const size_t expected_bytes =
+      static_cast<size_t>(kIconInnerSize) * kIconInnerSize * 4u;
+  if (!rasterized || cell_rgba.size() != expected_bytes) return -1;
+  const int slot = AllocateStartMenuAtlasSlot(slot_key);
+  if (slot < 0) return -1;
+  WriteStartMenuAtlasCell(slot, cell_rgba);
+  start_pin_icon_slots_[slot_key] = slot;
+  return slot;
+}
+
+flutter::EncodableMap TaskbarShell::BuildStartPinnedAppMap(
+    PinnedAppEntry* entry) {
+  flutter::EncodableMap m;
+  if (!entry) return m;
+  const std::wstring canonical_id =
+      !entry->aumid.empty()
+          ? entry->aumid
+          : (!entry->shortcut_path.empty() ? entry->shortcut_path
+                                           : entry->exe_path);
+  const int slot = EnsureStartPinnedIconSlot(*entry);
+  const bool use_aumid_launch =
+      !entry->aumid.empty() &&
+      (entry->aumid.find(L'!') != std::wstring::npos ||
+       entry->exe_path.empty());
+  m[flutter::EncodableValue("id")] =
+      flutter::EncodableValue(WideToUtf8(canonical_id));
+  m[flutter::EncodableValue("name")] =
+      flutter::EncodableValue(WideToUtf8(entry->display_name));
+  m[flutter::EncodableValue("aumid")] =
+      flutter::EncodableValue(WideToUtf8(entry->aumid));
+  m[flutter::EncodableValue("shortcutPath")] =
+      flutter::EncodableValue(WideToUtf8(entry->shortcut_path));
+  m[flutter::EncodableValue("targetPath")] =
+      flutter::EncodableValue(WideToUtf8(entry->exe_path));
+  m[flutter::EncodableValue("launchType")] =
+      flutter::EncodableValue(use_aumid_launch ? "uwp" : "win32");
+  m[flutter::EncodableValue("iconSlot")] = flutter::EncodableValue(slot);
+  return m;
+}
+
+flutter::EncodableList TaskbarShell::BuildStartPinnedLayoutList() {
+  flutter::EncodableList layout;
+  for (auto& entry : start_pinned_entries_) {
+    if (entry.is_folder) {
+      flutter::EncodableMap folder;
+      folder[flutter::EncodableValue("type")] =
+          flutter::EncodableValue("folder");
+      folder[flutter::EncodableValue("id")] =
+          flutter::EncodableValue(WideToUtf8(entry.folder_id));
+      folder[flutter::EncodableValue("name")] =
+          flutter::EncodableValue(WideToUtf8(entry.folder_name));
+      flutter::EncodableList children;
+      for (auto& child : entry.children) {
+        children.push_back(
+            flutter::EncodableValue(BuildStartPinnedAppMap(&child)));
+      }
+      folder[flutter::EncodableValue("apps")] =
+          flutter::EncodableValue(std::move(children));
+      layout.push_back(flutter::EncodableValue(std::move(folder)));
+    } else {
+      flutter::EncodableMap app = BuildStartPinnedAppMap(&entry.app);
+      app[flutter::EncodableValue("type")] =
+          flutter::EncodableValue("app");
+      layout.push_back(flutter::EncodableValue(std::move(app)));
+    }
+  }
+  if (start_menu_atlas_dirty_) {
+    PublishStartMenuAtlas();
+    start_menu_atlas_dirty_ = false;
+  }
+  return layout;
+}
+
+void TaskbarShell::PushStartMenuPayload() {
+  if (!channel_ || shutting_down_.load(std::memory_order_acquire)) return;
+  channel_->InvokeMethod(
+      "onStartMenuUpdated",
+      std::make_unique<flutter::EncodableValue>(BuildStartMenuPayload()));
 }
 
 bool TaskbarShell::ActivateAppByAumid(const std::wstring& aumid) {
@@ -8999,10 +9772,15 @@ void TaskbarShell::OnStartAppsUpdatedMessage() {
     has_staged_start_scan_ = false;
   }
 
-  const std::string user_name = WideToUtf8(scan.user_name);
+  const shell_panels::UserDisplayInfo user_info =
+      shell_panels::QueryCurrentUserDisplayInfo();
+  const std::string user_name =
+      WideToUtf8(user_info.display_name.empty() ? scan.user_name
+                                                : user_info.display_name);
   if (!user_name.empty()) {
     cached_user_name_ = user_name;
   }
+  cached_avatar_path_ = WideToUtf8(user_info.avatar_path);
 
   if (scan.apps.empty() && !cached_start_apps_cache_.empty()) {
     if (channel_ && !shutting_down_.load(std::memory_order_acquire)) {
@@ -9126,7 +9904,7 @@ void TaskbarShell::OnStartAppsUpdatedMessage() {
   }
 }
 
-flutter::EncodableMap TaskbarShell::BuildStartMenuPayload() const {
+flutter::EncodableMap TaskbarShell::BuildStartMenuPayload() {
   flutter::EncodableList app_list;
   app_list.reserve(cached_start_apps_cache_.size());
   for (const auto& entry : cached_start_apps_cache_) {
@@ -9143,6 +9921,8 @@ flutter::EncodableMap TaskbarShell::BuildStartMenuPayload() const {
   res[flutter::EncodableValue("userName")] =
       flutter::EncodableValue(cached_user_name_.empty() ? "Windows"
                                                         : cached_user_name_);
+  res[flutter::EncodableValue("userAvatarPath")] =
+      flutter::EncodableValue(cached_avatar_path_);
   res[flutter::EncodableValue("revision")] =
       flutter::EncodableValue(start_menu_revision_);
   res[flutter::EncodableValue("isScanning")] = flutter::EncodableValue(
@@ -9151,6 +9931,8 @@ flutter::EncodableMap TaskbarShell::BuildStartMenuPayload() const {
       flutter::EncodableValue(std::move(app_list));
   res[flutter::EncodableValue("recentApps")] =
       flutter::EncodableValue(std::move(recent_list));
+  res[flutter::EncodableValue("pinnedLayout")] =
+      flutter::EncodableValue(BuildStartPinnedLayoutList());
   return res;
 }
 

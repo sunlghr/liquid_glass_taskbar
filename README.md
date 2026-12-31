@@ -24,11 +24,17 @@
 
 ### 2. 胶囊任务栏与透镜果冻交互
 - 可自定义胶囊宽度（含自动宽度）、高度、圆角半径、底部边距、图标大小与间距、弹窗缩放。
-- 图标悬停放大与透镜捏合效应（`hoverMagnification` / `lensPinchStrength`）以及 **2D 果冻物理弹性动画**（`enableJellyPhysics`）。
-- 支持应用窗口分组、多实例子窗口预览（`liquid_window_preview.dart`）、悬停提示（`taskbar_tooltip.cpp`）与固定应用管理。
+- 图标悬停放大与透镜捏合效应（`hoverMagnification` / `lensPinchStrength`）、**2D 果冻物理弹性动画**（`enableJellyPhysics`），以及基于 `prism_ui` 的统一弹窗展开果冻动效（`enablePopupJellyAnimation`，24px 连续超椭圆圆角）。
+- 开始菜单与 Everything 搜索栏采用从任务栏选框向右上展开的液态展开动效，同时在打开开始菜单或悬停多窗口预览时自动停驻任务栏透镜指示器。
+- 支持锁定任务栏防误拖（`lockTaskbar`）、任务栏右侧「显示桌面」按钮开关（`showDesktopButton`）、应用窗口分组、多实例子窗口预览（`liquid_window_preview.dart`）、悬停提示（`taskbar_tooltip.cpp`）与固定应用管理。
 
 ### 3. 全套液态玻璃桌面弹窗与系统集成
-- **开始菜单**（`liquid_start_menu.dart`）
+- **开始菜单**（`liquid_start_menu.dart`）：
+  - 显示当前 Windows 真实账户显示名与系统账户头像。
+  - 独立于任务栏的开始菜单固定布局（`start_pinned_apps.json`），支持拖拽排序、拖拽合并创建 Android 风格应用文件夹、文件夹重命名、拖出/右键移出并自动解散。
+  - 内置 `lpinyin` 离线中文拼音搜索（全拼、首字母、混合多词与输入法实时匹配），支持隐藏「最近安装」应用并持久化至 `config.json`。
+  - 提供 4 档开始菜单尺寸预设（紧凑 / 标准 / 大 / 特大，默认标准）及动态面板高度适配，并在设置页提供独立配置分区。
+  - 快捷方式图标提取去除原生小箭头角标并保留 `.lnk` 自定义图标索引。
 - **Everything 全盘搜索框**（`liquid_everything_search.dart`、`everything_search.cpp`）：零外置 DLL 直连 Everything IPC2，支持任务栏搜索图标与 `Win+S` 全局呼出、分类筛选、排序切换及本地应用混排
 - **控制中心**（`liquid_control_center.dart`）
 - **音量弹窗与音频输出设备切换**（`liquid_volume_popup.dart`）
@@ -76,7 +82,9 @@ flutter build windows --release
 lib/
   main.dart                             程序入口
   models/taskbar_models.dart            窗口、托盘、控制中心与光学参数模型
+  motion/                               prism_ui 弹窗展开与弹簧动效封装
   services/native_bridge.dart           Dart ↔ Windows 原生桥接通信
+  utils/pinyin_search.dart              离线中文拼音匹配工具
   widgets/                              任务栏、透镜指示器、开始菜单、控制中心、托盘与弹窗组件
   settings/                             液态玻璃设置中心界面
   installer/                            安装向导界面

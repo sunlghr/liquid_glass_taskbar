@@ -2,6 +2,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/taskbar_models.dart';
+import '../motion/prism_motion.dart';
 import 'liquid_bubble_lens.dart';
 import 'liquid_popup_surface.dart';
 
@@ -35,7 +36,7 @@ class LiquidControlCenter extends StatefulWidget {
 
   static const double panelWidth = 352.0;
   static const double panelHeight = 242.0;
-  static const double panelRadius = 22.0;
+  static const double panelRadius = 24.0;
 
   final bool isDarkGlass;
   final LiquidGlassSettings? glassSettings;
@@ -144,16 +145,24 @@ class _LiquidControlCenterState extends State<LiquidControlCenter> {
       height: LiquidControlCenter.panelHeight,
       child: Padding(
         padding: const EdgeInsets.all(13),
-        child: _showAudioDevices
-            ? _buildAudioDevicePicker(
-                isDark: isDark,
-                fg: fg,
-                subFg: subFg,
-                cardBg: cardBg,
-                cardBorder: cardBorder,
-                accent: accent,
-              )
-            : Column(
+        child: PrismFadeThroughSwitcher(
+          duration: PrismMotion.common,
+          child: KeyedSubtree(
+            key: ValueKey<String>(
+              _showAudioDevices
+                  ? 'control_center_audio_devices'
+                  : 'control_center_home',
+            ),
+            child: _showAudioDevices
+                ? _buildAudioDevicePicker(
+                    isDark: isDark,
+                    fg: fg,
+                    subFg: subFg,
+                    cardBg: cardBg,
+                    cardBorder: cardBorder,
+                    accent: accent,
+                  )
+                : Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   // 2×2 Quick Tiles with shared 2D liquid glass bubble glide
@@ -348,6 +357,8 @@ class _LiquidControlCenterState extends State<LiquidControlCenter> {
                   ),
                 ],
               ),
+          ),
+        ),
       ),
     );
 

@@ -54,6 +54,12 @@ struct ClashVergeHotkeyInfo {
   std::string cycle_hotkey;
 };
 
+struct UserDisplayInfo {
+  std::wstring display_name;  // Friendly account display name
+  std::wstring account_name;  // SAM account name fallback
+  std::wstring avatar_path;   // Absolute path to the Windows account picture
+};
+
 struct StartMenuAppEntry {
   std::wstring id;                  // Canonical unique id (AUMID or fallback)
   std::wstring aumid;               // System.AppUserModel.ID
@@ -101,6 +107,7 @@ bool SetClashProxyMode(const ClashHotkeyConfig& clash_hotkeys,
 ClashVergeHotkeyInfo QueryClashVergeHotkeyInfo();
 
 std::wstring QueryCurrentUserName();
+UserDisplayInfo QueryCurrentUserDisplayInfo();
 bool QueryWindowsUpdatePending();
 bool InitiatePowerActionWithUpdates(bool restart, bool install_updates);
 
@@ -118,6 +125,17 @@ bool ExtractAppsFolderIconPrgba(const std::wstring& aumid,
                                 int icon_size,
                                 IWICImagingFactory* wic,
                                 std::vector<uint8_t>* out_pixels);
+
+// Extracts an alpha-safe icon for a pinned app/shortcut WITHOUT any shortcut
+// arrow / link overlay badge. Resolves .lnk targets and custom icon locations
+// (preserving custom icon indices), then uses ExtractIconExW /
+// IShellItemImageFactory with SIIGBF_ICONONLY.
+bool ExtractPinnedIconPrgba(const std::wstring& exe_path,
+                            const std::wstring& aumid,
+                            const std::wstring& shortcut_path,
+                            int icon_size,
+                            IWICImagingFactory* wic,
+                            std::vector<uint8_t>* out_pixels);
 
 }  // namespace shell_panels
 

@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'installer/liquid_glass_installer_app.dart';
 import 'models/taskbar_models.dart';
+import 'motion/prism_motion.dart';
 import 'services/native_bridge.dart';
 import 'settings/liquid_glass_settings_app.dart';
 import 'widgets/liquid_backdrop_layer.dart';
@@ -84,6 +85,8 @@ class _ActiveOverlay {
     required this.baseWidth,
     required this.baseHeight,
     required this.radius,
+    required this.anchorGlobalX,
+    this.anchorGlobalPoint,
     this.contextMenuItems = const [],
     this.previewGroupKey,
     this.previewAnchorX,
@@ -99,6 +102,13 @@ class _ActiveOverlay {
   final double baseWidth;
   final double baseHeight;
   final double radius;
+
+  /// Global screen x of the taskbar icon / cursor the popup unfolds from.
+  final double anchorGlobalX;
+
+  /// Exact global pointer/origin point for radial popup unfold (Start icon
+  /// center or right-click cursor). Null keeps bottom-anchored expansion.
+  final Offset? anchorGlobalPoint;
   final List<LiquidContextMenuAction> contextMenuItems;
   final String? previewGroupKey;
   final double? previewAnchorX;
@@ -406,14 +416,9 @@ class DockMorphGeometry {
   double get glassWidth => barWidth + edgeBleed * 2.0;
 
   LiquidShape get glassShape {
-    // Only switch to flat LiquidRoundedRectangle once fully settled at 0 radius
-    // so mid-animation frames never stutter on a shape-class pipeline swap.
-    if (isSettled && topRadius <= 0.0 && bottomRadius <= 0.0) {
-      return const LiquidRoundedRectangle(borderRadius: 0.0);
-    }
-    if ((topRadius - bottomRadius).abs() < 0.25) {
-      return LiquidRoundedSuperellipse(borderRadius: topRadius);
-    }
+    // Always use one shape class (superellipse with per-corner radii) through
+    // floating, mid-morph, and settled docked states so the shader geometry
+    // pipeline never swaps on the settled frame and flashes the taskbar edge.
     return LiquidVerticalRoundedSuperellipse(
       topRadius: topRadius,
       bottomRadius: bottomRadius,
@@ -444,6 +449,16 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
   static const double _baseHeadroom = 640.0;
   static const double _menuGapAboveBar = 10.0;
   static const Duration _volumeAutoHideDelay = Duration(milliseconds: 1400);
+
+  /// Real monitor headroom reported by the native shell (grown on large
+  /// monitors so the 900x800 Start Menu fits without being scaled down).
+  double get _availableHeadroom {
+    final native = _overlayBackdrop.headroomHeight;
+    return native > 1.0 ? native : _baseHeadroom;
+  }
+
+  double get _maxOverlayHeight =>
+      math.max(40.0, _availableHeadroom - _menuGapAboveBar - 8.0);
 
   // Q-elastic iOS 27 continuous interruptible springs:
   // - Expand: snappy spread with sealed outer shell + internal icon/tray
@@ -496,6 +511,10 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
   DateTime _now = DateTime.now();
 
   double _lastViewportWidth = 1280.0;
+  double _lastViewportHeight = 720.0;
+  Offset? _startIconAnchorGlobal;
+  Offset? _searchIconAnchorGlobal;
+  Offset? _lastSecondaryTapGlobal;
   _ActiveOverlay? _activeOverlay;
   _OverlayKind? _pendingOverlayKind;
   bool _overlayVisible = false;
@@ -608,6 +627,68 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
   double get _currentPopupBottom =>
       _currentVisualBarTopFromBottom + _menuGapAboveBar;
 
+  /// Base (unscaled) corner radius of the current Start Menu preset. Right-click
+  /// menus use the same value so their curvature matches the Start Menu.
+  double get _startMenuPresetRadius =>
+      StartMenuLayoutSpec.of(widget.tuning.startMenuSize).radius;
+
+  Offset _fallbackBarIconGlobal(double x) {
+    final progress = _dockMorphCtrl.value.clamp(0.0, 1.0);
+    final barHeight =
+        ui.lerpDouble(
+          widget.tuning.capsuleHeight,
+          _effectiveDockedHeight,
+          progress,
+        ) ??
+        widget.tuning.capsuleHeight;
+    final centerFromBottom = _currentVisualBarTopFromBottom - barHeight * 0.5;
+    return Offset(x, _lastViewportHeight - centerFromBottom);
+  }
+
+  Offset? _takeSecondaryTapGlobal() {
+    final point = _lastSecondaryTapGlobal;
+    _lastSecondaryTapGlobal = null;
+    return point;
+  }
+
+  bool _isStartMenuPinnedItem(AppWindowItem item) {
+    final layout = _startMenuData.pinnedLayout;
+    if (layout == null) return false;
+    final aumid = item.aumid.toLowerCase();
+    final exe = item.exePath.toLowerCase();
+    bool matches(StartMenuAppItem app) {
+      final appAumid = app.aumid.toLowerCase();
+      if (aumid.isNotEmpty && appAumid.isNotEmpty && aumid == appAumid) {
+        return true;
+      }
+      if (exe.isNotEmpty) {
+        final target = app.targetPath.toLowerCase();
+        final shortcut = app.shortcutPath.toLowerCase();
+        if (target == exe || shortcut == exe) return true;
+      }
+      return false;
+    }
+
+    for (final entry in layout) {
+      if (entry is StartPinnedApp && matches(entry.app)) return true;
+      if (entry is StartPinnedFolder && entry.apps.any(matches)) return true;
+    }
+    return false;
+  }
+
+  void _hideRecentStartApp(StartMenuAppItem app) {
+    final id = app.effectiveId.trim();
+    if (id.isEmpty) return;
+    final current = widget.tuning.hiddenRecentAppIds;
+    if (current.contains(id)) return;
+    final nextHidden = List<String>.unmodifiable(<String>[...current, id]);
+    final nextTuning = widget.tuning.copyWith(hiddenRecentAppIds: nextHidden);
+    widget.onTuningChanged(nextTuning);
+    if (widget.enableNativeBridge) {
+      unawaited(NativeBridge.instance.saveConfigJson(nextTuning.toJsonString()));
+    }
+  }
+
   void _setNativeDockMorphActive(bool active) {
     if (_dockMorphNotifiedActive == active) return;
     _dockMorphNotifiedActive = active;
@@ -644,7 +725,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
         width: active.width,
         height: active.height,
         radius: active.radius,
-        requiredHeadroom: _baseHeadroom,
+        requiredHeadroom: _availableHeadroom,
         allowFocus: active.kind == _OverlayKind.winX ||
             active.kind == _OverlayKind.startMenu ||
             active.kind == _OverlayKind.everythingSearch,
@@ -1096,7 +1177,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
               hasNotice: _trayUipiNotice != null && _trayUipiNotice!.isNotEmpty,
             ) *
             scale)
-        .clamp(40.0, _baseHeadroom - _menuGapAboveBar - 8.0);
+        .clamp(40.0, _maxOverlayHeight);
     if ((nextHeight - active.height).abs() < 1.0 &&
         (nextWidth - active.width).abs() < 1.0) {
       return;
@@ -1114,7 +1195,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
           width: nextWidth,
           height: nextHeight,
           radius: active.radius,
-          requiredHeadroom: _baseHeadroom,
+          requiredHeadroom: _availableHeadroom,
           allowFocus: false,
         )
             .then((updated) {
@@ -1138,6 +1219,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
       baseWidth: baseW,
       baseHeight: baseH,
       radius: active.radius,
+      anchorGlobalX: active.anchorGlobalX,
+      anchorGlobalPoint: active.anchorGlobalPoint,
     );
     _notifyOverlayChanged();
   }
@@ -1174,7 +1257,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
         .clamp(110.0, _lastViewportWidth - 16.0)
         .roundToDouble();
     final nextHeight = (layout.unscaledHeight * scale)
-        .clamp(40.0, _baseHeadroom - _menuGapAboveBar - 8.0)
+        .clamp(40.0, _maxOverlayHeight)
         .roundToDouble();
     final anchorX = active.previewAnchorX ?? (active.left + active.width * 0.5);
     final maxLeft =
@@ -1195,7 +1278,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
           width: nextWidth,
           height: nextHeight,
           radius: active.radius,
-          requiredHeadroom: _baseHeadroom,
+          requiredHeadroom: _availableHeadroom,
           allowFocus: false,
           captureFullStrip: true,
         )
@@ -1216,6 +1299,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
       baseWidth: layout.unscaledWidth,
       baseHeight: layout.unscaledHeight,
       radius: active.radius,
+      anchorGlobalX: anchorX,
+      anchorGlobalPoint: active.anchorGlobalPoint,
       previewGroupKey: live.effectiveGroupKey,
       previewAnchorX: anchorX,
       previewLayout: layout,
@@ -1456,10 +1541,11 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     _showOverlay(
       kind: _OverlayKind.contextMenu,
       anchorX: anchorX,
+      anchorGlobalPoint: _takeSecondaryTapGlobal(),
       viewportWidth: viewportWidth,
       width: LiquidTaskbarContextMenu.computeWidth(context, items),
       height: LiquidTaskbarContextMenu.heightForCount(items.length),
-      radius: LiquidTaskbarContextMenu.menuRadius,
+      radius: _startMenuPresetRadius,
       contextMenuItems: items,
     );
   }
@@ -1480,6 +1566,17 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     }
   }
 
+  /// Native Windows-style "Show desktop": first invocation minimizes every
+  /// open app window, the next invocation restores them.
+  void _toggleShowDesktop() {
+    _tooltip.hideImmediate();
+    _dismissVolumePopupImmediate();
+    _closeOverlay();
+    if (widget.enableNativeBridge) {
+      NativeBridge.instance.toggleShowDesktop();
+    }
+  }
+
   void _openSystemUri(String uri) {
     _tooltip.hideImmediate();
     _closeOverlay();
@@ -1496,6 +1593,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     required double height,
     required double radius,
     bool allowFocus = false,
+    Offset? anchorGlobalPoint,
     List<LiquidContextMenuAction> contextMenuItems = const [],
     String? previewGroupKey,
     double? previewAnchorX,
@@ -1515,7 +1613,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     final scaledW =
         (width * scale).clamp(110.0, viewportWidth - 16.0).ceilToDouble();
     final scaledH = (height * scale)
-        .clamp(40.0, _baseHeadroom - _menuGapAboveBar - 8.0)
+        .clamp(40.0, _maxOverlayHeight)
         .ceilToDouble();
     final scaledRadius = (radius * scale).clamp(10.0, 34.0);
     final bottomOffset = _currentPopupBottom;
@@ -1527,16 +1625,13 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     _overlayCloseFallbackTimer?.cancel();
     BackdropInfo? updatedBackdrop;
     if (widget.enableNativeBridge) {
-      // Capture tightly-cropped on-demand overlay snapshot (or full horizontal
-      // preview strip for windowPreview so adjacent icon glides reuse the GPU
-      // texture with zero stall) before mounting LiquidPopupGlassPlate.
       updatedBackdrop = await NativeBridge.instance.setOverlayPanel(
         left: left,
         bottomOffset: bottomOffset,
         width: scaledW,
         height: scaledH,
         radius: scaledRadius,
-        requiredHeadroom: _baseHeadroom,
+        requiredHeadroom: _availableHeadroom,
         allowFocus: allowFocus,
         captureFullStrip: kind == _OverlayKind.windowPreview,
       );
@@ -1556,6 +1651,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
       baseWidth: width,
       baseHeight: height,
       radius: scaledRadius,
+      anchorGlobalX: anchorGlobalPoint?.dx ?? anchorX,
+      anchorGlobalPoint: anchorGlobalPoint,
       contextMenuItems: contextMenuItems,
       previewGroupKey: previewGroupKey,
       previewAnchorX: previewAnchorX,
@@ -1602,7 +1699,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     _overlayVisible = false;
     _notifyOverlayChanged();
     _overlayCloseFallbackTimer?.cancel();
-    _overlayCloseFallbackTimer = Timer(const Duration(milliseconds: 340), () {
+    _overlayCloseFallbackTimer = Timer(const Duration(milliseconds: 420), () {
       _onOverlayDismissed(closingId);
     });
   }
@@ -1657,6 +1754,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
       _closeOverlay();
       return;
     }
+    // Win+X opens from above the dock like the other taskbar menus.
+    _lastSecondaryTapGlobal = null;
     _showOverlay(
       kind: _OverlayKind.winX,
       anchorX: anchorX,
@@ -1684,18 +1783,28 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     _refreshControlCenterState();
   }
 
-  void _toggleStartMenu(double viewportWidth, {bool forceOpen = false}) {
+  void _toggleStartMenu(
+    double viewportWidth, {
+    bool forceOpen = false,
+    Offset? anchorGlobalPoint,
+  }) {
     if (!forceOpen && _isOverlayLogicallyOpen(_OverlayKind.startMenu)) {
       _closeOverlay();
       return;
     }
+    final startSpec = StartMenuLayoutSpec.of(widget.tuning.startMenuSize);
+    final origin =
+        anchorGlobalPoint ??
+        _startIconAnchorGlobal ??
+        _fallbackBarIconGlobal(viewportWidth * 0.5);
     _showOverlay(
       kind: _OverlayKind.startMenu,
       anchorX: viewportWidth * 0.5,
+      anchorGlobalPoint: origin,
       viewportWidth: viewportWidth,
-      width: LiquidStartMenu.panelWidth,
-      height: LiquidStartMenu.panelHeight,
-      radius: LiquidStartMenu.panelRadius,
+      width: startSpec.width,
+      height: startSpec.height,
+      radius: startSpec.radius,
       allowFocus: true,
     );
     _refreshStartMenuApps();
@@ -1715,9 +1824,15 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
         everythingRunning: _everythingStatus.running,
       );
     });
+    final baseAnchor =
+        _startIconAnchorGlobal ?? _fallbackBarIconGlobal(viewportWidth * 0.5);
+    final origin =
+        _searchIconAnchorGlobal ??
+        Offset(baseAnchor.dx + widget.tuning.slotWidth, baseAnchor.dy);
     _showOverlay(
       kind: _OverlayKind.everythingSearch,
       anchorX: viewportWidth * 0.5,
+      anchorGlobalPoint: origin,
       viewportWidth: viewportWidth,
       width: LiquidEverythingSearch.panelWidth,
       height: LiquidEverythingSearch.panelHeight,
@@ -1729,6 +1844,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
   }
 
   void _openTaskbarContextMenuAt(double anchorX, double viewportWidth) {
+    // Open from the top edge of the dock so the morph stays clear of the bar.
+    _lastSecondaryTapGlobal = null;
     final items = [
       LiquidContextMenuAction(
         icon: Icons.monitor_heart_outlined,
@@ -1747,7 +1864,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
       viewportWidth: viewportWidth,
       width: LiquidTaskbarContextMenu.computeWidth(context, items),
       height: LiquidTaskbarContextMenu.heightForCount(items.length),
-      radius: LiquidTaskbarContextMenu.menuRadius,
+      radius: _startMenuPresetRadius,
       contextMenuItems: items,
     );
   }
@@ -1798,6 +1915,36 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
           }
         },
       ),
+      LiquidContextMenuAction(
+        icon: _isStartMenuPinnedItem(item)
+            ? Icons.remove_circle_outline_rounded
+            : Icons.push_pin_outlined,
+        label: _isStartMenuPinnedItem(item) ? '从开始菜单取消固定' : '固定到开始菜单',
+        onTap: () {
+          _closeOverlay();
+          if (!widget.enableNativeBridge) return;
+          if (_isStartMenuPinnedItem(item)) {
+            unawaited(
+              NativeBridge.instance.unpinApp(
+                hwnd: item.hwnd,
+                exePath: item.exePath,
+                aumid: item.aumid,
+                target: 'start',
+              ),
+            );
+          } else {
+            unawaited(
+              NativeBridge.instance.pinApp(
+                hwnd: item.hwnd,
+                exePath: item.exePath,
+                title: item.displayAppName,
+                aumid: item.aumid,
+                target: 'start',
+              ),
+            );
+          }
+        },
+      ),
       if (item.hwnd != 0 || item.exePath.isNotEmpty)
         LiquidContextMenuAction(
           icon: Icons.folder_open_rounded,
@@ -1845,13 +1992,15 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
         ),
     ];
 
+    // Open above the dock at the clicked icon's x, like the other taskbar menus.
+    _lastSecondaryTapGlobal = null;
     _showOverlay(
       kind: _OverlayKind.contextMenu,
       anchorX: anchorX,
       viewportWidth: viewportWidth,
       width: LiquidTaskbarContextMenu.computeWidth(context, items),
       height: LiquidTaskbarContextMenu.heightForCount(items.length),
-      radius: LiquidTaskbarContextMenu.menuRadius,
+      radius: _startMenuPresetRadius,
       contextMenuItems: items,
     );
   }
@@ -1861,6 +2010,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     double anchorX,
     double viewportWidth,
   ) {
+    _lastSecondaryTapGlobal = null;
     if (area == 'audioNetwork') {
       final items = [
         LiquidContextMenuAction(
@@ -1885,7 +2035,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
         viewportWidth: viewportWidth,
         width: LiquidTaskbarContextMenu.computeWidth(context, items),
         height: LiquidTaskbarContextMenu.heightForCount(items.length),
-        radius: LiquidTaskbarContextMenu.menuRadius,
+        radius: _startMenuPresetRadius,
         contextMenuItems: items,
       );
       return;
@@ -1910,7 +2060,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
         viewportWidth: viewportWidth,
         width: LiquidTaskbarContextMenu.computeWidth(context, items),
         height: LiquidTaskbarContextMenu.heightForCount(items.length),
-        radius: LiquidTaskbarContextMenu.menuRadius,
+        radius: _startMenuPresetRadius,
         contextMenuItems: items,
       );
       return;
@@ -2158,6 +2308,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
             final viewportWidth = constraints.maxWidth;
             final viewportHeight = constraints.maxHeight;
             _lastViewportWidth = viewportWidth;
+            _lastViewportHeight = viewportHeight;
             final volPopupW =
                 (LiquidVolumePopup.popupWidth * popupScale).roundToDouble();
             final volPopupH =
@@ -2323,7 +2474,9 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
                                         isDark,
                                         viewportWidth,
                                         geom.barHeight,
-                                        allowDrag: !_isDocked,
+                                        allowDrag:
+                                            !_isDocked &&
+                                            !widget.tuning.lockTaskbar,
                                         dockProgress: geom.progress,
                                       ),
                                     ),
@@ -2363,6 +2516,20 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
                           final overlayTop = viewportHeight -
                               popupBottom -
                               activeOverlay.height;
+                          final isStartMenuOverlay =
+                              activeOverlay.kind == _OverlayKind.startMenu ||
+                              activeOverlay.kind ==
+                                  _OverlayKind.everythingSearch;
+                          final isCursorContext =
+                              activeOverlay.kind == _OverlayKind.contextMenu &&
+                              activeOverlay.anchorGlobalPoint != null;
+                          final startSelectionW =
+                              (widget.tuning.slotWidth + 10.0)
+                                  .clamp(40.0, 84.0)
+                                  .toDouble();
+                          final startSelectionH = (geom.barHeight - 1.6)
+                              .clamp(32.0, 68.0)
+                              .toDouble();
                           return Stack(
                             fit: StackFit.expand,
                             children: [
@@ -2380,6 +2547,36 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
                                     backdrop: _overlayBackdrop,
                                     popupLeft: activeOverlay.left,
                                     popupTop: overlayTop,
+                                    anchorX:
+                                        (activeOverlay.anchorGlobalX -
+                                                activeOverlay.left)
+                                            .clamp(0.0, activeOverlay.width),
+                                    anchorPoint:
+                                        activeOverlay.anchorGlobalPoint == null
+                                        ? null
+                                        : activeOverlay.anchorGlobalPoint! -
+                                              Offset(
+                                                activeOverlay.left,
+                                                overlayTop,
+                                              ),
+                                    anchorWidth: isCursorContext
+                                        ? 0.0
+                                        : (isStartMenuOverlay
+                                              ? startSelectionW
+                                              : 40.0),
+                                    anchorHeight: isCursorContext
+                                        ? 0.0
+                                        : (isStartMenuOverlay
+                                              ? startSelectionH
+                                              : 40.0),
+                                    jelly:
+                                        widget.tuning.enablePopupJellyAnimation,
+                                    scaleContent: !isStartMenuOverlay,
+                                    liquidSelection: isStartMenuOverlay,
+                                    anchorRadius:
+                                        (widget.tuning.cornerRadius - 4.0)
+                                            .clamp(10.0, 28.0)
+                                            .toDouble(),
                                     child: _buildOverlayWidget(
                                       activeOverlay,
                                       isDark,
@@ -2417,6 +2614,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
                             popupLeft: _volumePopupLeft,
                             popupTop: viewportHeight - popupBottom - volPopupH,
                             scale: popupScale,
+                            enablePopupJellyAnimation:
+                                widget.tuning.enablePopupJellyAnimation,
                             onScrollDelta: (delta) => _handleVolumeScroll(
                               delta,
                               _volumePopupLeft + volPopupW * 0.5,
@@ -2460,7 +2659,7 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
           key: ValueKey(overlay.id),
           isDarkGlass: isDark,
           tuning: widget.tuning,
-          glassSettings: glassSettings,
+          glassSettings: widget.tuning.toBarSettings(),
           menuWidth: overlay.baseWidth,
           targetWidth: overlay.width,
           targetHeight: overlay.height,
@@ -2609,6 +2808,10 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
           data: _startMenuData,
           pinnedWindows: _windows,
           isLoading: _startMenuLoading,
+          size: widget.tuning.startMenuSize,
+          tuning: widget.tuning,
+          hiddenRecentAppIds: widget.tuning.hiddenRecentAppIds.toSet(),
+          onHideRecentApp: _hideRecentStartApp,
           updatePending: _systemStatus.updatePending,
           iconAtlasTextureId: _overlayBackdrop.iconAtlasTextureId,
           iconAtlasCols: _overlayBackdrop.iconAtlasCols,
@@ -2655,9 +2858,66 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
                   aumid: app.aumid,
                   shortcutPath: app.shortcutPath,
                   keepOverlayOpen: true,
+                  target: 'start',
                 ),
               );
             }
+          },
+          onUnpinStartApp: (app) {
+            if (!widget.enableNativeBridge) return;
+            unawaited(
+              NativeBridge.instance.unpinApp(
+                exePath: app.targetPath.isNotEmpty
+                    ? app.targetPath
+                    : app.shortcutPath,
+                aumid: app.aumid,
+                shortcutPath: app.shortcutPath,
+                keepOverlayOpen: true,
+                target: 'start',
+              ),
+            );
+          },
+          onPinToTaskbar: (app) {
+            if (!widget.enableNativeBridge) return;
+            unawaited(
+              NativeBridge.instance.pinApp(
+                exePath: app.targetPath.isNotEmpty
+                    ? app.targetPath
+                    : app.shortcutPath,
+                title: app.name,
+                aumid: app.aumid,
+                shortcutPath: app.shortcutPath,
+                keepOverlayOpen: true,
+                target: 'taskbar',
+              ),
+            );
+          },
+          onUnpinFromTaskbar: (app) {
+            if (!widget.enableNativeBridge) return;
+            unawaited(
+              NativeBridge.instance.unpinApp(
+                exePath: app.targetPath.isNotEmpty
+                    ? app.targetPath
+                    : app.shortcutPath,
+                aumid: app.aumid,
+                shortcutPath: app.shortcutPath,
+                keepOverlayOpen: true,
+                target: 'taskbar',
+              ),
+            );
+          },
+          onOpenAppLocation: (app) {
+            _closeOverlay();
+            if (!widget.enableNativeBridge) return;
+            final target = app.targetPath.isNotEmpty
+                ? app.targetPath
+                : app.shortcutPath;
+            if (target.isEmpty) return;
+            NativeBridge.instance.openWindowLocation(hwnd: 0, exePath: target);
+          },
+          onUpdatePinnedLayout: (layout) {
+            if (!widget.enableNativeBridge) return;
+            unawaited(NativeBridge.instance.setStartPinnedLayout(layout));
           },
           onPowerAction: (action) {
             _closeOverlay();
@@ -2814,6 +3074,8 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
             }
           },
           onCloseWindow: (hwnd) => _closePreviewSubWindow(item, hwnd),
+          onSecondaryTapWindowGlobal: (position) =>
+              _lastSecondaryTapGlobal = position,
           onSecondaryTapWindow: (subWin, anchorX) {
             _openSubWindowContextMenuAt(subWin, anchorX, viewportWidth);
           },
@@ -2902,88 +3164,103 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
           )
         : null;
 
-    return ValueListenableBuilder<double>(
-      valueListenable: _trayReservedWidth,
-      builder: (context, trayReserve, _) => LiquidTaskbarTabStrip(
-        windows: _windows,
-        isDarkGlass: isDark,
-        tuning: widget.tuning,
-        barHeightOverride: effectiveBarHeight,
-        leftSafeInset: leftSafeInset,
-        rightSafeInset: trayReserve,
-        emptyAreaBackground: emptyDragLayer,
-        iconAtlasTextureId: _backdrop.iconAtlasTextureId,
-        iconAtlasCols: _backdrop.iconAtlasCols,
-        iconAtlasRows: _backdrop.iconAtlasRows,
-        onHoverTooltip: (text, anchorX) =>
-            _tooltip.requestShow(text, anchorX, isDark),
-        onHideTooltip: _tooltip.hideImmediate,
-        onHoverAppItem: (item, anchorX) =>
-            _handleHoverAppItem(item, anchorX, viewportWidth),
-        onLeaveAppStrip: _handleLeaveAppStrip,
-        onTapAppItem: (item, anchorX) =>
-            _handleTapAppItem(item, anchorX, viewportWidth),
-        onSystemShortcut: (action, anchorX) {
-          if (action == 'start') {
-            _toggleStartMenu(viewportWidth);
-            return;
-          }
-          if (action == 'search') {
-            _toggleEverythingSearch(viewportWidth);
-            return;
-          }
-          _closeOverlay();
-          if (widget.enableNativeBridge) {
-            NativeBridge.instance.sendSystemShortcut(
-              action,
-              anchorX: anchorX,
-            );
-          }
-        },
-        onActivateOrMinimizeWindow: (hwnd) {
-          _closeOverlay();
-          if (widget.enableNativeBridge) {
-            NativeBridge.instance.activateOrMinimizeWindow(hwnd);
-          }
-        },
-        onLaunchNewInstance: (hwnd) {
-          _closeOverlay();
-          if (widget.enableNativeBridge) {
-            NativeBridge.instance.launchNewInstance(hwnd);
-          }
-        },
-        onLaunchAppPath: (exePath) {
-          _closeOverlay();
-          if (widget.enableNativeBridge) {
-            NativeBridge.instance.launchAppPath(exePath);
-          }
-        },
-        onShowWindowContextMenu: (hwnd, anchorX) {
-          final match = _windows.where((w) => w.hwnd == hwnd);
-          if (match.isNotEmpty) {
-            _openWindowIconContextMenuAt(
-              match.first,
-              anchorX,
-              viewportWidth,
-            );
-          }
-        },
-        onShowItemContextMenu: (item, anchorX) {
-          _openWindowIconContextMenuAt(item, anchorX, viewportWidth);
-        },
-        onStartSecondaryTap: (anchorX) {
-          _toggleWinXMenu(anchorX, viewportWidth);
-        },
-        onSecondaryTapEmpty: (anchorX) {
-          _openTaskbarContextMenuAt(anchorX, viewportWidth);
-        },
-        onCloseWindow: (hwnd) {
-          _closeOverlay();
-          if (widget.enableNativeBridge) {
-            NativeBridge.instance.closeWindow(hwnd);
-          }
-        },
-      ),
+    return ValueListenableBuilder<int>(
+      valueListenable: _overlayRevision,
+      builder: (context, _, _) {
+        final startMenuOpen = _isOverlayLogicallyOpen(_OverlayKind.startMenu);
+        return ValueListenableBuilder<double>(
+          valueListenable: _trayReservedWidth,
+          builder: (context, trayReserve, _) => LiquidTaskbarTabStrip(
+            windows: _windows,
+            isDarkGlass: isDark,
+            tuning: widget.tuning,
+            startMenuOpen: startMenuOpen,
+            windowPreviewGroupKey:
+                _activeOverlay?.kind == _OverlayKind.windowPreview
+                ? _activeOverlay?.previewGroupKey
+                : null,
+            barHeightOverride: effectiveBarHeight,
+            leftSafeInset: leftSafeInset,
+            rightSafeInset: trayReserve,
+            emptyAreaBackground: emptyDragLayer,
+            iconAtlasTextureId: _backdrop.iconAtlasTextureId,
+            iconAtlasCols: _backdrop.iconAtlasCols,
+            iconAtlasRows: _backdrop.iconAtlasRows,
+            onHoverTooltip: (text, anchorX) =>
+                _tooltip.requestShow(text, anchorX, isDark),
+            onHideTooltip: _tooltip.hideImmediate,
+            onStartAnchorChanged: (anchor) => _startIconAnchorGlobal = anchor,
+            onSearchAnchorChanged: (anchor) => _searchIconAnchorGlobal = anchor,
+            onSecondaryTapGlobal: (position) =>
+                _lastSecondaryTapGlobal = position,
+            onHoverAppItem: (item, anchorX) =>
+                _handleHoverAppItem(item, anchorX, viewportWidth),
+            onLeaveAppStrip: _handleLeaveAppStrip,
+            onTapAppItem: (item, anchorX) =>
+                _handleTapAppItem(item, anchorX, viewportWidth),
+            onSystemShortcut: (action, anchorX) {
+              if (action == 'start') {
+                _toggleStartMenu(viewportWidth);
+                return;
+              }
+              if (action == 'search') {
+                _toggleEverythingSearch(viewportWidth);
+                return;
+              }
+              _closeOverlay();
+              if (widget.enableNativeBridge) {
+                NativeBridge.instance.sendSystemShortcut(
+                  action,
+                  anchorX: anchorX,
+                );
+              }
+            },
+            onActivateOrMinimizeWindow: (hwnd) {
+              _closeOverlay();
+              if (widget.enableNativeBridge) {
+                NativeBridge.instance.activateOrMinimizeWindow(hwnd);
+              }
+            },
+            onLaunchNewInstance: (hwnd) {
+              _closeOverlay();
+              if (widget.enableNativeBridge) {
+                NativeBridge.instance.launchNewInstance(hwnd);
+              }
+            },
+            onLaunchAppPath: (exePath) {
+              _closeOverlay();
+              if (widget.enableNativeBridge) {
+                NativeBridge.instance.launchAppPath(exePath);
+              }
+            },
+            onShowWindowContextMenu: (hwnd, anchorX) {
+              final match = _windows.where((w) => w.hwnd == hwnd);
+              if (match.isNotEmpty) {
+                _openWindowIconContextMenuAt(
+                  match.first,
+                  anchorX,
+                  viewportWidth,
+                );
+              }
+            },
+            onShowItemContextMenu: (item, anchorX) {
+              _openWindowIconContextMenuAt(item, anchorX, viewportWidth);
+            },
+            onStartSecondaryTap: (anchorX) {
+              _toggleWinXMenu(anchorX, viewportWidth);
+            },
+            onSecondaryTapEmpty: (anchorX) {
+              _openTaskbarContextMenuAt(anchorX, viewportWidth);
+            },
+            onCloseWindow: (hwnd) {
+              _closeOverlay();
+              if (widget.enableNativeBridge) {
+                NativeBridge.instance.closeWindow(hwnd);
+              }
+            },
+          ),
+        );
+      },
     );
   }
 
@@ -2992,50 +3269,166 @@ class _TaskbarShellPageState extends State<TaskbarShellPage>
     double viewportWidth,
     double effectiveBarHeight,
   ) {
-    // Right System Tray & Clock rendered directly to the main framebuffer
-    // with live width reporting so the tab strip never collides with tray.
     return _TrayWidthReporter(
       onWidthChanged: (w) {
         if (!mounted) return;
-        final next = (w + 10.0).clamp(150.0, 320.0);
+        final next = (w + 10.0).clamp(150.0, 360.0);
         if ((_trayReservedWidth.value - next).abs() > 1.0) {
           _trayReservedWidth.value = next;
         }
       },
-      child: ValueListenableBuilder<int>(
-        valueListenable: _overlayRevision,
-        builder: (context, _, _) => SystemTrayArea(
-          status: _isOverlayLogicallyOpen(_OverlayKind.trayOverflow)
-              ? _systemStatus.copyWith(trayOverflowOpen: true)
-              : _systemStatus,
-          volumeOverride: _optimisticVolume,
-          now: _now,
-          isDarkGlass: isDark,
-          barHeight: effectiveBarHeight,
-          onHoverTooltip: (text, anchorX) =>
-              _tooltip.requestShow(text, anchorX, isDark),
-          onHideTooltip: _tooltip.hideImmediate,
-          onOpenTrayOverflow: (anchorX) {
-            _toggleTrayOverflow(anchorX, viewportWidth);
-          },
-          onOpenQuickSettings: (anchorX) {
-            _toggleControlCenter(anchorX, viewportWidth);
-          },
-          onOpenNotifications: (anchorX) {
-            _closeOverlay();
-            _dismissVolumePopupImmediate();
-            if (widget.enableNativeBridge) {
-              NativeBridge.instance.sendSystemShortcut(
-                'notifications',
-                anchorX: anchorX,
-              );
-            }
-          },
-          onTrayContextMenu: (area, anchorX) {
-            _openTrayContextMenuAt(area, anchorX, viewportWidth);
-          },
-          onVolumeScroll: (delta, anchorX) =>
-              _handleVolumeScroll(delta, anchorX, viewportWidth),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          ValueListenableBuilder<int>(
+            valueListenable: _overlayRevision,
+            builder: (context, _, _) => SystemTrayArea(
+              status: _isOverlayLogicallyOpen(_OverlayKind.trayOverflow)
+                  ? _systemStatus.copyWith(trayOverflowOpen: true)
+                  : _systemStatus,
+              volumeOverride: _optimisticVolume,
+              now: _now,
+              isDarkGlass: isDark,
+              barHeight: effectiveBarHeight,
+              onHoverTooltip: (text, anchorX) =>
+                  _tooltip.requestShow(text, anchorX, isDark),
+              onHideTooltip: _tooltip.hideImmediate,
+              onOpenTrayOverflow: (anchorX) {
+                _toggleTrayOverflow(anchorX, viewportWidth);
+              },
+              onOpenQuickSettings: (anchorX) {
+                _toggleControlCenter(anchorX, viewportWidth);
+              },
+              onOpenNotifications: (anchorX) {
+                _closeOverlay();
+                _dismissVolumePopupImmediate();
+                if (widget.enableNativeBridge) {
+                  NativeBridge.instance.sendSystemShortcut(
+                    'notifications',
+                    anchorX: anchorX,
+                  );
+                }
+              },
+              onTrayContextMenu: (area, anchorX) {
+                _openTrayContextMenuAt(area, anchorX, viewportWidth);
+              },
+              onTraySecondaryTapGlobal: (position) =>
+                  _lastSecondaryTapGlobal = position,
+              onVolumeScroll: (delta, anchorX) =>
+                  _handleVolumeScroll(delta, anchorX, viewportWidth),
+            ),
+          ),
+          if (widget.tuning.showDesktopButton)
+            _ShowDesktopButton(
+              isDarkGlass: isDark,
+              barHeight: effectiveBarHeight,
+              onTap: _toggleShowDesktop,
+              onHoverTooltip: (text, anchorX) =>
+                  _tooltip.requestShow(text, anchorX, isDark),
+              onHideTooltip: _tooltip.hideImmediate,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Native Windows 11-style "Show desktop" sliver pinned to the far right of
+/// the taskbar (after the system tray & clock).
+class _ShowDesktopButton extends StatefulWidget {
+  const _ShowDesktopButton({
+    required this.isDarkGlass,
+    required this.barHeight,
+    required this.onTap,
+    this.onHoverTooltip,
+    this.onHideTooltip,
+  });
+
+  final bool isDarkGlass;
+  final double barHeight;
+  final VoidCallback onTap;
+  final void Function(String text, double anchorX)? onHoverTooltip;
+  final VoidCallback? onHideTooltip;
+
+  @override
+  State<_ShowDesktopButton> createState() => _ShowDesktopButtonState();
+}
+
+class _ShowDesktopButtonState extends State<_ShowDesktopButton> {
+  final GlobalKey _key = GlobalKey();
+  bool _hovered = false;
+  bool _pressed = false;
+
+  double _centerX() {
+    final renderObject = _key.currentContext?.findRenderObject();
+    if (renderObject is RenderBox && renderObject.hasSize) {
+      return renderObject
+          .localToGlobal(Offset(renderObject.size.width * 0.5, 0.0))
+          .dx;
+    }
+    return 0.0;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = widget.isDarkGlass
+        ? Colors.white.withValues(alpha: 0.94)
+        : const Color(0xFF0D1117);
+    final barH = widget.barHeight.clamp(36.0, 74.0);
+    final restingH = (barH * 0.34).clamp(13.0, 21.0);
+    return MouseRegion(
+      key: _key,
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) {
+        setState(() => _hovered = true);
+        widget.onHoverTooltip?.call('显示桌面', _centerX());
+      },
+      onExit: (_) {
+        setState(() {
+          _hovered = false;
+          _pressed = false;
+        });
+        widget.onHideTooltip?.call();
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => setState(() => _pressed = true),
+        onTapCancel: () => setState(() => _pressed = false),
+        onTapUp: (_) => setState(() => _pressed = false),
+        onTap: () {
+          widget.onHideTooltip?.call();
+          widget.onTap();
+        },
+        child: SizedBox(
+          width: 18,
+          height: barH,
+          child: Center(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 150),
+              curve: PrismMotion.decelerate,
+              width: _hovered ? 11.0 : 3.5,
+              height: _hovered ? barH - 16.0 : restingH,
+              decoration: BoxDecoration(
+                color: fg.withValues(
+                  alpha: _pressed ? 0.62 : (_hovered ? 0.30 : 0.50),
+                ),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: _hovered ? 0.34 : 0.10),
+                  width: 0.7,
+                ),
+                boxShadow: _hovered
+                    ? <BoxShadow>[
+                        BoxShadow(
+                          color: Colors.white.withValues(alpha: 0.16),
+                          blurRadius: 8,
+                          spreadRadius: 0.5,
+                        ),
+                      ]
+                    : const <BoxShadow>[],
+              ),
+            ),
+          ),
         ),
       ),
     );
